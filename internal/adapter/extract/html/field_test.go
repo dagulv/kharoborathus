@@ -117,7 +117,8 @@ func TestReadPostedAtJSONLD(t *testing.T) {
 	tests := map[string]string{
 		"graph": `<script type="application/ld+json">{broken</script>
 			<script type="application/ld+json">{"@graph":[{"@type":"WebPage"},{"@type":"NewsArticle","datePublished":"2026-11-17T08:30:00+01:00"}]}</script>`,
-		"array": `<script type="application/ld+json">[{"@type":"WebPage"},{"@type":"NewsArticle","datePublished":"2026-11-17T08:30:00+01:00"}]</script>`,
+		"array":  `<script type="application/ld+json">[{"@type":"WebPage"},{"@type":"NewsArticle","datePublished":"2026-11-17T08:30:00+01:00"}]</script>`,
+		"object": `<script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-11-17T08:30:00+01:00"}</script>`,
 	}
 
 	pages := map[string]func(ld string) string{
