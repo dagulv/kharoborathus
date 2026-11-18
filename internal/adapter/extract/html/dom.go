@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"mime"
 	"strings"
 	"unicode/utf8"
 
@@ -93,7 +94,11 @@ func parse(page []byte) (doc document, err error) {
 
 func jsonLDBlocks(root *nethtml.Node) (out []string) {
 	walk(root, func(n *nethtml.Node) bool {
-		if n.Type == nethtml.ElementNode && n.DataAtom == atom.Script && attr(n, "type") == "application/ld+json" {
+		if n.Type != nethtml.ElementNode || n.DataAtom != atom.Script {
+			return true
+		}
+
+		if mediaType, _, _ := mime.ParseMediaType(attr(n, "type")); mediaType == "application/ld+json" {
 			out = append(out, directText(n))
 		}
 
