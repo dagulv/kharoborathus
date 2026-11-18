@@ -151,19 +151,37 @@ func TestURLDate(t *testing.T) {
 	}{
 		{"https://www.placera.se/telegram/x-20261117", day(11, 17)},
 		{"https://x.se/2026/11/17/a", day(11, 17)},
-		{"https://x.se/2026/11/a", day(11, 1)},
+		{"https://x.se/2026/11/a", now},
+		{"https://x.se/2026/10/a", time.Date(2026, 10, 31, 23, 59, 59, 0, time.UTC)},
+		{"https://x.se/2026/10", time.Date(2026, 10, 31, 23, 59, 59, 0, time.UTC)},
+		{"https://x.se/2024/05/12345", time.Time{}},
+		{"https://x.se/2026/12/a", time.Time{}},
 		{"https://x.se/a/2026-11-17-b", day(11, 17)},
 		{"https://x.se/news/2026-11-17/slug", day(11, 17)},
 		{"https://x.se/2026/11/25/a", time.Time{}},
 		{"https://x.se/2026/12/01/a", time.Time{}},
 		{"https://x.se/1999/01/01/a", time.Time{}},
 		{"https://x.se/a/12345678", time.Time{}},
+		{"https://x.se/a/12026-11-17", time.Time{}},
+		{"https://x.se/a/2026-11-170", time.Time{}},
 	}
 
 	for _, tt := range tests {
 		if got := urlDate(tt.url, now); !got.Equal(tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.url, got, tt.want)
 		}
+	}
+}
+
+func TestReadPostedAtURL(t *testing.T) {
+	doc, err := parse([]byte(`<html><head><title>x</title></head><body><p>x</p></body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := time.Date(2024, 5, 17, 0, 0, 0, 0, time.UTC)
+	if got := readPostedAt(doc, FieldRule{}, "https://x.se/2024/05/17/a"); !got.Equal(want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
 

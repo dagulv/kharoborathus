@@ -169,9 +169,9 @@ func publishedIn(v any) time.Time {
 
 var (
 	urlYMD       = regexp.MustCompile(`/(\d{4})/(\d{2})/(\d{2})(?:/|$)`)
-	urlYM        = regexp.MustCompile(`/(\d{4})/(\d{2})(?:/|$)`)
+	urlYM        = regexp.MustCompile(`/(\d{4})/(\d{2})(?:/?$|/[^/]*[^/\d][^/]*)`) // a numeric segment after it is an id, as in /2024/05/12345
 	urlSuffixed  = regexp.MustCompile(`-(\d{8})$`)
-	urlDashed    = regexp.MustCompile(`(\d{4})-(\d{2})-(\d{2})`)
+	urlDashed    = regexp.MustCompile(`(?:^|\D)(\d{4})-(\d{2})-(\d{2})(?:\D|$)`)
 	urlDateFloor = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 )
 
@@ -186,6 +186,8 @@ func urlDate(pageURL string, now time.Time) time.Time {
 
 	var raw string
 
+	monthOnly := false
+
 	switch {
 	case urlYMD.MatchString(u.Path):
 		m := urlYMD.FindStringSubmatch(u.Path)
@@ -193,6 +195,7 @@ func urlDate(pageURL string, now time.Time) time.Time {
 	case urlYM.MatchString(u.Path):
 		m := urlYM.FindStringSubmatch(u.Path)
 		raw = m[1] + m[2] + "01"
+		monthOnly = true
 	case urlSuffixed.MatchString(last):
 		raw = urlSuffixed.FindStringSubmatch(last)[1]
 	case urlDashed.MatchString(u.Path):
@@ -207,7 +210,17 @@ func urlDate(pageURL string, now time.Time) time.Time {
 		return time.Time{}
 	}
 
-	return t
+	if !monthOnly {
+		return t
+	}
+
+	// The end of the month, so a page from this month is not read as weeks old.
+	end := t.AddDate(0, 1, 0).Add(-time.Second)
+	if end.After(now) {
+		return now
+	}
+
+	return end
 }
 
 func first(root *nethtml.Node, sel cascadia.Sel) string {
