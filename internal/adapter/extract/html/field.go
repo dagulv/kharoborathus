@@ -3,9 +3,12 @@ package html
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,6 +17,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/core/port"
 	"github.com/invopop/jsonschema"
 	nethtml "golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 // The metadata key of each field's rule.
@@ -107,7 +111,7 @@ func readAuthors(doc document, rule FieldRule) []string {
 	return nil
 }
 
-func readPostedAt(doc document, rule FieldRule) time.Time {
+func readPostedAt(doc document, rule FieldRule, pageURL string) time.Time {
 	if t := postedAtOf(doc, rule.sel()); !t.IsZero() {
 		return t
 	}
@@ -116,7 +120,106 @@ func readPostedAt(doc document, rule FieldRule) time.Time {
 		return t
 	}
 
-	return parseTime(doc.meta["article:published_time"], doc.meta["datePublished"])
+	if t := parseTime(doc.meta["article:published_time"], doc.meta["datePublished"]); !t.IsZero() {
+		return t
+	}
+
+	if t := jsonLDPublished(doc.root); !t.IsZero() {
+		return t
+	}
+
+	return urlDate(pageURL, time.Now())
+}
+
+// Malformed blocks are skipped, since sites ship broken JSON-LD often.
+func jsonLDPublished(root *nethtml.Node) (out time.Time) {
+	walk(root, func(n *nethtml.Node) bool {
+		if !out.IsZero() {
+			return false
+		}
+
+		if n.Type != nethtml.ElementNode || n.DataAtom != atom.Script || attr(n, "type") != "application/ld+json" {
+			return true
+		}
+
+		var v any
+		if err := json.Unmarshal([]byte(directText(n)), &v); err != nil {
+			return true
+		}
+
+		out = publishedIn(v)
+
+		return true
+	})
+
+	return out
+}
+
+func publishedIn(v any) time.Time {
+	switch v := v.(type) {
+	case []any:
+		for _, e := range v {
+			if t := publishedIn(e); !t.IsZero() {
+				return t
+			}
+		}
+	case map[string]any:
+		if s, ok := v["datePublished"].(string); ok {
+			if t := parseTime(s); !t.IsZero() {
+				return t
+			}
+		}
+
+		return publishedIn(v["@graph"])
+	}
+
+	return time.Time{}
+}
+
+var (
+	urlYMD       = regexp.MustCompile(`/(\d{4})/(\d{2})/(\d{2})(?:/|$)`)
+	urlYM        = regexp.MustCompile(`/(\d{4})/(\d{2})(?:/|$)`)
+	urlSuffixed  = regexp.MustCompile(`-(\d{8})$`)
+	urlDashed    = regexp.MustCompile(`(\d{4})-(\d{2})-(\d{2})`)
+	urlDateFloor = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+)
+
+// Dates outside 2000 up to now are ids or typos, not publish dates.
+func urlDate(pageURL string, now time.Time) time.Time {
+	u, err := url.Parse(pageURL)
+	if err != nil {
+		return time.Time{}
+	}
+
+	last := u.Path[strings.LastIndex(u.Path, "/")+1:]
+
+	candidates := []string{}
+	if m := urlYMD.FindStringSubmatch(u.Path); m != nil {
+		candidates = append(candidates, m[1]+m[2]+m[3])
+	}
+
+	if m := urlYM.FindStringSubmatch(u.Path); m != nil {
+		candidates = append(candidates, m[1]+m[2]+"01")
+	}
+
+	if m := urlSuffixed.FindStringSubmatch(last); m != nil {
+		candidates = append(candidates, m[1])
+	}
+
+	if m := urlDashed.FindStringSubmatch(last); m != nil {
+		candidates = append(candidates, m[1]+m[2]+m[3])
+	}
+
+	for _, c := range candidates {
+		t, err := time.Parse("20060102", c)
+		if err != nil || t.After(now) || t.Before(urlDateFloor) {
+			continue
+		}
+
+		return t
+	}
+
+	return time.Time{}
 }
 
 func first(root *nethtml.Node, sel cascadia.Sel) string {

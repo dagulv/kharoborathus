@@ -124,7 +124,7 @@ func (t *htmlExtractor) PostedAt(ctx context.Context, l *slog.Logger, d domain.D
 		return time.Time{}, fmt.Errorf("err parse %s: %w", url, err)
 	}
 
-	return readPostedAt(doc, rule), nil
+	return readPostedAt(doc, rule, url), nil
 }
 
 func (t *htmlExtractor) fieldRule(ctx context.Context, l *slog.Logger, d domain.Domain, f field, url string, page []byte) FieldRule {
