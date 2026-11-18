@@ -17,7 +17,6 @@ import (
 	"github.com/dagulv/kharoborathus/internal/core/port"
 	"github.com/invopop/jsonschema"
 	nethtml "golang.org/x/net/html"
-	"golang.org/x/net/html/atom"
 )
 
 // The metadata key of each field's rule.
@@ -124,7 +123,7 @@ func readPostedAt(doc document, rule FieldRule, pageURL string) time.Time {
 		return t
 	}
 
-	if t := jsonLDPublished(doc.root); !t.IsZero() {
+	if t := jsonLDPublished(doc.jsonLD); !t.IsZero() {
 		return t
 	}
 
@@ -132,27 +131,19 @@ func readPostedAt(doc document, rule FieldRule, pageURL string) time.Time {
 }
 
 // Malformed blocks are skipped, since sites ship broken JSON-LD often.
-func jsonLDPublished(root *nethtml.Node) (out time.Time) {
-	walk(root, func(n *nethtml.Node) bool {
-		if !out.IsZero() {
-			return false
-		}
-
-		if n.Type != nethtml.ElementNode || n.DataAtom != atom.Script || attr(n, "type") != "application/ld+json" {
-			return true
-		}
-
+func jsonLDPublished(blocks []string) time.Time {
+	for _, b := range blocks {
 		var v any
-		if err := json.Unmarshal([]byte(directText(n)), &v); err != nil {
-			return true
+		if err := json.Unmarshal([]byte(b), &v); err != nil {
+			continue
 		}
 
-		out = publishedIn(v)
+		if t := publishedIn(v); !t.IsZero() {
+			return t
+		}
+	}
 
-		return true
-	})
-
-	return out
+	return time.Time{}
 }
 
 func publishedIn(v any) time.Time {

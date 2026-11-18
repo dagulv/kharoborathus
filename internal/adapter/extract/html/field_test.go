@@ -120,17 +120,24 @@ func TestReadPostedAtJSONLD(t *testing.T) {
 		"array": `<script type="application/ld+json">[{"@type":"WebPage"},{"@type":"NewsArticle","datePublished":"2026-11-17T08:30:00+01:00"}]</script>`,
 	}
 
-	for name, ld := range tests {
-		t.Run(name, func(t *testing.T) {
-			doc, err := parse([]byte(`<html><head>` + ld + `</head><body><p>x</p></body></html>`))
-			if err != nil {
-				t.Fatal(err)
-			}
+	pages := map[string]func(ld string) string{
+		"head": func(ld string) string { return `<html><head>` + ld + `</head><body><p>x</p></body></html>` },
+		"body": func(ld string) string { return `<html><head></head><body><p>x</p>` + ld + `</body></html>` },
+	}
 
-			if got := readPostedAt(doc, FieldRule{}, ""); !got.Equal(want) {
-				t.Errorf("got %v, want %v", got, want)
-			}
-		})
+	for name, ld := range tests {
+		for where, page := range pages {
+			t.Run(name+"/"+where, func(t *testing.T) {
+				doc, err := parse([]byte(page(ld)))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if got := readPostedAt(doc, FieldRule{}, ""); !got.Equal(want) {
+					t.Errorf("got %v, want %v", got, want)
+				}
+			})
+		}
 	}
 }
 

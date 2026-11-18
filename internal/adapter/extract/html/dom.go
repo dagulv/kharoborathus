@@ -66,6 +66,8 @@ type document struct {
 	root *nethtml.Node
 	body *nethtml.Node
 	meta map[string]string
+	// Collected before prune, which drops body scripts.
+	jsonLD []string
 }
 
 func parse(page []byte) (doc document, err error) {
@@ -82,10 +84,23 @@ func parse(page []byte) (doc document, err error) {
 	}
 
 	doc.meta = metadata(root)
+	doc.jsonLD = jsonLDBlocks(root)
 
 	prune(doc.body)
 
 	return doc, nil
+}
+
+func jsonLDBlocks(root *nethtml.Node) (out []string) {
+	walk(root, func(n *nethtml.Node) bool {
+		if n.Type == nethtml.ElementNode && n.DataAtom == atom.Script && attr(n, "type") == "application/ld+json" {
+			out = append(out, directText(n))
+		}
+
+		return true
+	})
+
+	return out
 }
 
 func metadata(root *nethtml.Node) map[string]string {
