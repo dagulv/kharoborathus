@@ -153,6 +153,8 @@ func TestURLDate(t *testing.T) {
 		{"https://x.se/2026/11/17/a", day(11, 17)},
 		{"https://x.se/2026/11/a", day(11, 1)},
 		{"https://x.se/a/2026-11-17-b", day(11, 17)},
+		{"https://x.se/news/2026-11-17/slug", day(11, 17)},
+		{"https://x.se/2026/11/25/a", time.Time{}},
 		{"https://x.se/2026/12/01/a", time.Time{}},
 		{"https://x.se/1999/01/01/a", time.Time{}},
 		{"https://x.se/a/12345678", time.Time{}},

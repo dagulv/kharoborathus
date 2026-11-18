@@ -184,33 +184,30 @@ func urlDate(pageURL string, now time.Time) time.Time {
 
 	last := u.Path[strings.LastIndex(u.Path, "/")+1:]
 
-	candidates := []string{}
-	if m := urlYMD.FindStringSubmatch(u.Path); m != nil {
-		candidates = append(candidates, m[1]+m[2]+m[3])
+	var raw string
+
+	switch {
+	case urlYMD.MatchString(u.Path):
+		m := urlYMD.FindStringSubmatch(u.Path)
+		raw = m[1] + m[2] + m[3]
+	case urlYM.MatchString(u.Path):
+		m := urlYM.FindStringSubmatch(u.Path)
+		raw = m[1] + m[2] + "01"
+	case urlSuffixed.MatchString(last):
+		raw = urlSuffixed.FindStringSubmatch(last)[1]
+	case urlDashed.MatchString(u.Path):
+		m := urlDashed.FindStringSubmatch(u.Path)
+		raw = m[1] + m[2] + m[3]
+	default:
+		return time.Time{}
 	}
 
-	if m := urlYM.FindStringSubmatch(u.Path); m != nil {
-		candidates = append(candidates, m[1]+m[2]+"01")
+	t, err := time.Parse("20060102", raw)
+	if err != nil || t.After(now) || t.Before(urlDateFloor) {
+		return time.Time{}
 	}
 
-	if m := urlSuffixed.FindStringSubmatch(last); m != nil {
-		candidates = append(candidates, m[1])
-	}
-
-	if m := urlDashed.FindStringSubmatch(last); m != nil {
-		candidates = append(candidates, m[1]+m[2]+m[3])
-	}
-
-	for _, c := range candidates {
-		t, err := time.Parse("20060102", c)
-		if err != nil || t.After(now) || t.Before(urlDateFloor) {
-			continue
-		}
-
-		return t
-	}
-
-	return time.Time{}
+	return t
 }
 
 func first(root *nethtml.Node, sel cascadia.Sel) string {
