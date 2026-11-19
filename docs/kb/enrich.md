@@ -17,7 +17,7 @@ Step 2 of the event chain. Turns each accepted raw post into a post with a summa
 
 ## Design
 
-1. Step 1 stores `raw_posts.content` as JSON with `content`, `title`, `authors` and `posted_at`, and `lang` as its primary subtag.
+1. Step 1 stores `raw_posts.content` as JSON with `content`, `title`, `authors` and `posted_at`, and `lang` as its primary subtag. Content that is clearly Swedish or English overrides the declared language.
 2. Step 1's last stage sends each accepted id to step 2 without blocking. A full queue drops it for the catch-up job.
 3. `Enrich` skips a raw post unless no post has its url and it is `accepted`, or `failed` with fewer than 10 retries. Outside the off-peak window it leaves the post alone.
 4. Jev runs in two stages, see [categories](categories.md). Categories score first, and 0.5 or more matches. Then classifiable tags score in batches of 50, and 0.8 or more tags the post. A classifiable tag is enabled and active, or proposed and recent. Without Jev, posts get proposed keys only.

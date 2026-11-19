@@ -24,7 +24,7 @@ A feed shows only a source's newest posts. Backfill reads a source's history onc
 3. A backfill route sends the source to its adapter's backfill lane. An adapter that is no `Backfiller` logs `no backfill strategy`.
 4. The rss adapter reads the WordPress REST API. A site without one means `no archive`, logged at info.
 5. The WordPress strategy runs only for the site root or its main feed, since `wp/v2/posts` lists every post on the site. It finds the REST API through the `Link` header or `<link>` tag, with the shared pacer. A failed detection, such as a closed API answering 401 or 404, counts as no API.
-6. It pages through `wp/v2/posts`, 20 posts per request, newest first, and sends each post as soon as it is read. Each post takes the language of the page or feed the API was found on.
+6. It pages through `wp/v2/posts`, 20 posts per request, newest first, and sends each post as soon as it is read. Each post takes the language of the page or feed the API was found on, unless the content is clearly Swedish or English.
 7. The adapter skips stored posts, fetches every article page through the pacer and streams each post.
 
 **Page sources**

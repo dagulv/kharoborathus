@@ -31,7 +31,7 @@ Rules:
 - `accepted` means stored as a raw post. The raw post holds the quality outcome.
 - Fetch errors set `failed` without retries. Database errors leave the row `pending`.
 - A proposed source is enabled only so it is not blocked. It is neither scraped nor trusted, so its posts never queue more links or searches.
-- Language comes from `<html lang>`, else the source's language.
+- Language comes from the content when it is clearly Swedish or English, else `<html lang>`, else the source's language.
 - The catch-up takes up to 20 rows a minute, newest first, and stops at the first error.
 - `discovery_related_posts` is not written yet.
 
