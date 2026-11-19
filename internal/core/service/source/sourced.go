@@ -49,6 +49,7 @@ func Run(ctx context.Context, s *Service, fetchers map[string]port.Fetcher, back
 		Next(workers, s.fetch).
 		Next(workers, s.Extract).
 		Next(workers, SetMarkdown).
+		Next(workers, SetLang).
 		Next(workers, SetSimhash).
 		Next(workers, s.saveContent).
 		Next(workers, s.checkQuality).

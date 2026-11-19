@@ -131,8 +131,13 @@ func pageServer(t *testing.T) *httptest.Server {
 			return
 		}
 
+		lang := "sv-SE"
+		if r.URL.Path == "/mislabeled" {
+			lang = "en-US"
+		}
+
 		w.Header().Set("Content-Type", "text/html")
-		w.Write([]byte(`<html lang="sv-SE"><body><p>` + article + `</p></body></html>`))
+		w.Write([]byte(`<html lang="` + lang + `"><body><p>` + article + `</p></body></html>`))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -162,6 +167,20 @@ func TestIngestNewDomain(t *testing.T) {
 
 	if len(f.enriched) != 1 {
 		t.Errorf("sent %d ids", len(f.enriched))
+	}
+}
+
+func TestIngestMislabeledLang(t *testing.T) {
+	f := discoveredSetup(t)
+	srv := pageServer(t)
+	id := f.queue(t, srv.URL+"/mislabeled")
+
+	if err := f.d.ingest(context.Background(), slog.New(slog.DiscardHandler), id); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := f.count(t, `SELECT count(*) FROM raw_posts WHERE url = $1 AND lang = 'sv'`, srv.URL+"/mislabeled"); n != 1 {
+		t.Errorf("raw posts %d", n)
 	}
 }
 

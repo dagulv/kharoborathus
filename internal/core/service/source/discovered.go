@@ -182,6 +182,7 @@ func (d Discovered) process(ctx context.Context, l *slog.Logger, p domain.RawPos
 	s.step(ctx, p.ID, domain.StepDateWindow, domain.OutcomePassed, reason, dateIn, nil)
 
 	p, _ = SetMarkdown(ctx, l, p)
+	p, _ = SetLang(ctx, l, p)
 	p, _ = SetSimhash(ctx, l, p)
 
 	source, blocked, err := s.SourceStore.DomainSource(ctx, p.DomainID)
