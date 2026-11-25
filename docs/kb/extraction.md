@@ -21,7 +21,7 @@ Reading a field:
    - content: the densest node.
    - title: `h1`, `og:title`, `title` meta.
    - authors: `author`, `article:author` meta.
-   - postedAt: `time[datetime]`, `article:published_time`, `datePublished` meta.
+   - postedAt: `time[datetime]`, `article:published_time` and `datePublished` meta, `datePublished` in JSON-LD, then a date in the url. A url date must fall between 2000 and now, and a month-only one counts as the end of that month, capped at now.
 4. A missing rule adds the page to the domain's sample pool.
 
 The `Extract` step per article:
