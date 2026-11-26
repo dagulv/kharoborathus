@@ -196,7 +196,7 @@ The first start after the migration records the whole history this way, so the m
 
 - A new `docs/kb/change-feed.md` page, linked from the index.
 - `entities.md`: the UUID, and merges in the feed.
-- These pages describe schema the fold in `d1b99ca` dropped, such as `post_links`, `discovery_events`, `sources.origin`, `dormant`, `fetch_failures`, `status_changed_at`, `FlagSources` and `Revive`. Mark what is not built: `post-linking.md`, `trust-model.md`, `source-lifecycle.md` and `rollout.md`.
+- `trust-model.md` and `tag-lifecycle.md`: source and tag changes in the feed.
 
 ## Calls made without asking
 

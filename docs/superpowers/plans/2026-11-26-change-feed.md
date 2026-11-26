@@ -232,9 +232,9 @@ RETURN NULL;
 
 **Files:**
 - Create: `docs/kb/change-feed.md` from `docs/kb/_template.md`
-- Modify: `docs/kb/index.md`, `docs/kb/entities.md`, `docs/kb/post-linking.md`, `docs/kb/trust-model.md`, `docs/kb/source-lifecycle.md`, `docs/kb/rollout.md`
+- Modify: `docs/kb/index.md`, `docs/kb/entities.md`, `docs/kb/trust-model.md`, `docs/kb/tag-lifecycle.md`
 
 - [ ] **Step 1:** Write `change-feed.md`: the route, kinds, ops, snapshots, commit order, reconcile, and that consumers apply tag and source changes to posts they hold. Link it from `index.md`.
 - [ ] **Step 2:** `entities.md`: the `id`, and that merges and status changes reach the feed. Add `fetchedAt` and `source` to the posts API wherever it is listed.
-- [ ] **Step 3:** In the four stale pages, mark `post_links`, `discovery_events`, `sources.origin`, `dormant`, `fetch_failures`, `status_changed_at`, `FlagSources` and `Revive` as not built since `d1b99ca`. State source statuses as `proposed | active | flagged` and trusted as `enabled AND status = 'active'`.
+- [ ] **Step 3:** `trust-model.md`: posts carry `source` with trust and origin, and source changes reach the feed. `tag-lifecycle.md`: tag changes reach the feed, and a merge records `mergedInto`.
 - [ ] **Step 4: Commit** `git commit -m "Document the change feed"`.
