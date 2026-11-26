@@ -53,9 +53,11 @@ Ordering by transaction id avoids the skip but not reordering. An xid is assigne
 
 So changes take their position at commit:
 
-1. Each write records what changed in a list kept with its transaction.
-2. Just before commit, a flush bumps a one-row clock, `UPDATE change_clock SET pos = pos + n RETURNING pos`, and inserts the changes with the positions it reserved.
+1. Each write inserts a pending `changes` row, with no position, in its own transaction.
+2. A deferred constraint trigger on `changes` runs at commit. It collapses the transaction's pending rows, bumps a one-row clock, `UPDATE change_clock SET pos = pos + n`, gives the rows the positions it reserved, and builds their snapshots.
 3. The clock row stays locked until commit. The next flush waits for it, so positions follow commit order and a reader never sees a position before an earlier one is visible.
+
+The trigger means no write can forget the flush.
 
 The lock is held only from the flush to the commit. Writes are few: 5 enrich workers and admin edits.
 
@@ -78,14 +80,17 @@ CREATE TABLE change_clock (pos BIGINT NOT NULL);
 INSERT INTO change_clock VALUES (0);
 
 CREATE TABLE changes (
-  pos BIGINT PRIMARY KEY,
+  rec BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, -- order within a transaction
+  pos BIGINT UNIQUE, -- set at commit
+  xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
   kind TEXT NOT NULL, -- post | entity | post_entity | source | tag
   op TEXT NOT NULL, -- created | updated | removed
   ref TEXT NOT NULL, -- post, entity or source id, tag key, or post id and entity id joined by a colon
-  data JSONB NOT NULL,
+  data JSONB, -- set at record for removed, at commit otherwise
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE INDEX changes_pending_idx ON changes (xid) WHERE pos IS NULL;
 CREATE INDEX changes_ref_idx ON changes (kind, ref, pos DESC);
 ```
 
@@ -95,7 +100,7 @@ The key stays the primary key of `entities`. Every table that references an enti
 
 ### Snapshots
 
-A snapshot is the row as consumers see it, built in SQL by functions defined in the migration: `post_change(id UUID)`, `entity_change(key TEXT)`, `source_change(id UUID)` and `tag_change(key TEXT)`, all returning `JSONB`. The flush and the reconcile both call them, so there is one definition. A later shape change is a new migration with `CREATE OR REPLACE FUNCTION`.
+A snapshot is the row as consumers see it, built in SQL by functions defined in the migration: `post_change(id UUID)`, `entity_change(id UUID)`, `post_entity_change(post_id UUID, entity_id UUID)`, `source_change(id UUID)` and `tag_change(key TEXT)`, all returning `JSONB`. The flush and the reconcile both call them, so there is one definition. A later shape change is a new migration with `CREATE OR REPLACE FUNCTION`.
 
 Snapshots are built at flush, so they hold the transaction's final state. A tag that enrich promotes after saving the post is in the post's snapshot. A removed entity is the exception: its snapshot is taken before the delete.
 
@@ -195,7 +200,7 @@ The first start after the migration records the whole history this way, so the m
 
 ## Calls made without asking
 
-- Positions come from a commit clock, not a sequence or the xid, so the feed keeps commit order and survives a restore from a dump.
+- Positions come from a commit clock set by a deferred trigger, not a sequence or the xid, so the feed keeps commit order and survives a restore from a dump.
 - The history is recorded by a reconcile at startup instead of a migration backfill. It also covers the deploy window.
 - Snapshots are built by SQL functions, a first in this repo, so the flush and the reconcile share one definition.
 - Post snapshots leave out `content` and entities. Links are their own kind.
@@ -209,7 +214,6 @@ The first start after the migration records the whole history this way, so the m
 ## Left to the builder
 
 - Package layout: a `changes` service package with its route, next to `posts` and `entities`, and the store in `internal/adapter/postgres`.
-- How the change list travels with a transaction, and where each store flushes it.
 - Index choices beyond the ones above.
 - Test layout.
 
