@@ -1,39 +1,39 @@
 # Knowledge base
 
-Design notes for ingest and tagging. New pages start from [_template.md](_template.md).
+Design notes for Kharoborathus, checked against the code. New pages start from [_template.md](_template.md).
 
 ## Goal
 
-Grow beyond hand-picked sources without losing quality. Scale slowly and prefer quality over volume. Tags decide what is relevant.
+Grow beyond hand-picked sources without losing quality. Scale slowly and prefer quality over volume. Tags and entities decide what is relevant.
 
 ## Pages
 
-| Page                                      | Status | Description                                                                                            |
-| ----------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------ |
-| [Architecture](architecture.md)           | done   | Current workers, source pipeline, AI providers and unused schema.                                      |
-| [Trust model](trust-model.md)             | done   | Trusted versus untrusted sources and what their posts may do.                                          |
-| [Tag lifecycle](tag-lifecycle.md)         | done   | Proposal, frequency promotion, aliases, gate eligibility, backfill and dormancy.                       |
-| [Classifier gate](classifier-gate.md)     | done   | Jev tagging as a hard gate for discovered content and a shadow gate for trusted sources.               |
-| [Link extraction](link-extraction.md)     | done   | Go job queueing outbound links from trusted posts.                                                     |
-| [Search discovery](search-discovery.md)   | done   | Brave Web Search for events whose action is a gate tag, across news, press releases and other sources. |
-| [Discovered ingest](discovered-ingest.md) | done   | `ingest` service turning queued URLs into gated posts.                                                 |
-| [Source lifecycle](source-lifecycle.md)   | done   | Sources move through proposed, active and dormant, with automatic promotion.                           |
-| [Post linking](post-linking.md)           | done   | Every relation between posts: discovered, duplicate_of and same_event.                                 |
-| [Rollout](rollout.md)                     | done   | Six phases in build order, admin switches for data-dependent features, migration steps and monitoring. |
-| [Infra](infra.md)                         | done   | One UpCloud VPS with OpenTofu, cloud-init and Haloy.                                                   |
-| [Request logs](request-logs.md)           | done   | Every third-party request as a row in `logs`, written by a slog handler.                               |
-| [Backfill](backfill.md)                   | done   | Whole archives of WordPress sources through the REST API, summarized in the background.                |
-| [Quality gate](quality-gate.md)           | done   | Jev checks every post before summaries, tags, events, links and the feed.                              |
-| [Extraction](extraction.md)               | done   | One LLM-generated CSS rule per field: feed links, content, title, authors and postedAt.                |
-| [Enrich](enrich.md)                       | done   | Step 2: accepted raw posts become posts with a summary, tags and discovery, off peak.                  |
-| [Categories](categories.md)               | in progress | Groups of tags: two-stage Jev, categories for new tags, tag promotion and the public category filter.  |
-| [Entities](entities.md)                   | in progress | Specific topics posts are about: extraction, promotion, discovery gating, depth searches and the public API. |
+| Page | Status | Description |
+| --- | --- | --- |
+| [Architecture](architecture.md) | done | Workers, the core and adapter layout, and the source pipeline. |
+| [Trust model](trust-model.md) | done | A source is trusted when enabled and active. What trusted posts may do. |
+| [Quality gate](quality-gate.md) | done | Step 1 asks Jev whether each raw post is an article, after the near-duplicate check. |
+| [Extraction](extraction.md) | done | One LLM-generated CSS rule per domain and field, and a listing's next page. |
+| [Backfill](backfill.md) | done | A source's history through its adapter's strategies, on creation, approval or a button. |
+| [Enrich](enrich.md) | done | Step 2, off peak: summary, tags, entities and discovery for accepted raw posts. |
+| [Categories](categories.md) | done | Groups of tags for browsing and for Jev's first pass. |
+| [Entities](entities.md) | done | Specific topics posts are about: extraction, promotion, focus, merge and the public API. |
+| [Search discovery](search-discovery.md) | done | Brave searches for events in trusted posts, filtered by Jev, within a daily budget. |
+| [Link extraction](link-extraction.md) | done | Trusted posts queue their outbound links in `discovery_posts` inside `Discover`. |
+| [Discovered ingest](discovered-ingest.md) | done | Queued links become raw posts through step 1, with a 7-day date window. |
+| [Request logs](request-logs.md) | done | Every third-party request and pipeline step as a row in `logs`. |
+| [Infra](infra.md) | done | One UpCloud VPS with OpenTofu, cloud-init and Haloy. The admin on bunny.net. |
+| [Tag lifecycle](tag-lifecycle.md) | in progress | Proposal, promotion and manual merges are built. Gate, broadness and dormancy are not. |
+| [Source lifecycle](source-lifecycle.md) | in progress | Proposed, active and flagged. Promotion and dormancy are not built. |
+| [Rollout](rollout.md) | in progress | The six phases and which of them run today. |
+| [Post linking](post-linking.md) | designed | Relations between posts. Nothing writes them yet. Duplicates are dropped in step 1. |
+| [Classifier gate](classifier-gate.md) | designed | A shadow gate that flags drifting sources. Not built. |
 
 ## Flow
 
-1. Trusted sources produce posts.
-2. Trusted posts propose tags and seed link extraction and search.
-3. Found URLs enter `link_events`.
-4. `ingest` fetches, extracts and gates them.
-5. Accepted posts join the feed and get linked to duplicates and same-event posts. Their domains become proposed sources.
-6. Proposed sources that keep passing the gate are promoted to active and join step 1.
+1. Trusted sources produce raw posts. Step 1 drops near duplicates and non-articles.
+2. Enrich turns accepted raw posts into posts with a summary, tags and entities.
+3. Trusted posts propose tags and entities, and queue outbound links and event searches.
+4. Search hits Jev keeps and outbound links enter `discovery_posts`.
+5. Discovered ingest fetches them through step 1 and enrich. New domains become proposed sources.
+6. You review proposed sources. An approved source joins step 1.
