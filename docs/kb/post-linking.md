@@ -1,75 +1,75 @@
 # Post linking
 
-**Status:** done
+**Status:** designed
 **Related:** [search-discovery](search-discovery.md), [discovered-ingest](discovered-ingest.md), [link-extraction](link-extraction.md)
 
 ## Summary
 
-Every relation between two posts is a row in `post_links`. This page owns which relations exist, who writes them and how they are detected. Only the links are stored now. How the feed groups them is decided later.
+Relations between two posts are meant to be rows in `discovery_related_posts`. The table exists, but nothing writes or reads it. Today other tables hold what the relations would say, and near duplicates are dropped in step 1.
 
 ## Current state
 
-- `duplicate_of` is written by `CreateFeed` in [feed/store.go](../../internal/service/feed/store.go), `same_event` by `CompleteDiscovery` in [discovery/store.go](../../internal/service/discovery/store.go).
-- `discovered` is written by `Accept` in [ingest/store.go](../../internal/service/ingest/store.go).
-- The feed does not read `post_links` yet.
+- `discovery_related_posts` is in [001_init.sql](../../internal/migrations/001_init.sql). `DiscoveryRelatedPost` in [post.go](../../internal/core/domain/post.go) is unused.
+- Near duplicates are caught by a simhash check in step 1, see below. A duplicate never becomes a post, so no link is stored.
+- Posts about the same event share a row in `discovery_search_query_posts`. See [search-discovery](search-discovery.md).
+- A discovered post's origin is `raw_posts.discovery_post_id` and that row's `from_post_id`. See [discovered-ingest](discovered-ingest.md).
+- The feed groups nothing. Every post is listed flat.
+- Not built: writing any relation, and any feed use of them.
 
 ## Design
 
-### Relations
+### Duplicate check in step 1
 
-| Relation       | From       | To                                     | Written by                                | Metadata                                       |
-| -------------- | ---------- | -------------------------------------- | ----------------------------------------- | ---------------------------------------------- |
-| `discovered`   | Post found | Post whose link or event led to it     | [Discovered ingest](discovered-ingest.md) | `via`: `link` or `search`. `query` for search. |
-| `duplicate_of` | Newer post | Earliest post with near-identical text | Simhash check on insert                   | `distance` in bits                             |
-| `same_event`   | Newer post | Earliest post of the event             | Event matching after event extraction     | `entity`, `action`                             |
+Built. Catches wire copies, for example a TT article republished on several sites.
+
+1. `SetSimhash` in [simhash.go](../../internal/core/service/source/simhash.go) computes a 64-bit simhash of the content before it is saved.
+2. `checkQuality` in [quality.go](../../internal/core/service/source/quality.go) calls `RawPostStore.HasDuplicate` in [raw_post.go](../../internal/adapter/postgres/raw_post.go) before Jev's article check.
+3. `HasDuplicate` looks for any earlier raw post within 7 days whose simhash differs by 3 bits or fewer.
+4. A match sets the raw post to `duplicate`. It is never enriched, so it never becomes a post.
 
 Rules:
 
-- Links point from the newer post to the older one. The older post anchors a group, so `to_post_id` with a relation gives the whole group.
+- The text is the markdown content with link targets removed, so `[text](url)` keeps `text`.
+- Words are lowercased runs of letters and digits. Shingles are 3 words, hashed with FNV-64a. Fewer than 3 words form one shingle.
+- Content without words stores no simhash and is never a duplicate. Otherwise every image-only post would match every other.
+- Earlier means an older `raw_posts.created_at`, then a lower id. `created_at` is set when the content is saved.
+- The check covers every raw post, sourced or discovered, whatever its status or source.
+- A manual override on resync does not skip it.
+- The uint64 hash is stored as its bit pattern in a signed `BIGINT`, so negative values are normal. Enrich copies it to `posts.simhash`, which nothing reads yet.
+
+### Relations
+
+Not built. The planned relations:
+
+| Relation       | From       | To                                  | Metadata                                       |
+| -------------- | ---------- | ----------------------------------- | ---------------------------------------------- |
+| `discovered`   | Post found | Post whose link or search led to it | `via`: `link` or `search`. `query` for search. |
+| `same_event`   | Newer post | Earliest post of the event          | `entity`, `action`                             |
+| `duplicate_of` | Newer post | Earliest near-identical post        | `distance` in bits                             |
+
+Rules:
+
+- Links point from the newer post to the older one. The older post anchors a group.
 - A pair can have several relations. A search hit is often both `discovered` and `same_event`.
 - `follows_up` and `translation_of` from the schema comment stay unused until needed.
-- Newer and older mean insert order, `created_at`. The window is measured back from the new post's `created_at`. `posted_at` comes from feeds, can be missing or wrong, and would move existing anchors.
-
-### Same text: `duplicate_of`
-
-Catches wire copies, for example a TT article republished on several sites.
-
-1. Compute a 64-bit simhash of the post's plain text on insert, from word shingles.
-2. Compare against posts from the window with `bit_count((simhash # $1)::bit(64))`.
-3. Within the distance limit, link the new post to the earliest match.
-4. Trusted duplicates are still inserted. Discovered duplicates are rejected in [discovered ingest](discovered-ingest.md) with `status = 'duplicate'`, since they add nothing.
-
-Plain text is the markdown `content` with link targets removed, so `[text](url)` keeps `text`. Words are lowercased runs of letters and digits. Fewer than 3 words form one shingle. Content without words stores no simhash and never links, otherwise every image-only post would match every other. The uint64 hash is stored as its bit pattern in a signed `BIGINT`, so negative values are normal.
-
-### Same event: `same_event`
-
-1. Event extraction runs on every post. Only searches stay limited to trusted posts, see [search-discovery](search-discovery.md).
-2. After storing a post's events, find other posts with the same lowercased `entity` and `action` in `discovery_events` within the window.
-3. Link the new post to the earliest post of that event.
-
-### Feed
-
-The public feed hides a post with a `duplicate_of` link to an active post. A copy whose original is pending or rejected stays. `same_event` posts are listed flat. Grouping them is a later frontend decision.
 
 ## Schema changes
 
-Both are in [001_init.sql](../../internal/migrations/001_init.sql):
+In [001_init.sql](../../internal/migrations/001_init.sql):
 
-```sql
-simhash BIGINT, -- on posts
-CREATE INDEX IF NOT EXISTS discovery_events_event_idx ON discovery_events (lower(entity), lower(action), searched_at);
-```
-
-`discovery_events_event_idx` is defined in [search-discovery](search-discovery.md) and shipped with this phase, since the event lookup reads it first.
+- `discovery_related_posts`: `from_post_id`, `to_post_id`, `relation`, `metadata`, `created_at`. The primary key is `(from_post_id, to_post_id, relation)`, and a post cannot link to itself.
+- `raw_posts.simhash` and `posts.simhash`, with `posts_simhash_idx`.
 
 ## Defaults
 
-| Parameter            | Value        | Why                             |
-| -------------------- | ------------ | ------------------------------- |
-| Shingle size         | 3 words      | Common for near-duplicate text. |
-| Max Hamming distance | 3 of 64 bits | Wire copies with small edits.   |
-| Window               | 7 days       | News events are short-lived.    |
+| Parameter | Value | Why |
+|---|---|---|
+| `shingleSize` | 3 words | Common for near-duplicate text. |
+| `maxDuplicateDistance` | 3 of 64 bits | Wire copies with small edits. |
+| `duplicateWindowDays` | 7 days | News events are short-lived. |
 
 ## Open questions
 
-- Entity spelling varies, like `Volvo Cars` and `Volvo Personvagnar`. Exact matching misses those. Normalize entities later, similar to tag aliases?
+- `duplicate_of` cannot be written while step 1 drops duplicates. Keep them as posts and hide them in the feed, or drop the relation?
+- `same_event` repeats what `discovery_search_query_posts` already holds. Is a copy in `discovery_related_posts` worth it?
+- Entity spelling varies, like `Volvo Cars` and `Volvo Personvagnar`. Entity aliases and terms now resolve some of these. See [entities](entities.md).
