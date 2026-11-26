@@ -1,90 +1,78 @@
 # Tag lifecycle
 
-**Status:** done
-**Related:** [trust-model](trust-model.md), [classifier-gate](classifier-gate.md)
+**Status:** in progress
+**Related:** [enrich](enrich.md), [categories](categories.md), [trust-model](trust-model.md), [classifier-gate](classifier-gate.md)
 
 ## Summary
 
-New tags are proposed by the LLM, but only go live after enough independent trusted posts agree. Duplicates become aliases, broad tags cannot gate, and unused tags go dormant.
+DeepSeek proposes new tags while enriching trusted posts. A proposed tag goes live once enough trusted posts on enough domains carry it. Duplicates become aliases through a manual merge.
 
 ## Current state
 
-- `tags` holds the key plus `enabled`, `status`, `gate`, `match_rate`, `last_matched_at` and `created_at`.
-- `tag_terms (key, lang, term, matcher)` holds one term per language. `matcher` is a stemmed `phraseto_tsquery` used by cross-language search in [feed/store.go](../../internal/service/feed/store.go) and the admin's `ListAdminPosts` in [post.go](../../internal/adapter/postgres/post.go).
-- `posts.tags TEXT[]` holds keys with no foreign key.
-- [tagged.go](../../internal/service/tagging/tagged.go) runs `TagGenerator` on trusted posts only. [route.go](../../internal/service/tagging/route.go) sends new terms for live tags to `AddTags`, reactivates dormant ones and writes unknown keys to `tag_proposals`.
-- [promote.go](../../internal/service/tagging/promote.go) promotes proposals hourly. [maintain.go](../../internal/service/tagging/maintain.go) recomputes rates, sets `gate` and marks dormancy daily.
-- [tagger.go](../../internal/service/robot/tagger.go) asks Jev one question per active tag, 50 per request, so cost grows with vocabulary size.
+- [001_init.sql](../../internal/migrations/001_init.sql): `tags`, `tag_aliases` and `tag_terms`. `posts.tags TEXT[]` holds keys with no foreign key.
+- [enrich.go](../../internal/core/service/enrich/enrich.go): asks DeepSeek for proposals, saves them for trusted posts and promotes in the post's transaction.
+- [tags.go](../../internal/core/service/enrich/tags.go): two-stage Jev scores categories, then classifiable tags.
+- [tag.go](../../internal/adapter/postgres/tag.go): `ClassifiableTags`, `SaveProposals`, `PromoteTags`, `MergeTag` and the admin `TagOverview`.
+- [admin/tags.go](../../internal/core/service/admin/tags.go): `GET /admin/tags`, `PATCH /admin/tags/{key}` and `POST /admin/tags/merge`.
+- Not built: the duplicate and consistency checks at promotion, broadness and `gate`, backfill of a promoted tag onto older posts, and dormancy. `tag_proposals`, `tag_checked`, `tags.gate`, `tags.match_rate` and `tags.last_matched_at` do not exist.
 
 ## Design
 
-States: `proposed`, `active`, `dormant`. A merged synonym becomes an `alias`.
+States: `proposed` and `active`. A merged tag becomes an alias.
 
-`enabled` is your manual switch, same as on sources. The classifier only uses tags with `enabled = true` and `status = 'active'`. Generator output for a disabled key is dropped, so a disabled tag is never re-proposed or reactivated. The lifecycle never changes `enabled`.
+`enabled` is your manual switch. Jev only scores enabled tags. A proposal for a disabled key adds nothing, so a disabled tag is never re-proposed. The lifecycle never changes `enabled`.
 
 1. **Propose.**
-   - `TagGenerator` runs only on posts whose source is trusted when they are tagged. Untrusted posts are still classified.
-   - Its prompt asks for topic tags only, no sentiment tags like `bullish`. Those can never gate and only add Jev cost.
-   - Output is remapped through `tag_aliases`, then written to `tag_proposals`.
-   - Proposals stay out of `tags`, because search reads `tag_terms` and would surface them.
-2. **Promote.** A periodic job promotes a key when all checks pass:
-   - Support: enough posts from enough distinct domains inside the window. Distinct domains stop one site's house jargon. Only posts whose source is still trusted count, so disabling a source withdraws its support.
-   - Not a duplicate: the term is tested with `to_tsvector(cfg, term) @@ matcher` against active terms in the same language. Only a hit goes to a Jev merge check, one question per hit in one request. The highest score at or above the tag threshold makes the candidate an alias of that tag.
-   - Consistent: Jev scores the candidate on its supporting posts. Most must reach the tag threshold.
-   - Broadness: Jev scores the candidate on recent posts. The same pass is the backfill in step 5, so one set of Jev calls gives both. The match rate sets `gate`.
-   - A daily job recomputes `match_rate` and `gate` for active tags from `posts.tags`, with no Jev calls, since every post is already classified against every active tag.
-3. **Insert.** Promotion reuses `AddTags` to write `tags` and `tag_terms`.
-4. **Alias.**
-   - The alias term is added as another `tag_terms` row under the canonical key. Search, `matcher` and the Tagger question pick it up for free.
-   - `tag_aliases` remaps future generator output.
-   - Proposals for the alias key are deleted. Proposed keys were never on posts, so no posts need rewriting.
-5. **Backfill.** `tag_checked` is one-time, so promotion classifies only the new tag against recent posts and appends matches.
-6. **Dormancy.**
-   - `ListTags` returns only enabled `active` tags, so dormant and disabled tags cost nothing.
-   - `CompleteTagging` updates `last_matched_at`.
-   - A tag with no match inside the dormancy window goes dormant. A new proposal reactivates it and resets `last_matched_at`, so it is not put back to sleep the next day.
-7. **Manual merge.** Admin can merge any tag, whatever its status or switch, into another existing tag, so a dormant duplicate can be folded in too. That is the case where posts are rewritten with `array_replace`, along with `sources.target_tags`.
+   - The enrich DeepSeek call returns up to 5 tags, each with `key`, `term` and `categories`.
+   - The prompt asks for topic tags only, with no sentiment or market direction. It lists up to 300 existing keys, active first.
+   - Keys are normalized and remapped through `tag_aliases`.
+   - Only trusted posts save proposals. A trusted post's source is enabled and `active`.
+   - A new key becomes a `proposed` tag. Only the creating proposal sets its categories, see [categories](categories.md).
+   - A proposed key gets its term in the post's language and goes on the post. Active and disabled keys add nothing, since Jev decides active ones.
+2. **Classify.**
+   - Jev scores classifiable tags on each post after a category stage, see [categories](categories.md).
+   - A classifiable tag is enabled and either active, or proposed and recent. Recent means created, or carried by a post, within 30 days.
+   - A score of 0.8 or more adds the key to `posts.tags`.
+   - A stale proposal drops out of Jev without a cleanup job. It stays in `tags`.
+3. **Promote.**
+   - After the post is inserted, `PromoteTags` checks each proposed key on it.
+   - A key becomes `active` once 5 posts carry it, from enabled and active sources, on 3 distinct domains, created within 30 days.
+   - Keys are locked in key order, so two posts cannot deadlock.
+   - A promoted tag keeps its terms and categories.
+4. **Show.** `posts.tags` holds active and proposed keys. The feed shows only enabled, active ones.
+5. **Merge.** `MergeTag` folds tag `from` into an existing tag `to`, in one transaction:
+   - It copies `from`'s terms, categories and entity links to `to`.
+   - It rewrites `posts.tags` with `array_replace` and drops duplicates.
+   - It moves `from`'s aliases to `to` and adds `from` as an alias.
+   - It deletes `from`.
+6. **Type.** `tags.type` is `quality` or `sentiment`, and new tags get `quality`. Active quality tags are listed to the events prompt as action keys.
 
 ## Schema changes
 
+All in [001_init.sql](../../internal/migrations/001_init.sql):
+
 ```sql
-ALTER TABLE tags ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT true;
-ALTER TABLE tags ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'; -- active | dormant
-ALTER TABLE tags ADD COLUMN IF NOT EXISTS gate BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE tags ADD COLUMN IF NOT EXISTS match_rate REAL;
-ALTER TABLE tags ADD COLUMN IF NOT EXISTS last_matched_at TIMESTAMPTZ;
-ALTER TABLE tags ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
-
-CREATE TABLE IF NOT EXISTS tag_proposals (
-  key TEXT NOT NULL,
-  lang TEXT NOT NULL,
-  term TEXT NOT NULL,
-  post_id UUID NOT NULL REFERENCES posts (id) ON DELETE CASCADE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (key, post_id)
-);
-
-CREATE TABLE IF NOT EXISTS tag_aliases (
-  alias TEXT PRIMARY KEY,
-  key TEXT NOT NULL REFERENCES tags (key) ON DELETE CASCADE
-);
+CREATE TABLE tags (key TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT true, status TEXT NOT NULL DEFAULT 'active', type TEXT NOT NULL DEFAULT 'quality', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE tag_aliases (alias TEXT PRIMARY KEY, key TEXT NOT NULL REFERENCES tags (key) ON DELETE CASCADE, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), CHECK (alias <> key));
+CREATE TABLE tag_terms (key TEXT NOT NULL REFERENCES tags (key) ON DELETE CASCADE, lang TEXT NOT NULL, term TEXT NOT NULL, matcher tsquery GENERATED ALWAYS AS (...) STORED, PRIMARY KEY (key, lang, term));
 ```
+
+`matcher` is a stemmed `phraseto_tsquery` per language. [003_categories.sql](../../internal/migrations/003_categories.sql) seeds 137 tags as active.
 
 ## Defaults
 
 | Parameter | Value | Why |
 |---|---|---|
-| Support posts | 3 | Filters one-off inventions. |
-| Distinct domains | 2 | Filters single-site jargon. |
-| Support window | 30 days | Old proposals stop counting. |
-| Gate match rate | below 20% | Broader tags cannot filter. |
-| Broadness and backfill set | Last 7 days, at most 200 posts | Recent feed gets the tag, and the rate comes for free. |
-| Min sample for `gate = true` | 20 posts | A tiny sample gives a meaningless rate. |
-| Rate recompute window | 30 days of `posts.tags` | Stable without Jev calls. |
-| Dormancy window | 90 days | Drops dead tags from Jev calls. |
-
-All values are untested starting points.
+| Tag proposals per post | 5 | `maxProposals`. |
+| Tag keys in prompt | 300 | `maxTagKeys`. |
+| Tag threshold | 0.8 | `tagThreshold`. |
+| Proposed tag recency | 30 days | Stale proposals stop costing Jev. |
+| Promotion | 5 trusted posts, 3 domains, 30 days | Filters one-off inventions and single-site jargon. |
+| Tag key | 1 to 40 characters | `validTagKey` in the admin. |
+| Tag cache TTL | 1 minute | `tagCacheTTL`. |
 
 ## Open questions
 
-- None. Existing sentiment tags stay and get `gate = false` from the first broadness run, see [rollout](rollout.md).
+- Whether promotion needs a duplicate check against active terms, now that merge is manual.
+- Whether unused tags should go dormant to cut Jev cost.
+- Whether a promoted tag should be backfilled onto recent posts.
