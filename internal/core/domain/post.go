@@ -30,6 +30,7 @@ type RawPost struct {
 	Status     string     `json:"status"` // pending | accepted | rejected | duplicate | failed | missing
 	RetryCount int        `json:"retryCount"`
 	CreatedAt  time.Time  `json:"createdAt"`
+	FetchedAt  *time.Time `json:"fetchedAt"` // First time content arrived, NULL until then
 	Title      string     `json:"title"`
 	Authors    []string   `json:"authors"`
 	PostedAt   *time.Time `json:"postedAt"`
@@ -62,6 +63,7 @@ type Post struct {
 	PostedAt     *time.Time `json:"postedAt"`
 	Authors      []string   `json:"authors"`
 	CreatedAt    time.Time  `json:"createdAt"`
+	FetchedAt    time.Time  `json:"fetchedAt"`
 	Simhash      *int64     `json:"-"`
 }
 

@@ -642,3 +642,55 @@ func TestGetAdminPost(t *testing.T) {
 		}
 	}
 }
+
+func TestSavePostFetchedAt(t *testing.T) {
+	db, _, base := rawPostDB(t)
+	ctx := context.Background()
+	s := NewPostStore(db)
+	t1 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(48 * time.Hour)
+	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: "https://a.example/fetched", Lang: "sv", Title: "t", ShortContent: "s", Content: "c", FetchedAt: t1}
+
+	save := func(p domain.Post, contentAt time.Time) {
+		t.Helper()
+
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
+			p, _, err = s.SavePost(ctx, tx, p, contentAt)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(label string) {
+		t.Helper()
+
+		var id string
+		if err := db.QueryRow(ctx, `SELECT id FROM posts WHERE url = $1`, p.URL).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := s.GetPost(ctx, id)
+		if err != nil || !got.FetchedAt.Equal(t1) {
+			t.Errorf("%s: get fetchedAt %v want %v, %v", label, got.FetchedAt, t1, err)
+		}
+
+		_, posts := listIDs(t, s, domain.PostFilter{})
+		if len(posts) != 1 || !posts[0].FetchedAt.Equal(t1) {
+			t.Errorf("%s: list %+v want fetchedAt %v", label, posts, t1)
+		}
+	}
+
+	save(p, time.Now().Add(-time.Hour))
+	check("insert")
+
+	p.Title, p.FetchedAt = "t2", t2
+	save(p, time.Now().Add(time.Minute))
+
+	var title string
+	if err := db.QueryRow(ctx, `SELECT title FROM posts WHERE url = $1`, p.URL).Scan(&title); err != nil || title != "t2" {
+		t.Fatalf("overwrite title %q, %v", title, err)
+	}
+
+	check("overwrite")
+}

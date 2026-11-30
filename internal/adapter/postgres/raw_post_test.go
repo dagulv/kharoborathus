@@ -528,3 +528,64 @@ func TestHasDuplicateByContentTime(t *testing.T) {
 		t.Errorf("a must be the duplicate: %v, %v", dup, err)
 	}
 }
+
+func TestSaveContentFetchedAt(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+	hash := int64(1)
+
+	p, _, err := s.ClaimRawPost(ctx, Claim{URL: "https://a.example/fetched", Lang: base.Lang, SourceID: base.SourceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if p.FetchedAt != nil {
+		t.Errorf("claimed row has fetchedAt %v", p.FetchedAt)
+	}
+
+	p.Lang, p.Content, p.Simhash = base.Lang, base.Content, &hash
+
+	saved, err := s.SaveContent(ctx, p)
+	if err != nil || saved.FetchedAt == nil || time.Since(*saved.FetchedAt) > time.Minute {
+		t.Fatalf("saved fetchedAt %v, %v", saved.FetchedAt, err)
+	}
+
+	got, err := s.GetRawPost(ctx, p.ID)
+	if err != nil || got.FetchedAt == nil || !got.FetchedAt.Equal(*saved.FetchedAt) {
+		t.Fatalf("got fetchedAt %v want %v, %v", got.FetchedAt, saved.FetchedAt, err)
+	}
+
+	first := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'rejected', fetched_at = $2, created_at = now() - interval '1 day' WHERE id = $1`, p.ID, first); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := s.GetRawPost(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	re, ok, err := s.Reclaim(ctx, p.ID)
+	if err != nil || !ok {
+		t.Fatalf("reclaim ok %v, %v", ok, err)
+	}
+
+	again, err := s.SaveContent(ctx, re)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if again.FetchedAt == nil || !again.FetchedAt.Equal(first) {
+		t.Errorf("saved again fetchedAt %v want %v", again.FetchedAt, first)
+	}
+
+	got, err = s.GetRawPost(ctx, p.ID)
+	if err != nil || got.FetchedAt == nil || !got.FetchedAt.Equal(first) {
+		t.Errorf("got fetchedAt %v want %v, %v", got.FetchedAt, first, err)
+	}
+
+	if !got.CreatedAt.After(before.CreatedAt) {
+		t.Errorf("createdAt %v did not move past %v", got.CreatedAt, before.CreatedAt)
+	}
+}

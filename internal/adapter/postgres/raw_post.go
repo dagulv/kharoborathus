@@ -31,7 +31,8 @@ const rawPostColumns = `
 	status,
 	retry_count,
 	created_at,
-	discovery_post_id`
+	discovery_post_id,
+	fetched_at`
 
 // The content column, which carries what the fetch and extraction found until the post is created.
 type rawContent struct {
@@ -107,10 +108,10 @@ func (s *RawPostStore) SaveContent(ctx context.Context, p domain.RawPost) (domai
 
 	if err := s.db.QueryRow(ctx, `
 		UPDATE raw_posts
-		SET source_id = coalesce(NULLIF($2, '')::uuid, source_id), domain_id = $3, lang = $4, raw_content = $5, content = $6, simhash = $7, created_at = now()
+		SET source_id = coalesce(NULLIF($2, '')::uuid, source_id), domain_id = $3, lang = $4, raw_content = $5, content = $6, simhash = $7, created_at = now(), fetched_at = COALESCE(fetched_at, now())
 		WHERE id = $1
-		RETURNING created_at
-		`, p.ID, p.SourceID, p.DomainID, p.Lang, p.RawContent, content, p.Simhash).Scan(&p.CreatedAt); err != nil {
+		RETURNING created_at, fetched_at
+		`, p.ID, p.SourceID, p.DomainID, p.Lang, p.RawContent, content, p.Simhash).Scan(&p.CreatedAt, &p.FetchedAt); err != nil {
 		return p, fmt.Errorf("err save raw post content %s: %w", p.URL, err)
 	}
 
@@ -269,6 +270,7 @@ func scanRawPost(row pgx.Row, p domain.RawPost) (domain.RawPost, error) {
 		&p.RetryCount,
 		&p.CreatedAt,
 		&discoveryPostID,
+		&p.FetchedAt,
 	); err != nil {
 		return p, err
 	}

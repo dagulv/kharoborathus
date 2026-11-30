@@ -192,7 +192,13 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 		summary = excerpt(p.Content)
 	}
 
+	fetchedAt := p.CreatedAt
+	if p.FetchedAt != nil {
+		fetchedAt = *p.FetchedAt
+	}
+
 	post := domain.Post{
+		FetchedAt:    fetchedAt,
 		SourceID:     p.SourceID,
 		URL:          p.URL,
 		Lang:         p.Lang,

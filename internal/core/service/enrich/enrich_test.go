@@ -619,3 +619,45 @@ func TestEnrichProposalCategories(t *testing.T) {
 		t.Errorf("prompt misses %q", want)
 	}
 }
+
+func TestEnrichCarriesFetchedAt(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	first := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+
+	if _, err := f.db.Exec(ctx, `UPDATE raw_posts SET fetched_at = $2 WHERE id = $1`, raw.ID, first); err != nil {
+		t.Fatal(err)
+	}
+
+	fetchedAt := func() (at time.Time) {
+		t.Helper()
+
+		if err := f.db.QueryRow(ctx, `SELECT fetched_at FROM posts WHERE url = $1`, raw.URL).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+
+		return at
+	}
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fetchedAt(); !got.Equal(first) {
+		t.Fatalf("post fetchedAt %v want the raw post's %v", got, first)
+	}
+
+	raw.Title = "Volvo köper igen"
+	if _, err := f.rawPosts.SaveContent(ctx, raw); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fetchedAt(); !got.Equal(first) {
+		t.Errorf("fetchedAt after resync %v want %v", got, first)
+	}
+}
