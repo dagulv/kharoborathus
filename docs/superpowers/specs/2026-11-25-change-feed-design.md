@@ -114,7 +114,7 @@ Snapshots are built at flush, so they hold the transaction's final state. A tag 
 **Entity**: `id`, `key`, `name`, `kind`, `status`, `enabled`, `tags`, `aliases`, `createdAt`.
 
 - `status` and `enabled` are in, so consumers see promotions and disables. `focus` stays out, as in the public API.
-- `tags` holds enabled, active tag keys, like `GET /entities`.
+- `tags` holds every tag key linked to the entity, proposed and disabled ones included. Consumers show the ones whose latest tag change is enabled and active, as `GET /entities` does. A tag promotion or disable then needs no entity change.
 - Terms stay out. A new term is saved on almost every link, and would make an update per post.
 - A `removed` entity snapshot is its last state plus `mergedInto`, the target's UUID.
 
