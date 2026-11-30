@@ -1,7 +1,7 @@
 # Entities
 
 **Status:** done
-**Related:** [search-discovery](search-discovery.md), [categories](categories.md), [enrich](enrich.md), [tag-lifecycle](tag-lifecycle.md)
+**Related:** [search-discovery](search-discovery.md), [categories](categories.md), [enrich](enrich.md), [tag-lifecycle](tag-lifecycle.md), [change-feed](change-feed.md)
 
 ## Summary
 
@@ -49,12 +49,14 @@ Entities are locked in key order, so two posts cannot deadlock.
 
 **Public API.**
 
-- `GET /entities` answers active, enabled entities with `key`, `name`, `kind`, `terms`, `tags` and `strength`. Status, focus and enabled stay out. It is ordered by strength, then key, and never null.
+- `GET /entities` answers active, enabled entities with `id`, `key`, `name`, `kind`, `terms`, `tags` and `strength`. Status, focus and enabled stay out. It is ordered by strength, then key, and never null.
 - Filters are `kind`, `tag`, `category`, `limit` and `offset`. The limits are the posts route's.
 - `tags` holds enabled, active tags only. The `tag` and `category` filters count those too.
+- `id` is a UUID that never changes, so a merge can point at the target. A `GET /entities/{key}` answer has it too.
 - `GET /entities/{key}` answers one entity. An alias key gives its target. An unknown, proposed or disabled entity gives 404.
 - `GET /posts?entity=<key>` keeps posts linked to the entity. Repeating it needs every entity, like `tag`. At most 10 distinct keys. A proposed, disabled or unknown key gives an empty list.
 - A post carries `entities`, the keys of its enabled, active linked entities ordered by key.
+- A post also carries `fetchedAt` and `source`, see [change-feed](change-feed.md) and [trust-model](trust-model.md). `fetchedAt` is when its content first arrived.
 
 **Admin.**
 
@@ -75,6 +77,9 @@ Merging entity `from` into `to` runs in one transaction:
 - Search queries of `from` are renamed to `to`.
 - `to` is focused if either was.
 - `from` is deleted, and `to` is checked for promotion.
+- The feed gets `post_entity` changes for the moved and removed links, `entity removed` for `from` with `mergedInto`, and `entity updated` for `to`.
+
+Promotion and admin edits to `enabled`, `kind`, `name` and tags also reach the feed, see [change-feed](change-feed.md).
 
 ## Schema changes
 
