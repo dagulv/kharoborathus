@@ -93,7 +93,7 @@ Throwaway. Answers the open questions before Task 2 changes `dbtest`. No commit.
 **Files:** Modify `.github/workflows/deploy.yml`
 
 - [ ] **Step 1:** Add a `test` job on PRs and on main. Steps: checkout and setup-go with the same pinned SHAs as `migrate`; cache `~/.cache/embedded-postgres` and `~/.cache/kharoborathus` with the pinned `actions/cache` SHA the user approves; `go vet ./...`; `go test -json ./... > test.json`.
-- [ ] **Step 2:** Fail the job if `test.json` has any `"Action":"skip"` or `"Action":"fail"`. Print the names of skipped tests.
+- [ ] **Step 2:** Fail the job if `test.json` has any `"Action":"fail"`, or any `"Action":"skip"` event that names a `Test`. Packages without test files emit a skip with no `Test`; those are fine. Print the names of skipped tests.
 - [ ] **Step 3:** Make `migrate` and the deploy jobs need `test`.
 - [ ] **Step 4:** Ask the user before pushing a branch to check it.
 - [ ] **Step 5:** Commit `ci: run go tests and fail on skips`.
