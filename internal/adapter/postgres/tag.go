@@ -96,6 +96,12 @@ func (s *TagStore) SaveProposals(ctx context.Context, tx pgx.Tx, lang string, pr
 			return nil, fmt.Errorf("err save proposed tag %s: %w", key, err)
 		}
 
+		if created != "" {
+			if err := record(ctx, tx, domain.ChangeTag, domain.OpCreated, created); err != nil {
+				return nil, err
+			}
+		}
+
 		if created != "" && len(p.Categories) > 0 {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO category_tags (category, tag)
@@ -221,7 +227,10 @@ func (s *TagStore) TagOverview(ctx context.Context) (o domain.TagOverview, err e
 }
 
 func (s *TagStore) SetTagEnabled(ctx context.Context, key string, enabled bool) error {
-	if _, err := s.db.Exec(ctx, `UPDATE tags SET enabled = $2 WHERE key = $1`, key, enabled); err != nil {
+	if _, err := s.db.Exec(ctx, `
+		WITH u AS (UPDATE tags SET enabled = $2 WHERE key = $1 AND enabled IS DISTINCT FROM $2 RETURNING key)
+		INSERT INTO changes (kind, op, ref) SELECT 'tag', 'updated', key FROM u
+		`, key, enabled); err != nil {
 		return fmt.Errorf("err set tag %s enabled: %w", key, err)
 	}
 
@@ -288,6 +297,14 @@ func (s *TagStore) MergeTag(ctx context.Context, from, to string) error {
 		return fmt.Errorf("err add alias: %w", err)
 	}
 
+	if err := recordRemoved(ctx, tx, domain.ChangeTag, from, map[string]any{"mergedInto": to}); err != nil {
+		return err
+	}
+
+	if err := record(ctx, tx, domain.ChangeTag, domain.OpUpdated, to); err != nil {
+		return err
+	}
+
 	if _, err := tx.Exec(ctx, `DELETE FROM tags WHERE key = $1`, from); err != nil {
 		return fmt.Errorf("err delete tag: %w", err)
 	}
@@ -341,6 +358,10 @@ func (s *TagStore) PromoteTags(ctx context.Context, tx pgx.Tx, keys []string) ([
 
 		if err != nil {
 			return nil, fmt.Errorf("err promote tag %s: %w", key, err)
+		}
+
+		if err := record(ctx, tx, domain.ChangeTag, domain.OpUpdated, done); err != nil {
+			return nil, err
 		}
 
 		promoted = append(promoted, done)

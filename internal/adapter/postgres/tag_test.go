@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -327,5 +328,207 @@ func TestPromoteTags(t *testing.T) {
 
 	if want := []string{"disabled_source", "four_posts", "ipo", "new_factory", "old_post", "two_domains"}; !slices.Equal(left, want) {
 		t.Errorf("still proposed %v, want %v", left, want)
+	}
+}
+
+func countChanges(t *testing.T, db *database.Database, kind string) int {
+	t.Helper()
+
+	var n int
+	if err := db.QueryRow(context.Background(), `SELECT count(*) FROM changes WHERE kind = $1 AND pos IS NOT NULL`, kind).Scan(&n); err != nil {
+		t.Fatalf("err count %s changes: %v", kind, err)
+	}
+
+	return n
+}
+
+func TestSaveProposalsRecords(t *testing.T) {
+	db, s := tagDB(t)
+	ctx := context.Background()
+
+	if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		_, err := s.SaveProposals(ctx, tx, "sv", []Proposal{
+			{Key: "share_buyback", Term: "återköp"},
+			{Key: "share_buyback", Term: "återköp"},
+			{Key: "new_factory", Term: "ny fabrik"},
+			{Key: "acquisition", Term: "köp"},
+			{Key: "takeover", Term: "övertagande"},
+			{Key: "ipo", Term: "börsnotering"},
+		})
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := one(t, changesOf(t, db, domain.ChangeTag, "share_buyback"), "new tag")
+
+	if c.Op != domain.OpCreated {
+		t.Errorf("op = %q, want %s", c.Op, domain.OpCreated)
+	}
+
+	data := dataOf(t, c)
+
+	if data["key"] != "share_buyback" || data["status"] != domain.StatusProposed {
+		t.Errorf("data key, status = %v, %v, want share_buyback, proposed", data["key"], data["status"])
+	}
+
+	if n := countChanges(t, db, domain.ChangeTag); n != 1 {
+		t.Errorf("tag changes = %d, want 1, existing keys and aliases record nothing", n)
+	}
+}
+
+func TestPromoteTagsRecords(t *testing.T) {
+	db, s := tagDB(t)
+	ctx := context.Background()
+
+	for _, key := range []string{"promote_ok", "stays_proposed"} {
+		if _, err := db.Exec(ctx, `INSERT INTO tags (key, status) VALUES ($1, 'proposed')`, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := range 5 {
+		site := fmt.Sprintf("https://p%d.example", i%3)
+		domainID, sourceID := seedSource(t, db, site, fmt.Sprintf("%s/feed%d", site, i))
+
+		if _, err := db.Exec(ctx, `UPDATE sources SET enabled = true, status = 'active' WHERE id = $1`, sourceID); err != nil {
+			t.Fatal(err)
+		}
+
+		seedPost(t, db, sourceID, domainID, fmt.Sprintf("%s/%d", site, i), "sv", "t", []string{"promote_ok"}, "0", "0")
+	}
+
+	domainID, sourceID := seedSource(t, db, "https://q.example", "https://q.example/feed")
+	seedPost(t, db, sourceID, domainID, "https://q.example/1", "sv", "t", []string{"stays_proposed"}, "0", "0")
+
+	if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		_, err := s.PromoteTags(ctx, tx, []string{"promote_ok", "stays_proposed", "acquisition"})
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := one(t, changesOf(t, db, domain.ChangeTag, "promote_ok"), "promoted tag")
+
+	if c.Op != domain.OpUpdated {
+		t.Errorf("op = %q, want %s", c.Op, domain.OpUpdated)
+	}
+
+	if status := dataOf(t, c)["status"]; status != domain.StatusActive {
+		t.Errorf("data status = %v, want active", status)
+	}
+
+	if n := countChanges(t, db, domain.ChangeTag); n != 1 {
+		t.Errorf("tag changes = %d, want 1, tags that stay proposed or are active record nothing", n)
+	}
+}
+
+func TestSetTagEnabledRecords(t *testing.T) {
+	db, s := tagDB(t)
+	ctx := context.Background()
+
+	set := func(key string, enabled bool) {
+		t.Helper()
+
+		if err := s.SetTagEnabled(ctx, key, enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	set("acquisition", false)
+
+	c := one(t, changesOf(t, db, domain.ChangeTag, "acquisition"), "disabled tag")
+
+	if c.Op != domain.OpUpdated {
+		t.Errorf("op = %q, want %s", c.Op, domain.OpUpdated)
+	}
+
+	if enabled := dataOf(t, c)["enabled"]; enabled != false {
+		t.Errorf("data enabled = %v, want false", enabled)
+	}
+
+	set("acquisition", false)
+	set("contract", true)
+	set("missing", true)
+
+	if n := countChanges(t, db, domain.ChangeTag); n != 1 {
+		t.Errorf("tag changes = %d, want 1, an unchanged value or unknown key records nothing", n)
+	}
+
+	set("acquisition", true)
+
+	changes := changesOf(t, db, domain.ChangeTag, "acquisition")
+
+	if len(changes) != 2 {
+		t.Fatalf("acquisition changes = %d, want 2: %+v", len(changes), changes)
+	}
+
+	if enabled := dataOf(t, changes[1])["enabled"]; enabled != true {
+		t.Errorf("data enabled = %v, want true", enabled)
+	}
+}
+
+func TestMergeTagRecords(t *testing.T) {
+	db := dbtest.New(t)
+	ctx := context.Background()
+
+	if _, err := db.Exec(ctx, `
+		INSERT INTO tags (key) VALUES ('from'), ('to');
+		INSERT INTO tag_aliases (alias, key) VALUES ('older', 'from');
+		`); err != nil {
+		t.Fatal(err)
+	}
+
+	domainID, sourceID := seedSource(t, db, "https://a.example", "https://a.example/feed")
+	postID := seedPost(t, db, sourceID, domainID, "https://a.example/1", "en", "One", []string{"from"}, "0", "0")
+
+	s := NewTagStore(db)
+
+	if err := s.MergeTag(ctx, "from", "from"); !errors.Is(err, domain.ErrMergeSelf) {
+		t.Fatalf("self: %v", err)
+	}
+
+	if n := countChanges(t, db, domain.ChangeTag); n != 0 {
+		t.Fatalf("tag changes after a refused merge = %d, want 0", n)
+	}
+
+	if err := s.MergeTag(ctx, "from", "to"); err != nil {
+		t.Fatal(err)
+	}
+
+	removed := one(t, changesOf(t, db, domain.ChangeTag, "from"), "merged away tag")
+
+	if removed.Op != domain.OpRemoved {
+		t.Errorf("from op = %q, want %s", removed.Op, domain.OpRemoved)
+	}
+
+	removedData := dataOf(t, removed)
+
+	if removedData["key"] != "from" || removedData["mergedInto"] != "to" {
+		t.Errorf("from data key, mergedInto = %v, %v, want from, to", removedData["key"], removedData["mergedInto"])
+	}
+
+	updated := one(t, changesOf(t, db, domain.ChangeTag, "to"), "merge target")
+
+	if updated.Op != domain.OpUpdated {
+		t.Errorf("to op = %q, want %s", updated.Op, domain.OpUpdated)
+	}
+
+	if aliases := sortedStrings(t, dataOf(t, updated)["aliases"]); !slices.Equal(aliases, []string{"from", "older"}) {
+		t.Errorf("to aliases = %v, want [from older]", aliases)
+	}
+
+	if posOf(t, removed) >= posOf(t, updated) {
+		t.Errorf("removed pos %s, updated pos %s, want removed first", removed.ID, updated.ID)
+	}
+
+	if n := countChanges(t, db, domain.ChangePost); n != 0 {
+		t.Errorf("post changes = %d, want 0, merging rewrites posts.tags without recording %s", n, postID)
+	}
+
+	if n := countChanges(t, db, domain.ChangeTag); n != 2 {
+		t.Errorf("tag changes = %d, want 2", n)
 	}
 }
