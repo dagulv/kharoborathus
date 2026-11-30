@@ -1444,8 +1444,8 @@ func TestSetEntityTagsRecords(t *testing.T) {
 			t.Errorf("data id = %v, want %s", data["id"], id)
 		}
 
-		if got := sortedStrings(t, data["tags"]); !slices.Equal(got, []string{"batteries"}) {
-			t.Errorf("data tags = %v, want only the enabled, active [batteries]", got)
+		if got := sortedStrings(t, data["tags"]); !slices.Equal(got, []string{"batteries", "new_tech"}) {
+			t.Errorf("data tags = %v, want every linked key [batteries new_tech]", got)
 		}
 
 		if n := f.committedChanges(); n != 1 {

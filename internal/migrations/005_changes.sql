@@ -70,9 +70,9 @@ CREATE FUNCTION entity_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE AS $$
     'status', e.status,
     'enabled', e.enabled,
     'tags', COALESCE((
-      SELECT jsonb_agg(t.key ORDER BY t.key)
-      FROM entity_tags et JOIN tags t ON t.key = et.tag
-      WHERE et.entity = e.key AND t.enabled AND t.status = 'active'
+      SELECT jsonb_agg(et.tag ORDER BY et.tag)
+      FROM entity_tags et
+      WHERE et.entity = e.key
     ), '[]'::jsonb),
     'aliases', COALESCE((SELECT jsonb_agg(a.alias ORDER BY a.alias) FROM entity_aliases a WHERE a.key = e.key), '[]'::jsonb),
     'createdAt', e.created_at

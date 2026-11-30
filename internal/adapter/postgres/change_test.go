@@ -473,8 +473,8 @@ func TestSnapshots(t *testing.T) {
 		t.Errorf("entity id, key, status, enabled = %v, %v, %v, %v", entity["id"], entity["key"], entity["status"], entity["enabled"])
 	}
 
-	if got := sortedStrings(t, entity["tags"]); !slices.Equal(got, []string{"batteries"}) {
-		t.Errorf("entity tags = %v, want only the enabled, active [batteries]", got)
+	if got := sortedStrings(t, entity["tags"]); !slices.Equal(got, []string{"batteries", "new_tech", "old_tech"}) {
+		t.Errorf("entity tags = %v, want every linked key [batteries new_tech old_tech]", got)
 	}
 
 	if got := sortedStrings(t, entity["aliases"]); !slices.Equal(got, []string{"volvo"}) {
@@ -508,6 +508,27 @@ func TestSnapshots(t *testing.T) {
 
 	if got := sortedStrings(t, tag["aliases"]); !slices.Equal(got, []string{"battery"}) {
 		t.Errorf("tag aliases = %v, want [battery]", got)
+	}
+}
+
+func TestEntitySnapshotListsEveryTag(t *testing.T) {
+	f := changeDB(t)
+
+	// changeDB links volvo_cars to batteries (active, enabled), new_tech (proposed) and old_tech (disabled).
+	entity := f.snapshot(`SELECT entity_change($1::uuid)`, f.entityID)
+
+	got, ok := entity["tags"].([]any)
+	if !ok {
+		t.Fatalf("entity tags is not a list: %#v", entity["tags"])
+	}
+
+	keys := make([]string, 0, len(got))
+	for _, k := range got {
+		keys = append(keys, k.(string))
+	}
+
+	if want := []string{"batteries", "new_tech", "old_tech"}; !slices.Equal(keys, want) {
+		t.Errorf("entity tags = %v, want %v, every linked key ordered by key", keys, want)
 	}
 }
 
