@@ -578,6 +578,43 @@ func TestFlushScales(t *testing.T) {
 	}
 }
 
+func TestSnapshotsIgnoreSessionTimeZone(t *testing.T) {
+	f := changeDB(t)
+	ctx := context.Background()
+
+	conn, err := f.db.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("err acquire: %v", err)
+	}
+	defer conn.Release()
+	defer conn.Exec(ctx, `RESET timezone`)
+
+	snap := func(zone string) (post, entity string) {
+		t.Helper()
+
+		if _, err := conn.Exec(ctx, `SET timezone = '`+zone+`'`); err != nil {
+			t.Fatalf("err set timezone %s: %v", zone, err)
+		}
+
+		if err := conn.QueryRow(ctx, `SELECT change_data('post', $1)::text, change_data('entity', $2)::text`, f.postID, f.entityID).Scan(&post, &entity); err != nil {
+			t.Fatalf("err snapshot under %s: %v", zone, err)
+		}
+
+		return post, entity
+	}
+
+	utcPost, utcEntity := snap("UTC")
+	tokyoPost, tokyoEntity := snap("Asia/Tokyo")
+
+	if utcPost != tokyoPost {
+		t.Errorf("post data differs by session zone:\nUTC:   %s\nTokyo: %s", utcPost, tokyoPost)
+	}
+
+	if utcEntity != tokyoEntity {
+		t.Errorf("entity data differs by session zone:\nUTC:   %s\nTokyo: %s", utcEntity, tokyoEntity)
+	}
+}
+
 func TestListChanges(t *testing.T) {
 	f := changeDB(t)
 	ctx := context.Background()

@@ -38,7 +38,8 @@ CREATE FUNCTION source_trust(source_id UUID) RETURNS JSONB LANGUAGE sql STABLE A
   WHERE s.id = source_id
 $$;
 
-CREATE FUNCTION post_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE AS $$
+-- Each snapshot sets its own zone, so timestamps render the same in every session.
+CREATE FUNCTION post_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE SET timezone = 'UTC' AS $$
   SELECT jsonb_build_object(
     'id', p.id,
     'url', p.url,
@@ -61,7 +62,7 @@ CREATE FUNCTION post_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE AS $$
   WHERE p.id = post_change.id
 $$;
 
-CREATE FUNCTION entity_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE AS $$
+CREATE FUNCTION entity_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE SET timezone = 'UTC' AS $$
   SELECT jsonb_build_object(
     'id', e.id,
     'key', e.key,
@@ -81,7 +82,7 @@ CREATE FUNCTION entity_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE AS $$
   WHERE e.id = entity_change.id
 $$;
 
-CREATE FUNCTION post_entity_change(post_id UUID, entity_id UUID) RETURNS JSONB LANGUAGE sql STABLE AS $$
+CREATE FUNCTION post_entity_change(post_id UUID, entity_id UUID) RETURNS JSONB LANGUAGE sql STABLE SET timezone = 'UTC' AS $$
   SELECT jsonb_build_object(
     'postId', pe.post_id,
     'entityId', e.id,
@@ -93,7 +94,7 @@ CREATE FUNCTION post_entity_change(post_id UUID, entity_id UUID) RETURNS JSONB L
   WHERE pe.post_id = post_entity_change.post_id AND e.id = post_entity_change.entity_id
 $$;
 
-CREATE FUNCTION source_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE AS $$
+CREATE FUNCTION source_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE SET timezone = 'UTC' AS $$
   SELECT jsonb_build_object(
     'id', s.id,
     'url', s.url,
@@ -107,7 +108,7 @@ CREATE FUNCTION source_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE AS $$
   WHERE s.id = source_change.id
 $$;
 
-CREATE FUNCTION tag_change(key TEXT) RETURNS JSONB LANGUAGE sql STABLE AS $$
+CREATE FUNCTION tag_change(key TEXT) RETURNS JSONB LANGUAGE sql STABLE SET timezone = 'UTC' AS $$
   SELECT jsonb_build_object(
     'key', t.key,
     'status', t.status,
