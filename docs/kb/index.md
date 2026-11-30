@@ -18,6 +18,7 @@ Grow beyond hand-picked sources without losing quality. Scale slowly and prefer 
 | [Enrich](enrich.md) | done | Step 2, off peak: summary, tags, entities and discovery for accepted raw posts. |
 | [Categories](categories.md) | done | Groups of tags for browsing and for Jev's first pass. |
 | [Entities](entities.md) | done | Specific topics posts are about: extraction, promotion, focus, merge and the public API. |
+| [Change feed](change-feed.md) | done | Every write as an ordered change with a snapshot, served at `GET /changes`. |
 | [Search discovery](search-discovery.md) | done | Brave searches for events in trusted posts, filtered by Jev, within a daily budget. |
 | [Link extraction](link-extraction.md) | done | Trusted posts queue their outbound links in `discovery_posts` inside `Discover`. |
 | [Discovered ingest](discovered-ingest.md) | done | Queued links become raw posts through step 1, with a 7-day date window. |
