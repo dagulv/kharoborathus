@@ -509,3 +509,70 @@ func TestSnapshots(t *testing.T) {
 		t.Errorf("tag aliases = %v, want [battery]", got)
 	}
 }
+
+func TestListChanges(t *testing.T) {
+	f := changeDB(t)
+	ctx := context.Background()
+	store := NewChangeStore(f.db)
+	link := f.postID + ":" + f.entityID
+	before := f.clock()
+
+	// One transaction each, so each gets its own position.
+	f.tx(func(tx pgx.Tx) error { return record(ctx, tx, domain.ChangePost, domain.OpCreated, f.postID) })
+	f.tx(func(tx pgx.Tx) error { return record(ctx, tx, domain.ChangeEntity, domain.OpCreated, f.entityID) })
+	f.tx(func(tx pgx.Tx) error { return record(ctx, tx, domain.ChangePostEntity, domain.OpCreated, link) })
+
+	// A pending change has no position yet and must stay invisible.
+	pending, err := f.db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("err begin pending: %v", err)
+	}
+	defer pending.Rollback(ctx)
+
+	if err := record(ctx, pending, domain.ChangeTag, domain.OpCreated, "batteries"); err != nil {
+		t.Fatalf("err record pending: %v", err)
+	}
+
+	post := one(t, changesOf(t, f.db, "post", f.postID), "post")
+	entity := one(t, changesOf(t, f.db, "entity", f.entityID), "entity")
+	pe := one(t, changesOf(t, f.db, "post_entity", link), "post_entity")
+
+	first, err := store.ListChanges(ctx, before, 2)
+	if err != nil {
+		t.Fatalf("err list first page: %v", err)
+	}
+
+	if len(first) != 2 || first[0].ID != post.ID || first[1].ID != entity.ID {
+		t.Fatalf("first page = %+v, want post %s then entity %s", first, post.ID, entity.ID)
+	}
+
+	if first[0].Kind != domain.ChangePost || first[0].Op != domain.OpCreated || first[1].Kind != domain.ChangeEntity {
+		t.Errorf("first page kind, op = %q %q, %q, want post created, entity", first[0].Kind, first[0].Op, first[1].Kind)
+	}
+
+	if first[0].At.IsZero() {
+		t.Errorf("first change has zero at")
+	}
+
+	if got := dataOf(t, first[0])["id"]; got != f.postID {
+		t.Errorf("first change data id = %v, want %s", got, f.postID)
+	}
+
+	second, err := store.ListChanges(ctx, posOf(t, entity), 10)
+	if err != nil {
+		t.Fatalf("err list after second: %v", err)
+	}
+
+	if len(second) != 1 || second[0].ID != pe.ID || second[0].Kind != domain.ChangePostEntity {
+		t.Fatalf("after second = %+v, want only post_entity %s", second, pe.ID)
+	}
+
+	rest, err := store.ListChanges(ctx, posOf(t, pe), 10)
+	if err != nil {
+		t.Fatalf("err list after third: %v", err)
+	}
+
+	if len(rest) != 0 {
+		t.Errorf("after third = %+v, want none", rest)
+	}
+}
