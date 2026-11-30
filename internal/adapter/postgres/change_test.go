@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/lib/database"
@@ -507,6 +508,51 @@ func TestSnapshots(t *testing.T) {
 
 	if got := sortedStrings(t, tag["aliases"]); !slices.Equal(got, []string{"battery"}) {
 		t.Errorf("tag aliases = %v, want [battery]", got)
+	}
+}
+
+func TestFlushScales(t *testing.T) {
+	f := changeDB(t)
+	ctx := context.Background()
+	const n = 20000
+
+	before := f.clock()
+
+	tx, err := f.db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("err begin: %v", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `INSERT INTO changes (kind, op, ref) SELECT 'tag', 'created', 'scale_' || g FROM generate_series(1, $1::int) g`, n); err != nil {
+		t.Fatalf("err insert pending changes: %v", err)
+	}
+
+	start := time.Now()
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("err commit: %v", err)
+	}
+
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("commit of %d pending changes took %v, want under 2s", n, took)
+	}
+
+	var count, lo, hi int64
+	if err := f.db.QueryRow(ctx, `SELECT count(*), COALESCE(min(pos), 0), COALESCE(max(pos), 0) FROM changes WHERE ref LIKE 'scale\_%' AND pos IS NOT NULL`).Scan(&count, &lo, &hi); err != nil {
+		t.Fatalf("err count changes: %v", err)
+	}
+
+	if count != n {
+		t.Fatalf("committed changes = %d, want %d", count, n)
+	}
+
+	if lo != before+1 || hi != before+n {
+		t.Errorf("positions = %d to %d, want contiguous %d to %d", lo, hi, before+1, before+n)
+	}
+
+	if got := f.clock(); got != before+n {
+		t.Errorf("change_clock = %d, want %d", got, before+n)
 	}
 }
 

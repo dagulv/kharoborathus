@@ -135,17 +135,20 @@ DECLARE
   n BIGINT;
   base BIGINT;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM changes WHERE xid = pg_current_xact_id() AND pos IS NULL) THEN
+  -- Checking only this row keeps each later call O(1). A flushed row has its pos set.
+  IF NOT EXISTS (SELECT 1 FROM changes WHERE rec = NEW.rec AND pos IS NULL) THEN
     RETURN NULL;
   END IF;
 
   -- A later created or updated of the same row folds into the first. Removed stays its own change.
-  DELETE FROM changes c
-  USING changes f
-  WHERE c.xid = pg_current_xact_id() AND c.pos IS NULL
-    AND f.xid = pg_current_xact_id() AND f.pos IS NULL
-    AND f.kind = c.kind AND f.ref = c.ref AND f.rec < c.rec
-    AND c.op <> 'removed' AND f.op <> 'removed';
+  DELETE FROM changes WHERE rec IN (
+    SELECT rec FROM (
+      SELECT rec, row_number() OVER (PARTITION BY kind, ref ORDER BY rec) AS nth
+      FROM changes
+      WHERE xid = pg_current_xact_id() AND pos IS NULL AND op <> 'removed'
+    ) d
+    WHERE nth > 1
+  );
 
   SELECT count(*) INTO n FROM changes WHERE xid = pg_current_xact_id() AND pos IS NULL;
 
