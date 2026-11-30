@@ -134,3 +134,163 @@ func TestReviewSource(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateSourceRecords(t *testing.T) {
+	db := dbtest.New(t)
+	ctx := context.Background()
+	s := NewSourceStore(db)
+
+	in := domain.NewSource{URL: "https://www.Example.com/news", Adapter: "rss", ListingURL: "https://example.com/feed", Rate: 15, Lang: "sv"}
+
+	id, err := s.CreateSource(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := one(t, changesOf(t, db, domain.ChangeSource, id), "created source")
+
+	if c.Op != domain.OpCreated {
+		t.Errorf("op = %q, want %s", c.Op, domain.OpCreated)
+	}
+
+	data := dataOf(t, c)
+
+	if data["id"] != id || data["url"] != in.ListingURL || data["domainUrl"] != "https://example.com" {
+		t.Errorf("data id, url, domainUrl = %v, %v, %v, want %s, %s, https://example.com", data["id"], data["url"], data["domainUrl"], id, in.ListingURL)
+	}
+
+	if data["domainId"] == nil || data["domainId"] == "" || data["createdAt"] == nil {
+		t.Errorf("data domainId, createdAt = %v, %v, want both set", data["domainId"], data["createdAt"])
+	}
+
+	if data["enabled"] != true || data["status"] != "active" || data["trusted"] != true || data["origin"] != "manual" {
+		t.Errorf("data enabled, status, trusted, origin = %v, %v, %v, %v, want true, active, true, manual", data["enabled"], data["status"], data["trusted"], data["origin"])
+	}
+
+	if _, err := s.CreateSource(ctx, in); !errors.Is(err, domain.ErrSourceExists) {
+		t.Fatalf("duplicate: %v", err)
+	}
+
+	if n := countChanges(t, db, domain.ChangeSource); n != 1 {
+		t.Errorf("source changes = %d, want 1, a refused duplicate records nothing", n)
+	}
+}
+
+func TestCreateProposedRecords(t *testing.T) {
+	db := dbtest.New(t)
+	ctx := context.Background()
+	s := NewSourceStore(db)
+
+	domainID, from := seedSource(t, db, "https://a.example", "https://a.example/feed")
+	postID := seedPost(t, db, from, domainID, "https://a.example/1", "en", "One", nil, "1 day", "0")
+
+	id, err := s.CreateProposed(ctx, domainID, "https://a.example/found", postID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := one(t, changesOf(t, db, domain.ChangeSource, id), "proposed source")
+
+	if c.Op != domain.OpCreated {
+		t.Errorf("op = %q, want %s", c.Op, domain.OpCreated)
+	}
+
+	data := dataOf(t, c)
+
+	if data["id"] != id || data["url"] != "https://a.example/found" || data["domainId"] != domainID || data["domainUrl"] != "https://a.example" {
+		t.Errorf("data id, url, domainId, domainUrl = %v, %v, %v, %v", data["id"], data["url"], data["domainId"], data["domainUrl"])
+	}
+
+	if data["enabled"] != true || data["status"] != domain.StatusProposed || data["trusted"] != false || data["origin"] != "discovered" {
+		t.Errorf("data enabled, status, trusted, origin = %v, %v, %v, %v, want true, proposed, false, discovered", data["enabled"], data["status"], data["trusted"], data["origin"])
+	}
+
+	if n := countChanges(t, db, domain.ChangeSource); n != 1 {
+		t.Errorf("source changes = %d, want 1", n)
+	}
+}
+
+func TestReviewSourceRecords(t *testing.T) {
+	db := dbtest.New(t)
+	ctx := context.Background()
+	s := NewSourceStore(db)
+
+	domainID, flaggedOff := seedSource(t, db, "https://a.example", "https://a.example/feed")
+	_, flaggedOn := seedSource(t, db, "https://a.example", "https://a.example/other")
+
+	// Flagged sources keep running until reviewed, so they are enabled.
+	if _, err := db.Exec(ctx, `UPDATE sources SET enabled = true, status = 'flagged'`); err != nil {
+		t.Fatal(err)
+	}
+
+	postID := seedPost(t, db, flaggedOff, domainID, "https://a.example/1", "en", "One", nil, "1 day", "0")
+
+	// Proposed sources come from CreateProposed, which leaves them enabled.
+	proposed, err := s.CreateProposed(ctx, domainID, "https://a.example/found", postID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.ReviewSource(ctx, flaggedOff, false); err != nil {
+		t.Fatal(err)
+	}
+
+	off := one(t, changesOf(t, db, domain.ChangeSource, flaggedOff), "disabled source")
+
+	if off.Op != domain.OpUpdated {
+		t.Errorf("disable op = %q, want %s", off.Op, domain.OpUpdated)
+	}
+
+	data := dataOf(t, off)
+
+	if data["id"] != flaggedOff || data["enabled"] != false || data["status"] != "flagged" || data["trusted"] != false || data["origin"] != "manual" {
+		t.Errorf("disabled data id, enabled, status, trusted, origin = %v, %v, %v, %v, %v, want %s, false, flagged, false, manual", data["id"], data["enabled"], data["status"], data["trusted"], data["origin"], flaggedOff)
+	}
+
+	if _, err := s.ReviewSource(ctx, flaggedOn, true); err != nil {
+		t.Fatal(err)
+	}
+
+	on := one(t, changesOf(t, db, domain.ChangeSource, flaggedOn), "kept source")
+
+	if on.Op != domain.OpUpdated {
+		t.Errorf("keep op = %q, want %s", on.Op, domain.OpUpdated)
+	}
+
+	data = dataOf(t, on)
+
+	if data["enabled"] != true || data["status"] != "active" || data["trusted"] != true || data["origin"] != "manual" {
+		t.Errorf("kept data enabled, status, trusted, origin = %v, %v, %v, %v, want true, active, true, manual", data["enabled"], data["status"], data["trusted"], data["origin"])
+	}
+
+	if _, err := s.ReviewSource(ctx, proposed, true); err != nil {
+		t.Fatal(err)
+	}
+
+	changes := changesOf(t, db, domain.ChangeSource, proposed)
+	if len(changes) != 2 || changes[0].Op != domain.OpCreated || changes[1].Op != domain.OpUpdated {
+		t.Fatalf("proposed source changes = %+v, want created then updated", changes)
+	}
+
+	if data := dataOf(t, changes[0]); data["trusted"] != false {
+		t.Errorf("created trusted = %v, want false", data["trusted"])
+	}
+
+	data = dataOf(t, changes[1])
+
+	if data["enabled"] != true || data["status"] != "active" || data["trusted"] != true || data["origin"] != "discovered" {
+		t.Errorf("approved data enabled, status, trusted, origin = %v, %v, %v, %v, want true, active, true, discovered", data["enabled"], data["status"], data["trusted"], data["origin"])
+	}
+
+	before := countChanges(t, db, domain.ChangeSource)
+
+	for _, id := range []string{"00000000-0000-0000-0000-000000000000", "nope"} {
+		if _, err := s.ReviewSource(ctx, id, true); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+
+	if n := countChanges(t, db, domain.ChangeSource); n != before {
+		t.Errorf("source changes = %d, want %d, a missing source records nothing", n, before)
+	}
+}
