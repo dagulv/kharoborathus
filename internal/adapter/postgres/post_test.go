@@ -70,6 +70,54 @@ func TestSavePost(t *testing.T) {
 	}
 }
 
+func TestSavePostRecords(t *testing.T) {
+	db, _, base := rawPostDB(t)
+	ctx := context.Background()
+	s := NewPostStore(db)
+	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: "https://a.example/1", Lang: "sv", Title: "t", ShortContent: "s", Content: "c", Tags: []string{"acquisition"}}
+	contentAt := time.Now().Add(-time.Hour)
+
+	save := func(p domain.Post, contentAt time.Time) domain.Post {
+		t.Helper()
+
+		var out domain.Post
+
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
+			out, _, err = s.SavePost(ctx, tx, p, contentAt)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		return out
+	}
+
+	first := save(p, contentAt)
+
+	changes := changesOf(t, db, domain.ChangePost, first.ID)
+	if len(changes) != 1 || changes[0].Op != domain.OpCreated {
+		t.Fatalf("after insert: %+v, want one %s", changes, domain.OpCreated)
+	}
+
+	save(p, contentAt)
+
+	if got := changesOf(t, db, domain.ChangePost, first.ID); len(got) != 1 {
+		t.Errorf("current post recorded a change: %+v", got)
+	}
+
+	p.Title = "t2"
+
+	second := save(p, time.Now().Add(time.Minute))
+	if second.ID != first.ID {
+		t.Fatalf("overwrite id %s want %s", second.ID, first.ID)
+	}
+
+	changes = changesOf(t, db, domain.ChangePost, first.ID)
+	if len(changes) != 2 || changes[1].Op != domain.OpUpdated {
+		t.Fatalf("after overwrite: %+v, want created then %s", changes, domain.OpUpdated)
+	}
+}
+
 func TestTrusted(t *testing.T) {
 	db, _, base := rawPostDB(t)
 	ctx := context.Background()

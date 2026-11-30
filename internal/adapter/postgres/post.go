@@ -36,6 +36,8 @@ func (s *PostStore) PostCurrent(ctx context.Context, url string, contentAt time.
 // SavePost inserts the post, or overwrites a stale one in place, keeping its id and created_at.
 // Saved is false when the post is already current, as when another worker stored it first.
 func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, contentAt time.Time) (out domain.Post, saved bool, err error) {
+	var inserted bool
+
 	err = tx.QueryRow(ctx, `
 		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, tags, posted_at, authors, simhash, fetched_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::text[], '{}'), $9, COALESCE($10::text[], '{}'), $11, $13)
@@ -44,14 +46,23 @@ func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, cont
 			short_content = EXCLUDED.short_content, content = EXCLUDED.content, tags = EXCLUDED.tags,
 			posted_at = EXCLUDED.posted_at, authors = EXCLUDED.authors, simhash = EXCLUDED.simhash, updated_at = now()
 		WHERE posts.updated_at < $12
-		RETURNING id, created_at, fetched_at
-		`, p.SourceID, p.URL, p.Lang, p.DomainID, p.Title, p.ShortContent, p.Content, p.Tags, p.PostedAt, p.Authors, p.Simhash, contentAt, p.FetchedAt).Scan(&p.ID, &p.CreatedAt, &p.FetchedAt)
+		RETURNING id, created_at, fetched_at, (xmax = 0) AS inserted
+		`, p.SourceID, p.URL, p.Lang, p.DomainID, p.Title, p.ShortContent, p.Content, p.Tags, p.PostedAt, p.Authors, p.Simhash, contentAt, p.FetchedAt).Scan(&p.ID, &p.CreatedAt, &p.FetchedAt, &inserted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, false, nil
 	}
 
 	if err != nil {
 		return p, false, fmt.Errorf("err save post %s: %w", p.URL, err)
+	}
+
+	op := domain.OpUpdated
+	if inserted {
+		op = domain.OpCreated
+	}
+
+	if err = record(ctx, tx, domain.ChangePost, op, p.ID); err != nil {
+		return p, false, fmt.Errorf("err record post %s: %w", p.URL, err)
 	}
 
 	return p, true, nil
