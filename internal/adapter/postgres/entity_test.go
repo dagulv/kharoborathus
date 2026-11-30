@@ -1284,3 +1284,341 @@ func TestSetEntityTagsWaitsForMerge(t *testing.T) {
 		t.Errorf("err %v, want no rows", err)
 	}
 }
+
+func TestPatchEntityRecords(t *testing.T) {
+	yes, no := true, false
+	str := func(s string) *string { return &s }
+
+	t.Run("changed fields", func(t *testing.T) {
+		cases := map[string]struct {
+			patch domain.EntityPatch
+			field string
+			want  any
+		}{
+			"name":    {domain.EntityPatch{Name: str("Volvo Car Group")}, "name", "Volvo Car Group"},
+			"kind":    {domain.EntityPatch{Kind: str("technology")}, "kind", "technology"},
+			"enabled": {domain.EntityPatch{Enabled: &no}, "enabled", false},
+		}
+
+		for name, c := range cases {
+			t.Run(name, func(t *testing.T) {
+				f := entityDB(t)
+				f.seedVolvo()
+				id := f.idOf("volvo_cars")
+
+				if _, err := f.s.PatchEntity(context.Background(), "volvo_cars", c.patch); err != nil {
+					t.Fatal(err)
+				}
+
+				updated := one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity")
+				if updated.Op != domain.OpUpdated {
+					t.Errorf("op = %s, want updated", updated.Op)
+				}
+
+				data := dataOf(t, updated)
+				if data["id"] != id || data[c.field] != c.want {
+					t.Errorf("data id, %s = %v, %v, want %s, %v", c.field, data["id"], data[c.field], id, c.want)
+				}
+
+				if n := f.committedChanges(); n != 1 {
+					t.Errorf("committed changes = %d, want 1", n)
+				}
+			})
+		}
+	})
+
+	t.Run("all fields in one change", func(t *testing.T) {
+		f := entityDB(t)
+		f.seedVolvo()
+		id := f.idOf("volvo_cars")
+
+		if _, err := f.s.PatchEntity(context.Background(), "volvo_cars", domain.EntityPatch{Enabled: &no, Kind: str("technology"), Name: str("Volvo Car Group")}); err != nil {
+			t.Fatal(err)
+		}
+
+		data := dataOf(t, one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity"))
+		if data["name"] != "Volvo Car Group" || data["kind"] != "technology" || data["enabled"] != false {
+			t.Errorf("data name, kind, enabled = %v, %v, %v", data["name"], data["kind"], data["enabled"])
+		}
+	})
+
+	t.Run("each patch is its own change", func(t *testing.T) {
+		f := entityDB(t)
+		f.seedVolvo()
+		id := f.idOf("volvo_cars")
+
+		for i, p := range []domain.EntityPatch{{Name: str("Volvo A")}, {Name: str("Volvo B")}} {
+			if _, err := f.s.PatchEntity(context.Background(), "volvo_cars", p); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := changesOf(t, f.db, domain.ChangeEntity, id); len(got) != i+1 {
+				t.Fatalf("after patch %d: entity changes = %d, want %d", i, len(got), i+1)
+			}
+		}
+	})
+
+	t.Run("records nothing", func(t *testing.T) {
+		cases := map[string]domain.EntityPatch{
+			"empty":                 {},
+			"focus only":            {Focus: &yes},
+			"focus off":             {Focus: &no},
+			"same name":             {Name: str("Volvo Cars")},
+			"same name, whitespace": {Name: str("  Volvo   Cars ")},
+			"same kind":             {Kind: str("company")},
+			"same kind, case":       {Kind: str(" Company ")},
+			"same enabled":          {Enabled: &yes},
+			"all the same":          {Enabled: &yes, Kind: str("company"), Name: str("Volvo Cars")},
+			"same values and focus": {Enabled: &yes, Focus: &yes, Name: str("Volvo Cars")},
+		}
+
+		for name, p := range cases {
+			t.Run(name, func(t *testing.T) {
+				f := entityDB(t)
+				f.seedVolvo()
+				id := f.idOf("volvo_cars")
+
+				if _, err := f.s.PatchEntity(context.Background(), "volvo_cars", p); err != nil {
+					t.Fatal(err)
+				}
+
+				if got := changesOf(t, f.db, domain.ChangeEntity, id); len(got) != 0 {
+					t.Errorf("entity changes = %+v, want none", got)
+				}
+			})
+		}
+	})
+
+	t.Run("focus with a changed field", func(t *testing.T) {
+		f := entityDB(t)
+		f.seedVolvo()
+		id := f.idOf("volvo_cars")
+
+		if _, err := f.s.PatchEntity(context.Background(), "volvo_cars", domain.EntityPatch{Focus: &yes, Name: str("Volvo Car Group")}); err != nil {
+			t.Fatal(err)
+		}
+
+		if updated := one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity"); updated.Op != domain.OpUpdated {
+			t.Errorf("op = %s, want updated", updated.Op)
+		}
+	})
+
+	t.Run("rejected patch", func(t *testing.T) {
+		f := entityDB(t)
+		f.seedVolvo()
+
+		if _, err := f.s.PatchEntity(context.Background(), "volvo_cars", domain.EntityPatch{Name: str("Volvo Car Group"), Kind: str("person")}); !errors.Is(err, domain.ErrUnknownKind) {
+			t.Fatalf("err = %v, want unknown kind", err)
+		}
+
+		if _, err := f.s.PatchEntity(context.Background(), "nope", domain.EntityPatch{Name: str("Nope")}); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("err = %v, want no rows", err)
+		}
+
+		if n := f.committedChanges(); n != 0 {
+			t.Errorf("committed changes = %d, want 0", n)
+		}
+	})
+}
+
+func TestSetEntityTagsRecords(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("replace", func(t *testing.T) {
+		f := entityDB(t)
+		f.seedVolvo()
+		f.exec(`INSERT INTO entity_tags (entity, tag) VALUES ('volvo_cars', 'old_tech')`)
+		id := f.idOf("volvo_cars")
+
+		if err := f.s.SetEntityTags(ctx, "volvo_cars", []string{"batteries", "new_tech"}); err != nil {
+			t.Fatal(err)
+		}
+
+		updated := one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity")
+		if updated.Op != domain.OpUpdated {
+			t.Errorf("op = %s, want updated", updated.Op)
+		}
+
+		data := dataOf(t, updated)
+		if data["id"] != id {
+			t.Errorf("data id = %v, want %s", data["id"], id)
+		}
+
+		if got := sortedStrings(t, data["tags"]); !slices.Equal(got, []string{"batteries"}) {
+			t.Errorf("data tags = %v, want only the enabled, active [batteries]", got)
+		}
+
+		if n := f.committedChanges(); n != 1 {
+			t.Errorf("committed changes = %d, want 1", n)
+		}
+	})
+
+	t.Run("clear", func(t *testing.T) {
+		f := entityDB(t)
+		f.seedVolvo()
+		f.exec(`INSERT INTO entity_tags (entity, tag) VALUES ('volvo_cars', 'batteries')`)
+		id := f.idOf("volvo_cars")
+
+		if err := f.s.SetEntityTags(ctx, "volvo_cars", []string{}); err != nil {
+			t.Fatal(err)
+		}
+
+		updated := one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity")
+		if got := sortedStrings(t, dataOf(t, updated)["tags"]); len(got) != 0 {
+			t.Errorf("data tags = %v, want none", got)
+		}
+	})
+
+	t.Run("rejected", func(t *testing.T) {
+		f := entityDB(t)
+		f.seedVolvo()
+
+		if err := f.s.SetEntityTags(ctx, "volvo_cars", []string{"batteries", "nope"}); !errors.Is(err, domain.ErrUnknownTag) {
+			t.Fatalf("err = %v, want unknown tag", err)
+		}
+
+		if err := f.s.SetEntityTags(ctx, "nope", []string{"batteries"}); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("err = %v, want no rows", err)
+		}
+
+		if n := f.committedChanges(); n != 0 {
+			t.Errorf("committed changes = %d, want 0", n)
+		}
+	})
+}
+
+func TestMergeEntitiesRecords(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("links and entities", func(t *testing.T) {
+		f := entityDB(t)
+
+		f.exec(
+			`INSERT INTO entities (key, name, kind) VALUES ('volvo_car_corp', 'Volvo Car Corp', 'company'), ('volvo_cars', 'Volvo Cars', 'company')`,
+		)
+
+		p1, p2 := f.post(0, "en"), f.post(1, "en")
+		f.linkKeys(p1, "volvo_car_corp")
+		f.linkKeys(p2, "volvo_car_corp", "volvo_cars")
+
+		fromID, toID := f.idOf("volvo_car_corp"), f.idOf("volvo_cars")
+
+		if err := f.s.MergeEntities(ctx, "volvo_car_corp", "volvo_cars"); err != nil {
+			t.Fatal(err)
+		}
+
+		created := one(t, changesOf(t, f.db, domain.ChangePostEntity, p1.ID+":"+toID), "created link of p1 to the target")
+		if created.Op != domain.OpCreated {
+			t.Errorf("p1 to op = %s, want created", created.Op)
+		}
+
+		if data := dataOf(t, created); data["postId"] != p1.ID || data["entityId"] != toID || data["entityKey"] != "volvo_cars" {
+			t.Errorf("p1 to data postId, entityId, entityKey = %v, %v, %v", data["postId"], data["entityId"], data["entityKey"])
+		}
+
+		if got := changesOf(t, f.db, domain.ChangePostEntity, p2.ID+":"+toID); len(got) != 0 {
+			t.Errorf("p2 to changes = %+v, want none, the link existed", got)
+		}
+
+		for _, p := range []domain.Post{p1, p2} {
+			removed := one(t, changesOf(t, f.db, domain.ChangePostEntity, p.ID+":"+fromID), "removed link from")
+			if removed.Op != domain.OpRemoved {
+				t.Errorf("%s from op = %s, want removed", p.ID, removed.Op)
+			}
+
+			if data := dataOf(t, removed); data["postId"] != p.ID || data["entityId"] != fromID || data["entityKey"] != "volvo_car_corp" {
+				t.Errorf("%s from data postId, entityId, entityKey = %v, %v, %v", p.ID, data["postId"], data["entityId"], data["entityKey"])
+			}
+		}
+
+		gone := one(t, changesOf(t, f.db, domain.ChangeEntity, fromID), "removed entity")
+		if gone.Op != domain.OpRemoved {
+			t.Errorf("from op = %s, want removed", gone.Op)
+		}
+
+		if data := dataOf(t, gone); data["id"] != fromID || data["key"] != "volvo_car_corp" || data["name"] != "Volvo Car Corp" || data["mergedInto"] != toID {
+			t.Errorf("from data id, key, name, mergedInto = %v, %v, %v, %v, want %s, volvo_car_corp, Volvo Car Corp, %s", data["id"], data["key"], data["name"], data["mergedInto"], fromID, toID)
+		}
+
+		target := one(t, changesOf(t, f.db, domain.ChangeEntity, toID), "target")
+		if target.Op != domain.OpUpdated {
+			t.Errorf("to op = %s, want updated", target.Op)
+		}
+
+		if data := dataOf(t, target); data["id"] != toID || !slices.Contains(sortedStrings(t, data["aliases"]), "volvo_car_corp") {
+			t.Errorf("to data id, aliases = %v, %v, want %s with volvo_car_corp", data["id"], data["aliases"], toID)
+		}
+
+		if n := f.committedChanges(); n != 5 {
+			t.Errorf("committed changes = %d, want 5: 1 link created, 2 links removed, entity removed, entity updated", n)
+		}
+	})
+
+	t.Run("aliases of from and its key", func(t *testing.T) {
+		f := entityDB(t)
+
+		f.exec(
+			`INSERT INTO entities (key, name, kind) VALUES ('from_key', 'From', 'company'), ('to_key', 'To', 'company')`,
+			`INSERT INTO entity_aliases (alias, key) VALUES ('old_alias', 'from_key')`,
+		)
+
+		toID := f.idOf("to_key")
+
+		if err := f.s.MergeEntities(ctx, "from_key", "to_key"); err != nil {
+			t.Fatal(err)
+		}
+
+		target := one(t, changesOf(t, f.db, domain.ChangeEntity, toID), "target")
+
+		got := sortedStrings(t, dataOf(t, target)["aliases"])
+		if !slices.Equal(got, []string{"from_key", "old_alias"}) {
+			t.Errorf("to aliases = %v, want [from_key old_alias]", got)
+		}
+	})
+
+	t.Run("promotion folds into the target change", func(t *testing.T) {
+		f := entityDB(t)
+
+		f.exec(`INSERT INTO entities (key, name, kind, status) VALUES ('to_proposed', 'To', 'company', 'proposed'), ('from_active', 'From', 'company', 'active')`)
+		f.linkKeys(f.post(0, "en"), "to_proposed")
+		f.linkKeys(f.post(1, "en"), "from_active")
+		f.linkKeys(f.post(2, "en"), "from_active")
+
+		toID := f.idOf("to_proposed")
+
+		if err := f.s.MergeEntities(ctx, "from_active", "to_proposed"); err != nil {
+			t.Fatal(err)
+		}
+
+		target := one(t, changesOf(t, f.db, domain.ChangeEntity, toID), "target")
+		if target.Op != domain.OpUpdated {
+			t.Errorf("to op = %s, want updated", target.Op)
+		}
+
+		data := dataOf(t, target)
+		if data["status"] != "active" || !slices.Contains(sortedStrings(t, data["aliases"]), "from_active") {
+			t.Errorf("to data status, aliases = %v, %v, want active with from_active", data["status"], data["aliases"])
+		}
+	})
+
+	t.Run("rejected merge", func(t *testing.T) {
+		f := entityDB(t)
+
+		f.exec(`INSERT INTO entities (key, name, kind) VALUES ('a', 'A', 'company')`)
+		f.linkKeys(f.post(0, "en"), "a")
+
+		if err := f.s.MergeEntities(ctx, "a", "a"); !errors.Is(err, domain.ErrMergeEntitySelf) {
+			t.Fatalf("self: err = %v", err)
+		}
+
+		for _, c := range [][2]string{{"a", "nope"}, {"nope", "a"}} {
+			if err := f.s.MergeEntities(ctx, c[0], c[1]); !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("%v: err = %v, want no rows", c, err)
+			}
+		}
+
+		if n := f.committedChanges(); n != 0 {
+			t.Errorf("committed changes = %d, want 0", n)
+		}
+	})
+}

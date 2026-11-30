@@ -523,12 +523,24 @@ func (s *EntityStore) PatchEntity(ctx context.Context, key string, p domain.Enti
 		return "", fmt.Errorf("err get entity %s: %w", key, err)
 	}
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE entities
-		SET enabled = COALESCE($2, enabled), focus = COALESCE($3, focus), kind = COALESCE($4, kind), name = COALESCE($5, name)
-		WHERE key = $1
-		`, key, p.Enabled, p.Focus, p.Kind, p.Name); err != nil {
+	var entityID string
+
+	var changed bool
+
+	if err := tx.QueryRow(ctx, `
+		UPDATE entities e
+		SET enabled = COALESCE($2, e.enabled), focus = COALESCE($3, e.focus), kind = COALESCE($4, e.kind), name = COALESCE($5, e.name)
+		FROM (SELECT id, enabled, kind, name FROM entities WHERE key = $1) o
+		WHERE e.id = o.id
+		RETURNING e.id::text, e.enabled IS DISTINCT FROM o.enabled OR e.kind IS DISTINCT FROM o.kind OR e.name IS DISTINCT FROM o.name
+		`, key, p.Enabled, p.Focus, p.Kind, p.Name).Scan(&entityID, &changed); err != nil {
 		return "", fmt.Errorf("err patch entity %s: %w", key, err)
+	}
+
+	if changed {
+		if err := record(ctx, tx, domain.ChangeEntity, domain.OpUpdated, entityID); err != nil {
+			return "", err
+		}
 	}
 
 	id := ""
@@ -599,8 +611,8 @@ func (s *EntityStore) SetEntityTags(ctx context.Context, key string, tags []stri
 		return err
 	}
 
-	var one int
-	if err := tx.QueryRow(ctx, `SELECT 1 FROM entities WHERE key = $1`, key).Scan(&one); err != nil {
+	var entityID string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM entities WHERE key = $1`, key).Scan(&entityID); err != nil {
 		return fmt.Errorf("err find entity %s: %w", key, err)
 	}
 
@@ -621,6 +633,10 @@ func (s *EntityStore) SetEntityTags(ctx context.Context, key string, tags []stri
 
 	if _, err := tx.Exec(ctx, `INSERT INTO entity_tags (entity, tag) SELECT $1, unnest($2::text[])`, key, keys); err != nil {
 		return fmt.Errorf("err set tags of entity %s: %w", key, err)
+	}
+
+	if err := record(ctx, tx, domain.ChangeEntity, domain.OpUpdated, entityID); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -648,20 +664,36 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 		}
 	}
 
-	var one int
+	ids := map[string]string{}
 
 	for _, key := range []string{to, from} {
-		if err := tx.QueryRow(ctx, `SELECT 1 FROM entities WHERE key = $1`, key).Scan(&one); err != nil {
+		var id string
+		if err := tx.QueryRow(ctx, `SELECT id::text FROM entities WHERE key = $1`, key).Scan(&id); err != nil {
 			return fmt.Errorf("err find entity %s: %w", key, err)
 		}
+
+		ids[key] = id
 	}
 
-	if _, err := tx.Exec(ctx, `
+	rows, err := tx.Query(ctx, `
 		INSERT INTO post_entities (post_id, entity, created_at)
 		SELECT post_id, $2, created_at FROM post_entities WHERE entity = $1
 		ON CONFLICT DO NOTHING
-		`, from, to); err != nil {
+		RETURNING post_id
+		`, from, to)
+	if err != nil {
 		return fmt.Errorf("err move posts: %w", err)
+	}
+
+	moved, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("err collect moved posts: %w", err)
+	}
+
+	for _, postID := range moved {
+		if err := record(ctx, tx, domain.ChangePostEntity, domain.OpCreated, postID+":"+ids[to]); err != nil {
+			return err
+		}
 	}
 
 	// Lowercase, as LinkEntities compares terms.
@@ -699,6 +731,31 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 
 	if _, err := tx.Exec(ctx, `UPDATE entities SET focus = focus OR (SELECT focus FROM entities WHERE key = $1) WHERE key = $2`, from, to); err != nil {
 		return fmt.Errorf("err carry focus: %w", err)
+	}
+
+	if err := record(ctx, tx, domain.ChangeEntity, domain.OpUpdated, ids[to]); err != nil {
+		return err
+	}
+
+	// The links vanish by cascade with the entity, so they are recorded first.
+	rows, err = tx.Query(ctx, `SELECT post_id FROM post_entities WHERE entity = $1`, from)
+	if err != nil {
+		return fmt.Errorf("err list links of entity %s: %w", from, err)
+	}
+
+	linked, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("err collect links of entity %s: %w", from, err)
+	}
+
+	for _, postID := range linked {
+		if err := recordRemoved(ctx, tx, domain.ChangePostEntity, postID+":"+ids[from], nil); err != nil {
+			return err
+		}
+	}
+
+	if err := recordRemoved(ctx, tx, domain.ChangeEntity, ids[from], map[string]any{"mergedInto": ids[to]}); err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM entities WHERE key = $1`, from); err != nil {
