@@ -170,7 +170,9 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 }
 
 func promoteEntity(ctx context.Context, tx pgx.Tx, key string) error {
-	if _, err := tx.Exec(ctx, `
+	var id string
+
+	err := tx.QueryRow(ctx, `
 		UPDATE entities SET status = 'active'
 		WHERE key = $1 AND status = 'proposed' AND EXISTS (
 			SELECT 1 FROM post_entities pe
@@ -179,11 +181,17 @@ func promoteEntity(ctx context.Context, tx pgx.Tx, key string) error {
 			WHERE pe.entity = $1 AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
 			HAVING count(*) >= 3 AND count(DISTINCT p.domain_id) >= 2
 		)
-		`, key); err != nil {
+		RETURNING id::text
+		`, key).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+
+	if err != nil {
 		return fmt.Errorf("err promote entity %s: %w", key, err)
 	}
 
-	return nil
+	return record(ctx, tx, domain.ChangeEntity, domain.OpUpdated, id)
 }
 
 // Reports whether the post was linked, and the entity's status before promotion.
@@ -197,10 +205,16 @@ func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Pos
 			INSERT INTO entities (key, name, kind)
 			SELECT $1::text, $2::text, $3::text WHERE NOT EXISTS (SELECT 1 FROM entity_aliases WHERE alias = $1)
 			ON CONFLICT (key) DO NOTHING
-			RETURNING key
+			RETURNING id::text
 			`, c.target, c.Name, c.Kind).Scan(&created)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return false, "", fmt.Errorf("err create entity %s: %w", c.target, err)
+		}
+
+		if created != "" {
+			if err := record(ctx, tx, domain.ChangeEntity, domain.OpCreated, created); err != nil {
+				return false, "", err
+			}
 		}
 
 		tags := make([]string, 0, len(c.Tags))
@@ -220,10 +234,10 @@ func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Pos
 		}
 	}
 
-	var status string
+	var id, status string
 	var enabled bool
 
-	err := tx.QueryRow(ctx, `SELECT status, enabled FROM entities WHERE key = $1`, c.target).Scan(&status, &enabled)
+	err := tx.QueryRow(ctx, `SELECT id::text, status, enabled FROM entities WHERE key = $1`, c.target).Scan(&id, &status, &enabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, "", nil
 	}
@@ -236,8 +250,17 @@ func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Pos
 		return false, "", nil
 	}
 
-	if _, err := tx.Exec(ctx, `INSERT INTO post_entities (post_id, entity) VALUES ($1, $2) ON CONFLICT DO NOTHING`, post.ID, c.target); err != nil {
+	var linkedPost string
+
+	err = tx.QueryRow(ctx, `INSERT INTO post_entities (post_id, entity) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING post_id::text`, post.ID, c.target).Scan(&linkedPost)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, "", fmt.Errorf("err link entity %s: %w", c.target, err)
+	}
+
+	if linkedPost != "" {
+		if err := record(ctx, tx, domain.ChangePostEntity, domain.OpCreated, post.ID+":"+id); err != nil {
+			return false, "", err
+		}
 	}
 
 	if post.Lang == "" {
@@ -303,7 +326,7 @@ const (
 )
 
 const publicEntityQuery = `
-	SELECT e.key, e.name, e.kind,` + entityTermsColumn + `,
+	SELECT e.id::text, e.key, e.name, e.kind,` + entityTermsColumn + `,
 		COALESCE((
 			SELECT array_agg(t.key ORDER BY t.key)
 			FROM entity_tags et JOIN tags t ON t.key = et.tag
@@ -313,7 +336,7 @@ const publicEntityQuery = `
 	WHERE e.enabled AND e.status = 'active'`
 
 func scanPublicEntity(row pgx.CollectableRow) (e domain.PublicEntity, err error) {
-	err = row.Scan(&e.Key, &e.Name, &e.Kind, &e.Terms, &e.Tags, &e.Strength)
+	err = row.Scan(&e.ID, &e.Key, &e.Name, &e.Kind, &e.Terms, &e.Tags, &e.Strength)
 
 	return
 }

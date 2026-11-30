@@ -437,6 +437,232 @@ func TestLinkEntitiesPromotionRules(t *testing.T) {
 	}
 }
 
+func (f *entityFixture) idOf(key string) string {
+	f.t.Helper()
+
+	var id string
+	if err := f.db.QueryRow(context.Background(), `SELECT id FROM entities WHERE key = $1`, key).Scan(&id); err != nil {
+		f.t.Fatalf("err get entity id of %s: %v", key, err)
+	}
+
+	return id
+}
+
+func (f *entityFixture) committedChanges() int {
+	f.t.Helper()
+
+	return f.count(`SELECT count(*) FROM changes WHERE pos IS NOT NULL`)
+}
+
+func TestLinkRecords(t *testing.T) {
+	article := "Nya solid state-batterier från Northvolt."
+	battery := ExtractedEntity{Key: "solid_state_battery", Name: "Solid-state battery", Term: "solid state-batteri", Kind: "technology"}
+
+	t.Run("new entity", func(t *testing.T) {
+		f := entityDB(t)
+		p := f.post(0, "sv")
+
+		f.link(p, article, battery)
+
+		id := f.idOf("solid_state_battery")
+		entity := one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity")
+		link := one(t, changesOf(t, f.db, domain.ChangePostEntity, p.ID+":"+id), "post_entity")
+
+		if entity.Op != domain.OpCreated || link.Op != domain.OpCreated {
+			t.Errorf("ops = %s, %s, want created, created", entity.Op, link.Op)
+		}
+
+		if data := dataOf(t, entity); data["key"] != "solid_state_battery" || data["status"] != "proposed" {
+			t.Errorf("entity key, status = %v, %v", data["key"], data["status"])
+		}
+
+		if data := dataOf(t, link); data["postId"] != p.ID || data["entityId"] != id {
+			t.Errorf("link postId, entityId = %v, %v", data["postId"], data["entityId"])
+		}
+
+		if posOf(t, entity) >= posOf(t, link) {
+			t.Errorf("entity pos %s not before link pos %s", entity.ID, link.ID)
+		}
+
+		if n := f.committedChanges(); n != 2 {
+			t.Errorf("committed changes = %d, want 2", n)
+		}
+	})
+
+	t.Run("same pair again", func(t *testing.T) {
+		f := entityDB(t)
+		p := f.post(0, "sv")
+
+		f.link(p, article, battery)
+
+		before := f.committedChanges()
+		f.link(p, article, battery)
+
+		if n := f.committedChanges(); n != before {
+			t.Errorf("committed changes = %d, want %d unchanged", n, before)
+		}
+
+		id := f.idOf("solid_state_battery")
+		one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity")
+		one(t, changesOf(t, f.db, domain.ChangePostEntity, p.ID+":"+id), "post_entity")
+	})
+
+	t.Run("untrusted post, existing entity", func(t *testing.T) {
+		f := entityDB(t)
+		f.seedVolvo()
+
+		p := f.post(-1, "sv")
+		f.link(p, "Volvo Cars ökar.", ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company"})
+
+		id := f.idOf("volvo_cars")
+
+		if got := changesOf(t, f.db, domain.ChangeEntity, id); len(got) != 0 {
+			t.Errorf("entity changes = %+v, want none", got)
+		}
+
+		link := one(t, changesOf(t, f.db, domain.ChangePostEntity, p.ID+":"+id), "post_entity")
+		if link.Op != domain.OpCreated {
+			t.Errorf("link op = %s, want created", link.Op)
+		}
+
+		if n := f.committedChanges(); n != 1 {
+			t.Errorf("committed changes = %d, want 1", n)
+		}
+	})
+}
+
+func TestPromoteRecords(t *testing.T) {
+	article := "Sodium-ion is coming."
+	sodium := ExtractedEntity{Key: "sodium_ion", Name: "Sodium-ion battery", Term: "sodium-ion", Kind: "technology"}
+
+	t.Run("tipping post updates the entity", func(t *testing.T) {
+		f := entityDB(t)
+		f.exec(
+			`INSERT INTO entities (key, name, kind) VALUES ('sodium_ion', 'Sodium-ion battery', 'technology')`,
+			`INSERT INTO entity_terms (key, lang, term) VALUES ('sodium_ion', 'en', 'sodium-ion')`,
+		)
+
+		id := f.idOf("sodium_ion")
+
+		for site := range 2 {
+			f.link(f.post(site, "en"), article, sodium)
+
+			if got := changesOf(t, f.db, domain.ChangeEntity, id); len(got) != 0 {
+				t.Fatalf("post %d: entity changes = %+v, want none before promotion", site, got)
+			}
+		}
+
+		f.link(f.post(2, "en"), article, sodium)
+
+		updated := one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity")
+		if updated.Op != domain.OpUpdated {
+			t.Errorf("entity op = %s, want updated", updated.Op)
+		}
+
+		if data := dataOf(t, updated); data["status"] != "active" {
+			t.Errorf("entity status = %v, want active", data["status"])
+		}
+
+		f.link(f.post(0, "en"), article, sodium)
+
+		one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity after a post to an active entity")
+	})
+
+	t.Run("created and promoted in one transaction", func(t *testing.T) {
+		f := entityDB(t)
+		ctx := context.Background()
+
+		posts := []domain.Post{f.post(0, "en"), f.post(1, "en"), f.post(2, "en")}
+
+		if err := pgx.BeginFunc(ctx, f.db, func(tx pgx.Tx) error {
+			for _, p := range posts {
+				if _, err := f.s.LinkEntities(ctx, tx, p, true, article, []ExtractedEntity{sodium}); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		id := f.idOf("sodium_ion")
+
+		created := one(t, changesOf(t, f.db, domain.ChangeEntity, id), "entity")
+		if created.Op != domain.OpCreated {
+			t.Errorf("entity op = %s, want created", created.Op)
+		}
+
+		if data := dataOf(t, created); data["status"] != "active" {
+			t.Errorf("entity status = %v, want active", data["status"])
+		}
+
+		for _, p := range posts {
+			one(t, changesOf(t, f.db, domain.ChangePostEntity, p.ID+":"+id), "post_entity")
+		}
+	})
+
+	t.Run("created, then promoted by a later transaction", func(t *testing.T) {
+		f := entityDB(t)
+
+		for site := range 3 {
+			f.link(f.post(site, "en"), article, sodium)
+		}
+
+		changes := changesOf(t, f.db, domain.ChangeEntity, f.idOf("sodium_ion"))
+		if len(changes) != 2 || changes[0].Op != domain.OpCreated || changes[1].Op != domain.OpUpdated {
+			t.Fatalf("entity changes = %+v, want created then updated", changes)
+		}
+
+		if got := dataOf(t, changes[0])["status"]; got != "proposed" {
+			t.Errorf("created status = %v, want proposed", got)
+		}
+
+		if got := dataOf(t, changes[1])["status"]; got != "active" {
+			t.Errorf("updated status = %v, want active", got)
+		}
+	})
+}
+
+func TestPublicEntityID(t *testing.T) {
+	f := entityDB(t)
+	ctx := context.Background()
+	name := "Volvo Car Group"
+
+	f.seedVolvo()
+
+	id := f.idOf("volvo_cars")
+
+	check := func(when string) {
+		t.Helper()
+
+		es, err := f.s.ListPublic(ctx, domain.EntityFilter{})
+		if err != nil || len(es) != 1 || es[0].ID != id {
+			t.Errorf("%s: ListPublic = %+v, %v, want id %s", when, es, err, id)
+		}
+
+		for _, key := range []string{"volvo_cars", "volvo_car_corporation"} {
+			e, err := f.s.GetPublic(ctx, key)
+			if err != nil || e.ID != id {
+				t.Errorf("%s: GetPublic(%s) = %+v, %v, want id %s", when, key, e, err, id)
+			}
+		}
+	}
+
+	check("before rename")
+
+	if _, err := f.s.PatchEntity(ctx, "volvo_cars", domain.EntityPatch{Name: &name}); err != nil {
+		t.Fatal(err)
+	}
+
+	e, err := f.s.GetPublic(ctx, "volvo_cars")
+	if err != nil || e.Name != name {
+		t.Fatalf("rename not saved: %+v, %v", e, err)
+	}
+
+	check("after rename")
+}
+
 func TestPromptKeys(t *testing.T) {
 	f := entityDB(t)
 	f.exec(
