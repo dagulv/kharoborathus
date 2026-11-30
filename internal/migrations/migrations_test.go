@@ -3,7 +3,9 @@ package migrations_test
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"slices"
 	"testing"
 
 	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
@@ -234,5 +236,28 @@ func TestEntitiesBackfill(t *testing.T) {
 				t.Errorf("entity_terms = %d, want 2", n)
 			}
 		})
+	}
+}
+
+func TestFilesListsMigrations(t *testing.T) {
+	files := migrations.Files()
+
+	got, err := fs.Glob(files, "*.sql")
+	if err != nil {
+		t.Fatalf("err glob: %v", err)
+	}
+
+	want := []string{"001_init.sql", "002_post_trace.sql", "003_categories.sql", "004_entities.sql"}
+	if !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
+
+	b, err := fs.ReadFile(files, "001_init.sql")
+	if err != nil {
+		t.Fatalf("err read 001_init.sql: %v", err)
+	}
+
+	if len(b) == 0 {
+		t.Errorf("001_init.sql is empty")
 	}
 }
