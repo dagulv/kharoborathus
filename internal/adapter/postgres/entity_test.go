@@ -1495,6 +1495,7 @@ func TestMergeEntitiesRecords(t *testing.T) {
 
 		f.exec(
 			`INSERT INTO entities (key, name, kind) VALUES ('volvo_car_corp', 'Volvo Car Corp', 'company'), ('volvo_cars', 'Volvo Cars', 'company')`,
+			`INSERT INTO entity_aliases (alias, key) VALUES ('vcc', 'volvo_car_corp')`,
 		)
 
 		p1, p2 := f.post(0, "en"), f.post(1, "en")
@@ -1538,6 +1539,10 @@ func TestMergeEntitiesRecords(t *testing.T) {
 
 		if data := dataOf(t, gone); data["id"] != fromID || data["key"] != "volvo_car_corp" || data["name"] != "Volvo Car Corp" || data["mergedInto"] != toID {
 			t.Errorf("from data id, key, name, mergedInto = %v, %v, %v, %v, want %s, volvo_car_corp, Volvo Car Corp, %s", data["id"], data["key"], data["name"], data["mergedInto"], fromID, toID)
+		}
+
+		if got := sortedStrings(t, dataOf(t, gone)["aliases"]); !slices.Equal(got, []string{"vcc"}) {
+			t.Errorf("from aliases = %v, want [vcc], its last state before the merge moved them", got)
 		}
 
 		target := one(t, changesOf(t, f.db, domain.ChangeEntity, toID), "target")

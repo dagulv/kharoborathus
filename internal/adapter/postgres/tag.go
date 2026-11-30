@@ -254,6 +254,11 @@ func (s *TagStore) MergeTag(ctx context.Context, from, to string) error {
 		return fmt.Errorf("err find tag %s: %w", to, err)
 	}
 
+	// Before the moves, so the snapshot still holds its aliases.
+	if err := recordRemoved(ctx, tx, domain.ChangeTag, from, map[string]any{"mergedInto": to}); err != nil {
+		return err
+	}
+
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO tag_terms (key, lang, term)
 		SELECT $2, lang, term FROM tag_terms WHERE key = $1
@@ -295,10 +300,6 @@ func (s *TagStore) MergeTag(ctx context.Context, from, to string) error {
 		ON CONFLICT (alias) DO UPDATE SET key = EXCLUDED.key
 		`, from, to); err != nil {
 		return fmt.Errorf("err add alias: %w", err)
-	}
-
-	if err := recordRemoved(ctx, tx, domain.ChangeTag, from, map[string]any{"mergedInto": to}); err != nil {
-		return err
 	}
 
 	if err := record(ctx, tx, domain.ChangeTag, domain.OpUpdated, to); err != nil {

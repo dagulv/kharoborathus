@@ -675,6 +675,11 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 		ids[key] = id
 	}
 
+	// Before the moves, so the snapshot still holds its aliases.
+	if err := recordRemoved(ctx, tx, domain.ChangeEntity, ids[from], map[string]any{"mergedInto": ids[to]}); err != nil {
+		return err
+	}
+
 	rows, err := tx.Query(ctx, `
 		INSERT INTO post_entities (post_id, entity, created_at)
 		SELECT post_id, $2, created_at FROM post_entities WHERE entity = $1
@@ -752,10 +757,6 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 		if err := recordRemoved(ctx, tx, domain.ChangePostEntity, postID+":"+ids[from], nil); err != nil {
 			return err
 		}
-	}
-
-	if err := recordRemoved(ctx, tx, domain.ChangeEntity, ids[from], map[string]any{"mergedInto": ids[to]}); err != nil {
-		return err
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM entities WHERE key = $1`, from); err != nil {

@@ -510,6 +510,10 @@ func TestMergeTagRecords(t *testing.T) {
 		t.Errorf("from data key, mergedInto = %v, %v, want from, to", removedData["key"], removedData["mergedInto"])
 	}
 
+	if aliases := sortedStrings(t, removedData["aliases"]); !slices.Equal(aliases, []string{"older"}) {
+		t.Errorf("from aliases = %v, want [older], its last state before the merge moved them", aliases)
+	}
+
 	updated := one(t, changesOf(t, db, domain.ChangeTag, "to"), "merge target")
 
 	if updated.Op != domain.OpUpdated {
