@@ -44,33 +44,38 @@ func (s *ChangeStore) ListChanges(ctx context.Context, after int64, limit int) (
 	return changes, nil
 }
 
+type reconcileStep struct {
+	name string
+	sql  string
+}
+
 // reconcileCreated and reconcileUpdated each insert pending changes, ordered so a kind's rows keep their created_at order.
-var reconcileCreated = []string{
-	`INSERT INTO changes (kind, op, ref) SELECT 'source', 'created', s.id::text FROM sources s
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'source' AND c.ref = s.id::text) ORDER BY s.created_at`,
-	`INSERT INTO changes (kind, op, ref) SELECT 'tag', 'created', t.key FROM tags t
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'tag' AND c.ref = t.key) ORDER BY t.created_at`,
-	`INSERT INTO changes (kind, op, ref) SELECT 'entity', 'created', e.id::text FROM entities e
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'entity' AND c.ref = e.id::text) ORDER BY e.created_at`,
-	`INSERT INTO changes (kind, op, ref) SELECT 'post', 'created', p.id::text FROM posts p
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post' AND c.ref = p.id::text) ORDER BY p.created_at`,
-	`INSERT INTO changes (kind, op, ref) SELECT 'post_entity', 'created', pe.post_id || ':' || e.id FROM post_entities pe JOIN entities e ON e.key = pe.entity
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post_entity' AND c.ref = pe.post_id || ':' || e.id) ORDER BY pe.created_at`,
+var reconcileCreated = []reconcileStep{
+	{"created source", `INSERT INTO changes (kind, op, ref) SELECT 'source', 'created', s.id::text FROM sources s
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'source' AND c.ref = s.id::text) ORDER BY s.created_at`},
+	{"created tag", `INSERT INTO changes (kind, op, ref) SELECT 'tag', 'created', t.key FROM tags t
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'tag' AND c.ref = t.key) ORDER BY t.created_at`},
+	{"created entity", `INSERT INTO changes (kind, op, ref) SELECT 'entity', 'created', e.id::text FROM entities e
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'entity' AND c.ref = e.id::text) ORDER BY e.created_at`},
+	{"created post", `INSERT INTO changes (kind, op, ref) SELECT 'post', 'created', p.id::text FROM posts p
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post' AND c.ref = p.id::text) ORDER BY p.created_at`},
+	{"created post_entity", `INSERT INTO changes (kind, op, ref) SELECT 'post_entity', 'created', pe.post_id || ':' || e.id FROM post_entities pe JOIN entities e ON e.key = pe.entity
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post_entity' AND c.ref = pe.post_id || ':' || e.id) ORDER BY pe.created_at`},
 }
 
-var reconcileUpdated = []string{
-	`INSERT INTO changes (kind, op, ref) SELECT 'source', 'updated', s.id::text FROM sources s
+var reconcileUpdated = []reconcileStep{
+	{"updated source", `INSERT INTO changes (kind, op, ref) SELECT 'source', 'updated', s.id::text FROM sources s
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'source' AND ref = s.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
-		WHERE l.data IS DISTINCT FROM source_change(s.id) ORDER BY s.created_at`,
-	`INSERT INTO changes (kind, op, ref) SELECT 'entity', 'updated', e.id::text FROM entities e
+		WHERE l.data IS DISTINCT FROM source_change(s.id) ORDER BY s.created_at`},
+	{"updated entity", `INSERT INTO changes (kind, op, ref) SELECT 'entity', 'updated', e.id::text FROM entities e
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'entity' AND ref = e.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
-		WHERE l.data IS DISTINCT FROM entity_change(e.id) ORDER BY e.created_at`,
-	`INSERT INTO changes (kind, op, ref) SELECT 'tag', 'updated', t.key FROM tags t
+		WHERE l.data IS DISTINCT FROM entity_change(e.id) ORDER BY e.created_at`},
+	{"updated tag", `INSERT INTO changes (kind, op, ref) SELECT 'tag', 'updated', t.key FROM tags t
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'tag' AND ref = t.key AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
-		WHERE l.data IS DISTINCT FROM tag_change(t.key) ORDER BY t.created_at`,
+		WHERE l.data IS DISTINCT FROM tag_change(t.key) ORDER BY t.created_at`},
 }
 
-const reconcileRemoved = `
+var reconcileRemoved = reconcileStep{"removed post_entity", `
 	INSERT INTO changes (kind, op, ref, data)
 	SELECT 'post_entity', 'removed', l.ref, l.data
 	FROM (
@@ -78,7 +83,7 @@ const reconcileRemoved = `
 		WHERE kind = 'post_entity' AND pos IS NOT NULL
 		ORDER BY ref, pos DESC
 	) l
-	WHERE l.op <> 'removed' AND post_entity_change(split_part(l.ref, ':', 1)::uuid, split_part(l.ref, ':', 2)::uuid) IS NULL`
+	WHERE l.op <> 'removed' AND post_entity_change(split_part(l.ref, ':', 1)::uuid, split_part(l.ref, ':', 2)::uuid) IS NULL`}
 
 // Reconcile records every row that has no change, every source, tag or entity that moved since its last change, and every link that is gone. It returns how many changes it recorded.
 func (s *ChangeStore) Reconcile(ctx context.Context) (int, error) {
@@ -94,10 +99,10 @@ func (s *ChangeStore) Reconcile(ctx context.Context) (int, error) {
 	}
 
 	total := 0
-	for _, q := range slices.Concat(reconcileCreated, reconcileUpdated, []string{reconcileRemoved}) {
-		tag, err := tx.Exec(ctx, q)
+	for _, step := range slices.Concat(reconcileCreated, reconcileUpdated, []reconcileStep{reconcileRemoved}) {
+		tag, err := tx.Exec(ctx, step.sql)
 		if err != nil {
-			return 0, fmt.Errorf("err reconcile: %w", err)
+			return 0, fmt.Errorf("err reconcile %s: %w", step.name, err)
 		}
 
 		total += int(tag.RowsAffected())
