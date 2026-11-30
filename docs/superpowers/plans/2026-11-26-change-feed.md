@@ -25,7 +25,7 @@
 - **Page size** 50 by default, at most 200, through `query.Filter.GetLimit`.
 - **Retention.** Change rows are never updated after commit and never deleted.
 - **Go style** per `~/.claude/CLAUDE.md`: `any`, wrapped errors in leaf calls, guard clauses, default assignment, terse comments.
-- **DB tests** need `TEST_POSTGRES_CONN`. Without it they skip and prove nothing. Ask the user for the conn string; never read `.env`.
+- **DB tests** run against an embedded Postgres 18 that `dbtest` starts when `TEST_POSTGRES_CONN` is unset. Run them with `env -u TEST_POSTGRES_CONN` so they never skip. Never read `.env`.
 - **Commits.** One purpose per commit. Never push.
 
 ## Review Focus
@@ -72,7 +72,7 @@ RETURN NULL;
   - `TestRecordRollback`: a rolled-back transaction leaves no change and does not move `change_clock`.
   - `TestSnapshots`: `post_change` has exactly the post keys in the spec, `tags` holds a proposed key too, and `source` is `{"trusted": false, "status": "proposed", "origin": "discovered"}` for a source with a `source_discovered_by_post` row. `entity_change` has `id`, `key`, `name`, `kind`, `status`, `enabled`, `tags`, `aliases`, `createdAt` and no `focus` or `terms`. `post_entity_change`, `source_change` and `tag_change` have exactly their spec keys.
 - [ ] **Step 2: Write the failing migration test** `TestFetchedAtBackfill` in `migrations_test.go`: migrate to 4, insert a raw post with content and `created_at` 2026-01-02, its post with `created_at` 2026-01-03, and a raw post without content; migrate to 5. The post's `fetched_at` is 2026-01-02, the content raw post's `fetched_at` is 2026-01-02, the empty one is NULL, and every entity has a distinct `id`.
-- [ ] **Step 3: Run** `go test ./internal/adapter/postgres/ ./internal/migrations/ -run 'TestRecord|TestSnapshots|TestFetchedAtBackfill' -v` with `TEST_POSTGRES_CONN` set. Expected: FAIL, no `changes` table.
+- [ ] **Step 3: Run** `go test ./internal/adapter/postgres/ ./internal/migrations/ -run 'TestRecord|TestSnapshots|TestFetchedAtBackfill' -v`. Expected: FAIL, no `changes` table.
 - [ ] **Step 4: Write `005_changes.sql`, `domain/change.go` and `record`.**
 - [ ] **Step 5: Run the same command.** Expected: PASS. Then `go test ./...`. Expected: PASS.
 - [ ] **Step 6: Commit** `git commit -m "Record changes and give them their position at commit"`.
