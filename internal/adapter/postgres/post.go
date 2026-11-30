@@ -78,7 +78,7 @@ func isInvalidText(err error) bool {
 
 // Only enabled, active tag keys are public. Proposed keys stay on the row for promotion to count.
 const postsQuery = `
-	SELECT p.id, p.source_id, p.domain_id, d.base_url, p.url, p.lang, p.title, p.short_content, %s, v.tags, ev.keys, p.authors, p.posted_at, p.created_at, p.fetched_at
+	SELECT p.id, p.source_id, p.domain_id, d.base_url, p.url, p.lang, p.title, p.short_content, %s, v.tags, ev.keys, p.authors, p.posted_at, p.created_at, p.fetched_at, source_trust(p.source_id)
 	FROM posts p
 	JOIN domains d ON d.id = p.domain_id
 	CROSS JOIN LATERAL (
@@ -250,7 +250,7 @@ func (s *PostStore) GetPost(ctx context.Context, id string) (domain.Post, error)
 }
 
 func scanPost(row pgx.Row) (p domain.Post, err error) {
-	err = row.Scan(&p.ID, &p.SourceID, &p.DomainID, &p.DomainURL, &p.URL, &p.Lang, &p.Title, &p.ShortContent, &p.Content, &p.Tags, &p.Entities, &p.Authors, &p.PostedAt, &p.CreatedAt, &p.FetchedAt)
+	err = row.Scan(&p.ID, &p.SourceID, &p.DomainID, &p.DomainURL, &p.URL, &p.Lang, &p.Title, &p.ShortContent, &p.Content, &p.Tags, &p.Entities, &p.Authors, &p.PostedAt, &p.CreatedAt, &p.FetchedAt, &p.Source)
 
 	return
 }

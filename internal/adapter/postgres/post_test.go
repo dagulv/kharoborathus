@@ -694,3 +694,52 @@ func TestSavePostFetchedAt(t *testing.T) {
 
 	check("overwrite")
 }
+
+func TestPostSource(t *testing.T) {
+	db, s, volvo, _ := postsDB(t)
+	ctx := context.Background()
+	ss := NewSourceStore(db)
+
+	execAll(t, db, `UPDATE sources SET enabled = true, status = 'active' WHERE id = '`+volvo.SourceID+`'`)
+
+	proposedID, err := ss.CreateProposed(ctx, volvo.DomainID, "https://a.example/proposed", volvo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var disabledID string
+	if err := db.QueryRow(ctx, `
+		INSERT INTO sources (domain_id, adapter, url, enabled, status) VALUES ($1, 'rss', 'https://a.example/disabled', false, 'active')
+		RETURNING id
+		`, volvo.DomainID).Scan(&disabledID); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		id   string
+		want domain.PostSource
+	}{
+		{"enabled active manual", volvo.ID, domain.PostSource{Trusted: true, Status: domain.StatusActive, Origin: domain.OriginManual}},
+		{"enabled proposed discovered", addPost(t, db, domain.Post{SourceID: proposedID, DomainID: volvo.DomainID}, "https://a.example/p", []string{}, "1 hour"), domain.PostSource{Trusted: false, Status: domain.StatusProposed, Origin: domain.OriginDiscovered}},
+		{"disabled active manual", addPost(t, db, domain.Post{SourceID: disabledID, DomainID: volvo.DomainID}, "https://a.example/d", []string{}, "1 hour"), domain.PostSource{Trusted: false, Status: domain.StatusActive, Origin: domain.OriginManual}},
+	}
+
+	byID := map[string]domain.PostSource{}
+
+	_, listed := listIDs(t, s, domain.PostFilter{})
+	for _, p := range listed {
+		byID[p.ID] = p.Source
+	}
+
+	for _, c := range cases {
+		got, err := s.GetPost(ctx, c.id)
+		if err != nil || got.Source != c.want {
+			t.Errorf("%s: GetPost source %+v, %v, want %+v", c.name, got.Source, err, c.want)
+		}
+
+		if byID[c.id] != c.want {
+			t.Errorf("%s: ListPosts source %+v, want %+v", c.name, byID[c.id], c.want)
+		}
+	}
+}
