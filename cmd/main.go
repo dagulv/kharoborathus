@@ -141,6 +141,13 @@ func app(ctx context.Context) (err error) {
 	discoveryStore := discovery.NewStore(db)
 	discoveredStore := postgres.NewDiscoveredStore(db)
 
+	recorded, err := changeStore.Reconcile(ctx)
+	if err != nil {
+		return fmt.Errorf("err reconcile changes: %w", err)
+	}
+
+	l.Info("reconciled changes", "recorded", recorded)
+
 	llm, err := adapter.NewDeepSeek(env, l.WithGroup("deepseek"))
 	if err != nil {
 		return fmt.Errorf("err create llm: %w", err)

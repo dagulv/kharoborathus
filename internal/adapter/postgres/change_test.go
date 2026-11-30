@@ -576,3 +576,199 @@ func TestListChanges(t *testing.T) {
 		t.Errorf("after third = %+v, want none", rest)
 	}
 }
+
+// reconcileDB holds one row per kind, inserted with plain SQL so none has a change.
+func reconcileDB(t *testing.T) *changeFixture {
+	t.Helper()
+
+	f := &changeFixture{t: t, db: dbtest.New(t)}
+	ctx := context.Background()
+
+	f.exec(`INSERT INTO tags (key) VALUES ('batteries')`)
+
+	if err := f.db.QueryRow(ctx, `INSERT INTO domains (base_url) VALUES ('https://r.example') RETURNING id`).Scan(&f.domainID); err != nil {
+		t.Fatalf("err insert domain: %v", err)
+	}
+
+	if err := f.db.QueryRow(ctx, `INSERT INTO sources (domain_id, adapter, url, enabled) VALUES ($1, 'rss', 'https://r.example/feed', true) RETURNING id`, f.domainID).Scan(&f.sourceID); err != nil {
+		t.Fatalf("err insert source: %v", err)
+	}
+
+	f.exec(`INSERT INTO entities (key, name, kind) VALUES ('volvo_cars', 'Volvo Cars', 'company')`)
+
+	if err := f.db.QueryRow(ctx, `SELECT id FROM entities WHERE key = 'volvo_cars'`).Scan(&f.entityID); err != nil {
+		t.Fatalf("err get entity id: %v", err)
+	}
+
+	if err := f.db.QueryRow(ctx, `
+		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content)
+		VALUES ($1, 'https://r.example/a', 'sv', $2, 't', 's', 'c')
+		RETURNING id
+		`, f.sourceID, f.domainID).Scan(&f.postID); err != nil {
+		t.Fatalf("err insert post: %v", err)
+	}
+
+	if _, err := f.db.Exec(ctx, `INSERT INTO post_entities (post_id, entity) VALUES ($1, 'volvo_cars')`, f.postID); err != nil {
+		t.Fatalf("err insert post_entities: %v", err)
+	}
+
+	return f
+}
+
+// kindOps lists every committed change as "kind op", oldest first.
+func kindOps(t *testing.T, store ChangeStore) []string {
+	t.Helper()
+
+	changes, err := store.ListChanges(context.Background(), 0, 100)
+	if err != nil {
+		t.Fatalf("err list changes: %v", err)
+	}
+
+	out := make([]string, 0, len(changes))
+	for _, c := range changes {
+		out = append(out, c.Kind+" "+c.Op)
+	}
+
+	return out
+}
+
+func reconcile(t *testing.T, store ChangeStore, want int) {
+	t.Helper()
+
+	n, err := store.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("err reconcile: %v", err)
+	}
+
+	if n != want {
+		t.Fatalf("reconcile recorded %d, want %d", n, want)
+	}
+}
+
+func TestReconcileEmpty(t *testing.T) {
+	store := NewChangeStore(dbtest.New(t))
+
+	reconcile(t, store, 0)
+
+	if got := kindOps(t, store); len(got) != 0 {
+		t.Errorf("changes = %v, want none", got)
+	}
+}
+
+func TestReconcileHistory(t *testing.T) {
+	f := reconcileDB(t)
+	store := NewChangeStore(f.db)
+	link := f.postID + ":" + f.entityID
+
+	reconcile(t, store, 5)
+
+	want := []string{"source created", "tag created", "entity created", "post created", "post_entity created"}
+	if got := kindOps(t, store); !slices.Equal(got, want) {
+		t.Fatalf("changes = %v, want %v", got, want)
+	}
+
+	refs := map[string]string{
+		"source":      f.sourceID,
+		"tag":         "batteries",
+		"entity":      f.entityID,
+		"post":        f.postID,
+		"post_entity": link,
+	}
+
+	for kind, ref := range refs {
+		c := one(t, changesOf(t, f.db, kind, ref), kind)
+
+		if c.Op != "created" {
+			t.Errorf("%s op = %q, want created", kind, c.Op)
+		}
+
+		if len(dataOf(t, c)) == 0 {
+			t.Errorf("%s has an empty snapshot", kind)
+		}
+	}
+
+	if got := dataOf(t, one(t, changesOf(t, f.db, "post", f.postID), "post"))["id"]; got != f.postID {
+		t.Errorf("post data id = %v, want %s", got, f.postID)
+	}
+}
+
+func TestReconcileTwice(t *testing.T) {
+	f := reconcileDB(t)
+	store := NewChangeStore(f.db)
+
+	reconcile(t, store, 5)
+	reconcile(t, store, 0)
+
+	if got := kindOps(t, store); len(got) != 5 {
+		t.Errorf("changes = %v, want the first five only", got)
+	}
+}
+
+func TestReconcileSkipsRecorded(t *testing.T) {
+	f := reconcileDB(t)
+	ctx := context.Background()
+	store := NewChangeStore(f.db)
+
+	f.tx(func(tx pgx.Tx) error { return record(ctx, tx, domain.ChangePost, domain.OpCreated, f.postID) })
+
+	reconcile(t, store, 4)
+
+	if got := changesOf(t, f.db, "post", f.postID); len(got) != 1 {
+		t.Errorf("post changes = %d, want 1: %+v", len(got), got)
+	}
+}
+
+func TestReconcileUpdated(t *testing.T) {
+	f := reconcileDB(t)
+	store := NewChangeStore(f.db)
+
+	reconcile(t, store, 5)
+
+	f.exec(
+		`UPDATE entities SET status = 'active'`,
+		`UPDATE tags SET enabled = false`,
+	)
+
+	reconcile(t, store, 2)
+
+	if got := kindOps(t, store)[5:]; !slices.Equal(got, []string{"entity updated", "tag updated"}) {
+		t.Errorf("new changes = %v, want [entity updated tag updated]", got)
+	}
+
+	entity := changesOf(t, f.db, "entity", f.entityID)
+	if len(entity) != 2 || dataOf(t, entity[1])["status"] != "active" {
+		t.Errorf("entity changes = %+v, want a second one with status active", entity)
+	}
+
+	tag := changesOf(t, f.db, "tag", "batteries")
+	if len(tag) != 2 || dataOf(t, tag[1])["enabled"] != false {
+		t.Errorf("tag changes = %+v, want a second one with enabled false", tag)
+	}
+
+	reconcile(t, store, 0)
+}
+
+func TestReconcileRemovedLink(t *testing.T) {
+	f := reconcileDB(t)
+	store := NewChangeStore(f.db)
+	link := f.postID + ":" + f.entityID
+
+	reconcile(t, store, 5)
+
+	created := one(t, changesOf(t, f.db, "post_entity", link), "post_entity")
+
+	f.exec(`DELETE FROM post_entities`)
+
+	reconcile(t, store, 1)
+
+	changes := changesOf(t, f.db, "post_entity", link)
+	if len(changes) != 2 || changes[1].Op != "removed" {
+		t.Fatalf("post_entity changes = %+v, want created then removed", changes)
+	}
+
+	if !reflect.DeepEqual(dataOf(t, changes[1]), dataOf(t, created)) {
+		t.Errorf("removed data = %v, want the last snapshot %v", dataOf(t, changes[1]), dataOf(t, created))
+	}
+
+	reconcile(t, store, 0)
+}
