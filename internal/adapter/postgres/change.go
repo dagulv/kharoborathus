@@ -88,6 +88,11 @@ func (s *ChangeStore) Reconcile(ctx context.Context) (int, error) {
 	}
 	defer tx.Rollback(ctx)
 
+	// Two api instances starting together would otherwise both record the same rows.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('changes/reconcile'))`); err != nil {
+		return 0, fmt.Errorf("err lock reconcile: %w", err)
+	}
+
 	total := 0
 	for _, q := range slices.Concat(reconcileCreated, reconcileUpdated, []string{reconcileRemoved}) {
 		tag, err := tx.Exec(ctx, q)

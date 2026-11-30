@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -756,6 +757,65 @@ func TestReconcileHistory(t *testing.T) {
 
 	if got := dataOf(t, one(t, changesOf(t, f.db, "post", f.postID), "post"))["id"]; got != f.postID {
 		t.Errorf("post data id = %v, want %s", got, f.postID)
+	}
+}
+
+func TestReconcileConcurrent(t *testing.T) {
+	f := reconcileDB(t)
+	store := NewChangeStore(f.db)
+	link := f.postID + ":" + f.entityID
+
+	const callers = 2
+
+	var ready, done sync.WaitGroup
+	start := make(chan struct{})
+	errs := make([]error, callers)
+
+	ready.Add(callers)
+	done.Add(callers)
+
+	for i := range callers {
+		go func() {
+			defer done.Done()
+
+			ready.Done()
+			<-start
+
+			_, errs[i] = store.Reconcile(context.Background())
+		}()
+	}
+
+	ready.Wait()
+	close(start)
+	done.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("err reconcile caller %d: %v", i, err)
+		}
+	}
+
+	refs := map[string]string{
+		"source":      f.sourceID,
+		"tag":         "batteries",
+		"entity":      f.entityID,
+		"post":        f.postID,
+		"post_entity": link,
+	}
+
+	for kind, ref := range refs {
+		changes := changesOf(t, f.db, kind, ref)
+
+		created := 0
+		for _, c := range changes {
+			if c.Op == domain.OpCreated {
+				created++
+			}
+		}
+
+		if created != 1 {
+			t.Errorf("%s created changes = %d, want 1: %+v", kind, created, changes)
+		}
 	}
 }
 
