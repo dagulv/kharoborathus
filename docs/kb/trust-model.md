@@ -1,7 +1,7 @@
 # Trust model
 
 **Status:** done
-**Related:** [source-lifecycle](source-lifecycle.md), [discovered-ingest](discovered-ingest.md), [enrich](enrich.md), [entities](entities.md), [tag-lifecycle](tag-lifecycle.md), [search-discovery](search-discovery.md)
+**Related:** [source-lifecycle](source-lifecycle.md), [discovered-ingest](discovered-ingest.md), [enrich](enrich.md), [entities](entities.md), [tag-lifecycle](tag-lifecycle.md), [search-discovery](search-discovery.md), [change-feed](change-feed.md)
 
 ## Summary
 
@@ -37,6 +37,8 @@ Rules:
 - Crawl depth has no fixed limit. Posts from a proposed source queue no links, so each hop needs an approval.
 - Entity strength counts posts from any source. Only promotion needs trusted posts.
 - Trust is read through `posts.source_id` or `raw_posts.source_id`.
+- Every post carries `source` with `trusted`, `status` and `origin`. `origin` is `discovered` for a source with a discovering post, else `manual`.
+- A new source and every approve or disable reach the feed as source changes, see [change-feed](change-feed.md). Consumers apply them to posts from that source.
 
 ## Schema changes
 

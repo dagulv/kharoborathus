@@ -1,7 +1,7 @@
 # Tag lifecycle
 
 **Status:** in progress
-**Related:** [enrich](enrich.md), [categories](categories.md), [trust-model](trust-model.md), [classifier-gate](classifier-gate.md)
+**Related:** [enrich](enrich.md), [categories](categories.md), [trust-model](trust-model.md), [classifier-gate](classifier-gate.md), [change-feed](change-feed.md)
 
 ## Summary
 
@@ -39,13 +39,15 @@ States: `proposed` and `active`. A merged tag becomes an alias.
    - A key becomes `active` once 5 posts carry it, from enabled and active sources, on 3 distinct domains, created within 30 days.
    - Keys are locked in key order, so two posts cannot deadlock.
    - A promoted tag keeps its terms and categories.
-4. **Show.** `posts.tags` holds active and proposed keys. The feed shows only enabled, active ones.
-5. **Merge.** `MergeTag` folds tag `from` into an existing tag `to`, in one transaction:
+4. **Feed.** A new proposal, a promotion and a switch of `enabled` reach the feed as tag changes, see [change-feed](change-feed.md).
+5. **Show.** `posts.tags` holds active and proposed keys. The feed shows only enabled, active ones.
+6. **Merge.** `MergeTag` folds tag `from` into an existing tag `to`, in one transaction:
    - It copies `from`'s terms, categories and entity links to `to`.
    - It rewrites `posts.tags` with `array_replace` and drops duplicates.
    - It moves `from`'s aliases to `to` and adds `from` as an alias.
    - It deletes `from`.
-6. **Type.** `tags.type` is `quality` or `sentiment`, and new tags get `quality`. Active quality tags are listed to the events prompt as action keys.
+   - It records `tag removed` for `from` with `mergedInto`, and `tag updated` for `to`. It records no post changes, so consumers apply `mergedInto` to the posts they hold.
+7. **Type.** `tags.type` is `quality` or `sentiment`, and new tags get `quality`. Active quality tags are listed to the events prompt as action keys.
 
 ## Schema changes
 
