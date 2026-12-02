@@ -114,3 +114,51 @@ func TestTickWhileClosed(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+func TestTickClosedWhileClosed(t *testing.T) {
+	s := Schedule{Closed: []Window{{From: 0, To: 24 * time.Hour}}}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	tick := s.TickClosed(ctx, time.Millisecond)
+
+	for range 3 {
+		select {
+		case _, ok := <-tick:
+			if !ok {
+				t.Fatal("channel closed early")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("no tick")
+		}
+	}
+
+	cancel()
+
+	for range tick {
+	}
+}
+
+func TestTickClosedWhileActive(t *testing.T) {
+	tick := Always.TickClosed(t.Context(), time.Millisecond)
+
+	select {
+	case <-tick:
+		t.Error("ticked while active")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestTickClosedHoliday(t *testing.T) {
+	s := Schedule{
+		Closed: []Window{{From: 0, To: 24 * time.Hour}},
+		Open:   func(time.Time) bool { return true },
+	}
+
+	tick := s.TickClosed(t.Context(), time.Millisecond)
+
+	select {
+	case <-tick:
+		t.Error("ticked on an open day")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
