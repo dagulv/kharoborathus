@@ -179,6 +179,10 @@ func (s *SourceStore) CreateProposed(ctx context.Context, domainID, url, fromPos
 			return fmt.Errorf("err insert proposed source: %w", err)
 		}
 
+		if err := record(ctx, tx, domain.ChangeSource, domain.OpCreated, id); err != nil {
+			return err
+		}
+
 		if _, err := tx.Exec(ctx, `INSERT INTO source_discovered_by_post (source_id, post_id) VALUES ($1, $2)`, id, fromPostID); err != nil {
 			return fmt.Errorf("err insert source discovered by post: %w", err)
 		}
@@ -275,6 +279,10 @@ func (s *SourceStore) CreateSource(ctx context.Context, in domain.NewSource) (id
 		return "", fmt.Errorf("err insert source: %w", err)
 	}
 
+	if err := record(ctx, tx, domain.ChangeSource, domain.OpCreated, id); err != nil {
+		return "", err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return "", fmt.Errorf("err commit source: %w", err)
 	}
@@ -286,11 +294,16 @@ func (s *SourceStore) CreateSource(ctx context.Context, in domain.NewSource) (id
 // Returns the status the source had, since approving a proposed source is its first scrape.
 func (s *SourceStore) ReviewSource(ctx context.Context, id string, enabled bool) (was string, err error) {
 	err = s.db.QueryRow(ctx, `
-		UPDATE sources s
-		SET enabled = $2, status = CASE WHEN $2 THEN 'active' ELSE s.status END
-		FROM (SELECT id, status FROM sources WHERE id = $1) old
-		WHERE s.id = old.id AND s.deleted_at IS NULL
-		RETURNING old.status
+		WITH updated AS (
+			UPDATE sources s
+			SET enabled = $2, status = CASE WHEN $2 THEN 'active' ELSE s.status END
+			FROM (SELECT id, status FROM sources WHERE id = $1) old
+			WHERE s.id = old.id AND s.deleted_at IS NULL
+			RETURNING s.id, old.status AS was
+		), recorded AS (
+			INSERT INTO changes (kind, op, ref) SELECT 'source', 'updated', id::text FROM updated
+		)
+		SELECT was FROM updated
 		`, id, enabled).Scan(&was)
 	if isInvalidText(err) {
 		err = pgx.ErrNoRows

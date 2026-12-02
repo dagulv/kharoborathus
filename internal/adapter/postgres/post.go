@@ -36,22 +36,33 @@ func (s *PostStore) PostCurrent(ctx context.Context, url string, contentAt time.
 // SavePost inserts the post, or overwrites a stale one in place, keeping its id and created_at.
 // Saved is false when the post is already current, as when another worker stored it first.
 func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, contentAt time.Time) (out domain.Post, saved bool, err error) {
+	var inserted bool
+
 	err = tx.QueryRow(ctx, `
-		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, tags, posted_at, authors, simhash)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::text[], '{}'), $9, COALESCE($10::text[], '{}'), $11)
+		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, tags, posted_at, authors, simhash, fetched_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::text[], '{}'), $9, COALESCE($10::text[], '{}'), $11, $13)
 		ON CONFLICT (url) DO UPDATE SET
 			source_id = EXCLUDED.source_id, lang = EXCLUDED.lang, domain_id = EXCLUDED.domain_id, title = EXCLUDED.title,
 			short_content = EXCLUDED.short_content, content = EXCLUDED.content, tags = EXCLUDED.tags,
 			posted_at = EXCLUDED.posted_at, authors = EXCLUDED.authors, simhash = EXCLUDED.simhash, updated_at = now()
 		WHERE posts.updated_at < $12
-		RETURNING id, created_at
-		`, p.SourceID, p.URL, p.Lang, p.DomainID, p.Title, p.ShortContent, p.Content, p.Tags, p.PostedAt, p.Authors, p.Simhash, contentAt).Scan(&p.ID, &p.CreatedAt)
+		RETURNING id, created_at, fetched_at, (xmax = 0) AS inserted
+		`, p.SourceID, p.URL, p.Lang, p.DomainID, p.Title, p.ShortContent, p.Content, p.Tags, p.PostedAt, p.Authors, p.Simhash, contentAt, p.FetchedAt).Scan(&p.ID, &p.CreatedAt, &p.FetchedAt, &inserted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, false, nil
 	}
 
 	if err != nil {
 		return p, false, fmt.Errorf("err save post %s: %w", p.URL, err)
+	}
+
+	op := domain.OpUpdated
+	if inserted {
+		op = domain.OpCreated
+	}
+
+	if err = record(ctx, tx, domain.ChangePost, op, p.ID); err != nil {
+		return p, false, fmt.Errorf("err record post %s: %w", p.URL, err)
 	}
 
 	return p, true, nil
@@ -78,7 +89,7 @@ func isInvalidText(err error) bool {
 
 // Only enabled, active tag keys are public. Proposed keys stay on the row for promotion to count.
 const postsQuery = `
-	SELECT p.id, p.source_id, p.domain_id, d.base_url, p.url, p.lang, p.title, p.short_content, %s, v.tags, ev.keys, p.authors, p.posted_at, p.created_at
+	SELECT p.id, p.source_id, p.domain_id, d.base_url, p.url, p.lang, p.title, p.short_content, %s, v.tags, ev.keys, p.authors, p.posted_at, p.created_at, p.fetched_at, source_trust(p.source_id)
 	FROM posts p
 	JOIN domains d ON d.id = p.domain_id
 	CROSS JOIN LATERAL (
@@ -250,7 +261,7 @@ func (s *PostStore) GetPost(ctx context.Context, id string) (domain.Post, error)
 }
 
 func scanPost(row pgx.Row) (p domain.Post, err error) {
-	err = row.Scan(&p.ID, &p.SourceID, &p.DomainID, &p.DomainURL, &p.URL, &p.Lang, &p.Title, &p.ShortContent, &p.Content, &p.Tags, &p.Entities, &p.Authors, &p.PostedAt, &p.CreatedAt)
+	err = row.Scan(&p.ID, &p.SourceID, &p.DomainID, &p.DomainURL, &p.URL, &p.Lang, &p.Title, &p.ShortContent, &p.Content, &p.Tags, &p.Entities, &p.Authors, &p.PostedAt, &p.CreatedAt, &p.FetchedAt, &p.Source)
 
 	return
 }

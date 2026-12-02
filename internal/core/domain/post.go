@@ -30,6 +30,7 @@ type RawPost struct {
 	Status     string     `json:"status"` // pending | accepted | rejected | duplicate | failed | missing
 	RetryCount int        `json:"retryCount"`
 	CreatedAt  time.Time  `json:"createdAt"`
+	FetchedAt  *time.Time `json:"fetchedAt"` // First time content arrived, NULL until then
 	Title      string     `json:"title"`
 	Authors    []string   `json:"authors"`
 	PostedAt   *time.Time `json:"postedAt"`
@@ -47,6 +48,12 @@ type Resync struct {
 	Override  bool
 }
 
+type PostSource struct {
+	Trusted bool   `json:"trusted"`
+	Status  string `json:"status"`
+	Origin  string `json:"origin"` // OriginManual | OriginDiscovered
+}
+
 type Post struct {
 	ID           string     `json:"id"`
 	SourceID     string     `json:"sourceId"`
@@ -62,6 +69,8 @@ type Post struct {
 	PostedAt     *time.Time `json:"postedAt"`
 	Authors      []string   `json:"authors"`
 	CreatedAt    time.Time  `json:"createdAt"`
+	FetchedAt    time.Time  `json:"fetchedAt"`
+	Source       PostSource `json:"source"`
 	Simhash      *int64     `json:"-"`
 }
 

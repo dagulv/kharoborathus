@@ -1,50 +1,44 @@
 # Classifier gate
 
-**Status:** done
-**Related:** [trust-model](trust-model.md), [tag-lifecycle](tag-lifecycle.md), [discovered-ingest](discovered-ingest.md)
+**Status:** designed
+**Related:** [quality-gate](quality-gate.md), [trust-model](trust-model.md), [tag-lifecycle](tag-lifecycle.md), [discovered-ingest](discovered-ingest.md), [source-lifecycle](source-lifecycle.md)
 
 ## Summary
 
-The Jev tagging call doubles as a relevance gate. Discovered content must pass it. Trusted content runs it in shadow mode to flag sources that drift.
+A shadow gate would score trusted posts against their source's topics and flag sources that drift. It is not built. The hard gate for discovered content became the step 1 quality check.
 
 ## Current state
 
-While the `shadow_gate` switch is on, the tagging worker stores the shadow gate result in `tag_checked.gate_passed`, see [gate.go](../../internal/service/tagging/gate.go). Daily maintenance sets `sources.flagged_at`, and admin lists flagged sources. The hard gate is `Tagger.Gate` in [gate.go](../../internal/service/robot/gate.go), run by [discovered ingest](discovered-ingest.md). The article question rides in the first Jev batch.
+- The hard gate is replaced. Discovered links run the same `checkQuality` as sourced posts, see [discovered.go](../../internal/core/service/source/discovered.go). It asks only the `article` question, with no tag requirement. See [quality-gate](quality-gate.md).
+- `sources.status` takes `proposed`, `active` or `flagged`, in [001_init.sql](../../internal/migrations/001_init.sql).
+- The admin sources page lists enabled flagged sources. `ReviewSource` in [source.go](../../internal/adapter/postgres/source.go) handles the review.
+- Only enabled, active sources are scraped and trusted. A flagged source is neither, so it stops running until you review it.
+- Not built: anything that sets `flagged`, a stored gate result per post, target tags per source, gate tags and the pass rate. `tag_checked`, `tags.gate`, `sources.target_tags`, `sources.flagged_at` and `sources.reviewed_at` do not exist.
 
 ## Design
 
-**Hard gate for discovered content**
+**Shadow gate for trusted content.** Not built.
 
-1. Run `Tagger` on the extracted markdown.
-2. Add one question to the same Jev batch: does this page have substantive content of its own, like a news article, blog post, report, analysis or essay?
-3. Accept if the article question passes and any tag with `gate = true` scores at least the threshold.
-4. Discovered content uses the same threshold as tagging. Tune it later from `link_events.gate_scores`.
+1. A trusted post passes if it gets one of its source's target tags.
+2. The result is stored and never rejects the post. A failed classification stores no result.
+3. A source whose pass rate over its last 50 checked posts drops below 70% gets `status = 'flagged'`. A source with fewer checked posts is never flagged.
 
-**Shadow gate for trusted content**
+**Review.** Built.
 
-1. The tagging worker runs as today. The steps below run only while the `shadow_gate` switch is on, see [rollout](rollout.md).
-2. A trusted post passes if it gets any of its source's `target_tags`. If `target_tags` is empty, any gate tag counts. Target tags are normalized like tag keys and resolved through `tag_aliases`. Targets that name no enabled, active tag are ignored, and a source left with none falls back to gate tags.
-3. Store the result. Never reject the post. The result is NULL when the classification failed, or when the source has no target tags and no gate tag exists.
-4. A source with a full pass rate window whose pass rate drops below the floor gets `flagged_at`. A source with fewer gate-checked posts is never flagged, so turning the switch on flags nothing early.
-5. A flagged discovered source is demoted to `proposed`, see [source lifecycle](source-lifecycle.md). A flagged manual source keeps running.
-6. You review flagged sources only, and keep, retarget or disable them. Every review clears `flagged_at` and sets `reviewed_at`. The window only counts posts checked after `reviewed_at`, so a reviewed source needs a fresh full window before it can be flagged again.
+1. The admin lists flagged sources that are enabled and not deleted.
+2. Keeping one sets it `enabled` and `active`.
+3. Disabling one keeps the flag, so it is reviewed again before it runs.
 
 ## Schema changes
 
-```sql
-ALTER TABLE tag_checked ADD COLUMN IF NOT EXISTS gate_passed BOOLEAN;
-ALTER TABLE sources ADD COLUMN IF NOT EXISTS flagged_at TIMESTAMPTZ;
-ALTER TABLE sources ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
-```
+`sources.status` with `flagged` is in [001_init.sql](../../internal/migrations/001_init.sql). The shadow gate adds nothing yet.
 
 ## Defaults
 
-| Parameter        | Value         | Why                      |
-| ---------------- | ------------- | ------------------------ |
-| Tag threshold    | 0.8           | Existing `tagThreshold`. |
-| Pass rate window | last 50 posts | Smooths one bad day.     |
-| Pass rate floor  | 70%           | Flags clear drift only.  |
+None in code. The design's 50-post window and 70% floor are not built.
 
 ## Open questions
 
-- None.
+- Where the gate result lives, now that `tag_checked` is gone.
+- Whether sources get target tags, or the gate uses a source's own tag history.
+- Whether a high rejection rate in the quality check should flag a source instead.

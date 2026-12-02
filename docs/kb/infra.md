@@ -33,7 +33,7 @@ Layout:
 2. `infra/haloy.yaml` holds the production stack and its domains. `infra/haloy.sh` runs one Haloy command per target.
 3. `infra/.sops.yaml` and `infra/secrets/{dev,prod}/vault.sealed` hold the encrypted secrets. `infra/secrets.sh` runs a command with one vault's secrets in its environment.
 4. `infra/<service>/` holds each service's deploy `Dockerfile` and its committed safe values in `<service>.env`, for `db`, `api` and `web`. `infra/db/Dockerfile` builds the database with the Swedish dictionary, for dev too. The `api` and `web` images build from the repo root and from `frontend/`.
-5. Dev reads each service's `infra/<service>/<service>.env` too, with the root `.env` over it for secrets and dev overrides. The Go config also reads `infra/db/db.env` under its own file for the database names, and compose reads `infra/db/db.env` for the container and the root `.env` for the password. When nothing sets `POSTGRES_CONNECTION_STRING`, the Go app builds it from the user, password and database at `localhost:5432`.
+5. Dev reads each service's `infra/<service>/<service>.env` too, with the root `.env` over it for secrets and dev overrides. The Go config reads `infra/db/db.env`, then `infra/api/api.env`, then the root `.env`, each over the one before, and compose reads `infra/db/db.env` for the container and the root `.env` for the password. When nothing sets `POSTGRES_CONNECTION_STRING`, the Go app builds it from the user, password and database at `localhost:5432`.
 
 Server:
 
@@ -54,9 +54,9 @@ Routing in Haloy:
 
 Haloy's proxy routes by hostname only. It has no path rules, no auth and no compression.
 
-- The API domain goes to the Go app's only port, 3001. `/posts` and `/posts/{id}` are the public API. Everything under `/admin/` but `POST /admin/login` needs the `session` cookie. Login checks an email and password against the `users` table and sets a random token as an HttpOnly, Secure, SameSite Strict cookie on the API host with path `/admin`. The `sessions` table holds only the token's sha256, so a database leak gives no usable cookie. CORS answers only the origins in `ADMIN_ORIGINS`, and writes must be JSON, so a cross-site form cannot reach them.
+- The API domain goes to the Go app's only port, 3001. `/posts`, `/posts/{id}`, `/categories`, `/entities` and `/entities/{key}` are the public API. Haloy checks the app's health at `/posts?limit=1`. Everything under `/admin/` but `POST /admin/login` needs the `session` cookie. Login checks an email and password against the `users` table and sets a random token as an HttpOnly, Secure, SameSite Strict cookie on the API host with path `/admin`. The `sessions` table holds only the token's sha256, so a database leak gives no usable cookie. CORS answers only the origins in `ADMIN_ORIGINS`, and writes must be JSON, so a cross-site form cannot reach them.
 - The admin SPA at `admin.kharoborathus.dagulv.me` is a bunny.net site, a storage zone behind a pull zone. Each deploy goes live by repointing the pull zone, and unknown paths serve `index.html`. It is on the same site as the API, so the Strict cookie still goes with its requests.
-- The site domain serves the public feed at `/`, paged by `GET /posts?after=<post id>` on the Go app at `api:3001` over the `haloy` network. `/healthz` stays open for Haloy's health check.
+- The site domain serves the public feed at `/`, paged by `GET /posts?after=<post id>` on the Go app at `api:3001` over the `haloy` network. Haloy checks the web app's health at `/healthz`.
 - The Go app uses static naming, so its container is always called `api`. That forces the replace strategy, which also keeps two scrapers from overlapping. Feeds are down for a few seconds per Go deploy. The web app deploys rolling.
 - Responses are not compressed.
 
@@ -64,9 +64,9 @@ Deploy:
 
 1. `tofu apply` in `infra/tofu` creates the server. You point the site, API and Haloy API domains at its IPv4 output.
 2. `haloy server add` registers the server with the token cloud-init left in the deploy user's home.
-3. `secrets.sh prod:app haloy.sh deploy <target>...` builds the images where it runs and uploads them to haloyd, so no registry is needed. The [CI/CD workflow](../../.github/workflows/deploy.yml) runs it for `api` and `web` on pushes to `main` that change them, and pull requests only build those images. It also builds the admin SPA and deploys it with Bunny's `deploy-site` action on pushes that change `admin/` or `bunny.jsonc`. The `db` target is protected and deploys only by name, by hand.
+3. `secrets.sh prod:app haloy.sh deploy <target>...` builds the images where it runs and uploads them to haloyd, so no registry is needed. The [CI/CD workflow](../../.github/workflows/deploy.yml) runs it for `api` and `web` on pushes to `main` that change them. A manual run deploys both. Pull requests only build those images. It also builds the admin SPA and deploys it with Bunny's `deploy-site` action on pushes that change `admin/` or `bunny.jsonc`. The `db` target is protected and deploys only by name, by hand.
 4. Haloy has no per-target env file, and it only reads files named `.env`. So `haloy.sh` runs Haloy once per target from `infra/<target>/`, with that target's `<target>.env` exported into its env, and each target resolves only its own values. A key already in the env, like a secret from `secrets.sh`, wins. Haloy passes a container only the values `haloy.yaml` names, so `haloy.sh deploy` refuses a target whose `<target>.env` holds a key that `haloy.yaml` does not pass. Every Haloy command that loads the config resolves all its env values, including `logs` and `status`. Haloy also loads `infra/.env` and `.env.local` from the working directory, `infra/` and `~/.config/haloy`, and `.env.local` overrides the vault. `.gitignore` keeps `.env` and every `.env.*` out of git, and none of those files should exist under `infra/`.
-5. The database starts empty. `kharoborathus migrate` applies the numbered files in `internal/migrations` with tern. In prod the CI/CD workflow runs it on every push to `main` that touches `internal/migrations`, before `api` and `web` deploy. A failed migration skips the deploy. It reaches the db through `haloy tunnel` over the haloyd API, so it needs no SSH and no published port.
+5. The database starts empty. `kharoborathus migrate` applies the numbered files in `internal/migrations` with tern. In prod the CI/CD workflow runs `go run ./cmd migrate` on every push to `main` that touches `internal/migrations`, before `api` and `web` deploy. A failed migration skips the deploy. It reaches the db through `haloy tunnel` over the haloyd API, so it needs no SSH and no published port.
 
 Build notes:
 
@@ -81,7 +81,7 @@ Secrets:
 - UpCloud credentials: an API token, not a user's password, since it expires within a year, can be limited to your IP and revoked alone. `UPCLOUD_TOKEN` and `TF_VAR_state_passphrase` live in the prod vault's `tofu.yaml`. The OpenTofu state stays local, encrypted and gitignored.
 - Haloy passes each value `haloy.yaml` names to its container. CI decrypts the prod vault with `SOPS_AGE_KEY`, so the age key, and with it every vault secret, is also a GitHub secret.
 - The Haloy API token lives in `~/.config/haloy` locally and in `/etc/haloy` on the server.
-- The CI/CD workflow needs `HALOY_API_TOKEN`, `POSTGRES_PASSWORD` and `SOPS_AGE_KEY` as secrets of the GitHub `production` environment, with the prod values. Without the first two Haloy cannot resolve the db target's env and the migration fails before the tunnel opens. Deploys need the age key for `secrets.sh`.
+- The CI/CD workflow needs `HALOY_API_TOKEN`, `POSTGRES_PASSWORD`, `SOPS_AGE_KEY` and `BUNNYNET_API_KEY` as secrets of the GitHub `production` environment, with the prod values. Without the first two Haloy cannot resolve the db target's env and the migration fails before the tunnel opens. Deploys need the age key for `secrets.sh`. The admin deploy needs the Bunny key.
 
 ## Schema changes
 

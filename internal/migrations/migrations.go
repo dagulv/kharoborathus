@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"io/fs"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,10 @@ import (
 //
 //go:embed *.sql
 var files embed.FS
+
+func Files() fs.FS {
+	return files
+}
 
 func Migrate(ctx context.Context, connString string, l *slog.Logger) error {
 	return migrateTo(ctx, connString, l, nil)

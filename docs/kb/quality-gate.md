@@ -1,90 +1,62 @@
 # Quality gate
 
 **Status:** done
-**Related:** [classifier-gate](classifier-gate.md), [trust-model](trust-model.md), [backfill](backfill.md), [architecture](architecture.md)
+**Related:** [enrich](enrich.md), [classifier-gate](classifier-gate.md), [discovered-ingest](discovered-ingest.md), [trust-model](trust-model.md), [architecture](architecture.md)
 
 ## Summary
 
-Every post passes a Jev quality check before any DeepSeek call or feed listing. Trusted sources also publish listings, product pages and other junk, which today get summaries, propose tags and seed links and search.
+Step 1 asks Jev whether each raw post is an article before enrich sees it. Listings, product pages and other junk stop as `rejected`, so they never reach DeepSeek or the feed.
 
 ## Current state
 
-[quality.go](../../internal/service/source/quality.go) checks `pending` posts with `Tagger.Quality` in [gate.go](../../internal/service/robot/gate.go). [summaries.go](../../internal/service/source/summaries.go) summarizes `active` posts through `summary_checked`. Tagging, discovery and link extraction read `active` posts only. `004_drop_summary_pending.sql` drops `summary_pending`.
+- [quality.go](../../internal/core/service/source/quality.go): `checkQuality` runs the near-duplicate check, then the Jev `article` question.
+- [sourced.go](../../internal/core/service/source/sourced.go): the check is the last stage of the source pipeline. `saveStatus` stores the result.
+- [discovered.go](../../internal/core/service/source/discovered.go): discovered links run the same check after their fetch.
+- [resync.go](../../internal/core/service/source/resync.go): an admin resync runs the check again.
+- [retry.go](../../internal/core/service/source/retry.go): `retryPending` rechecks pending posts every minute.
+- [raw_post.go](../../internal/adapter/postgres/raw_post.go): `HasDuplicate`, `ListPending` and `SetStatus`.
 
 ## Design
 
-**Post status**
-
-`posts.status` is `pending`, `active` or `rejected`. Only `active` posts are listed in `/feeds`.
+**Status.** `raw_posts.status` is `pending`, `accepted`, `rejected`, `duplicate`, `failed` or `missing`. The check sets `accepted`, `rejected` or `duplicate`. `posts` has no status column. Enrich turns accepted raw posts into posts.
 
 **Flow**
 
-1. The source pipeline and backfill insert every post as `pending`, with the excerpt as `short_content`. The pipeline no longer summarizes.
-2. The quality worker takes up to 20 `pending` posts a minute, newest `posted_at` first. A large backfill then drains behind live posts instead of holding them out of the feed.
-3. It asks Jev the `article` question from [gate.go](../../internal/service/robot/gate.go) alone, on title and markdown.
-4. A score of at least the threshold sets `active`. A lower score sets `rejected`.
-5. While Jev is unavailable the tick stops and posts stay `pending`. Any other error skips the post, which stays `pending` and sets `quality_tried_at`. Tried posts go behind untried ones, so a post that keeps failing cannot block the queue. An error never hides a post.
-6. With the mocked classifier every pending post becomes `active`, since the mock cannot judge quality.
-7. Ingest inserts discovered posts as `active`, since `Tagger.Gate` already asked the same question. It no longer summarizes inline.
-8. Four workers run side by side on `active` posts. Each tracks its own checked table:
-   - Summary, off peak, through `summary_checked`.
-   - Tagging, through `tag_checked`.
-   - Discovery, through `discover_checked`.
-   - Link extraction, through `link_checked`.
-9. A post shows its excerpt until its summary lands.
+1. Step 1 claims a raw post as `pending`, then fetches, extracts and saves its content.
+2. A raw post from the last 7 days within simhash distance 3 makes it `duplicate`.
+3. A resync with override accepts the post without asking Jev. Only a rejected post can be resynced this way.
+4. Without a Jev key the check is off. Every post that is not a duplicate is accepted. Discovered ingest and search discovery are off too.
+5. Otherwise Jev gets the `article` question on the title and the first 60,000 characters of markdown.
+6. A score of 0.8 or more sets `accepted`. A lower score sets `rejected`.
+7. An accepted id goes to enrich without blocking. A full queue leaves it for enrich's catch-up job.
+
+**Retry**
+
+1. Every minute, `retryPending` takes up to 20 pending posts with content, older than 5 minutes, oldest first.
+2. It stops the batch while Jev is unavailable, so an outage costs one call a tick.
+3. A post Jev fails on is skipped and stays `pending`, so it cannot block the posts behind it.
 
 Rules:
 
-- No worker that calls DeepSeek reads a `pending` or `rejected` post. Summaries, tags, events and links never come from junk.
-- Duplicate linking, source revive and source silence still count every post. A source that posts only junk stays active.
-- The quality pass rate does not flag sources for now. It could later, like the shadow gate does.
-- The shadow gate runs as before, on `active` posts only.
-- The tag broadness sample reads `active` posts only.
-- Existing posts become `active` without a check. Their summaries are kept.
-- `sources.status` and `tags.status` share the column name, so queries joining them must qualify `p.status`.
-- `summary_pending` is dropped in a later migration, after the new binary runs. Migrations deploy apart from the app, and the old binary still writes the column.
-- Posts the old binary inserts between migration and deploy start `pending` and lack `summary_checked`, so they get checked and may be summarized twice.
+- An error never rejects a post. It leaves the post `pending`.
+- Each outcome is a trace step, `duplicate_check` and `quality_check`, with the score and threshold.
+- Enrich reads only `accepted` raw posts, and `failed` ones under 10 retries. Junk never gets a summary, tags, entities or events.
 
 ## Schema changes
 
-```sql
-ALTER TABLE posts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'
-  CHECK (status IN ('pending', 'active', 'rejected'));
-ALTER TABLE posts ALTER COLUMN status SET DEFAULT 'pending';
-
-CREATE INDEX IF NOT EXISTS posts_status_pending_idx ON posts (created_at) WHERE status = 'pending';
-
-CREATE TABLE IF NOT EXISTS summary_checked (
-  post_id UUID PRIMARY KEY REFERENCES posts (id) ON DELETE CASCADE,
-  checked_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-INSERT INTO summary_checked (post_id) SELECT id FROM posts WHERE NOT summary_pending
-ON CONFLICT DO NOTHING;
-```
-
-`003_quality_tried_at.sql`:
-
-```sql
-ALTER TABLE posts ADD COLUMN IF NOT EXISTS quality_tried_at TIMESTAMPTZ;
-```
-
-`004_drop_summary_pending.sql`:
-
-```sql
-DROP INDEX IF EXISTS posts_summary_pending_idx;
-ALTER TABLE posts DROP COLUMN IF EXISTS summary_pending;
-```
+`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. `posts` has no status column.
 
 ## Defaults
 
-| Parameter         | Value             | Why                                  |
-| ----------------- | ----------------- | ------------------------------------ |
-| Quality threshold | 0.8               | Existing `tagThreshold`.             |
-| Quality batch     | 20 posts a minute | Matches the tagging batch.           |
-| Summary batch     | 20 posts a minute | Existing `summaryBatch`, off peak.   |
-| Existing posts    | `active`          | You chose to skip the check on them. |
+| Parameter | Value | Why |
+|---|---|---|
+| Article threshold | 0.8 | `articleThreshold`, same as the tag threshold. |
+| Article text | 60,000 characters | `maxArticleState`. |
+| Duplicate window | 7 days | `duplicateWindowDays`. |
+| Duplicate distance | 3 bits | `maxDuplicateDistance`. |
+| Retry batch | 20 posts a minute | `retryBatch`. |
+| Retry gap | 5 minutes | `retryGap`. |
 
 ## Open questions
 
-- None.
+- Whether a source's rejection rate should set `flagged`. Nothing sets it today, see [classifier-gate](classifier-gate.md).

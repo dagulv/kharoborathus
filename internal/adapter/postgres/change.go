@@ -1,0 +1,137 @@
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/lib/database"
+	"github.com/jackc/pgx/v5"
+)
+
+type ChangeStore struct {
+	db *database.Database
+}
+
+func NewChangeStore(db *database.Database) ChangeStore {
+	return ChangeStore{
+		db: db,
+	}
+}
+
+// Pending changes have a NULL pos and never match.
+func (s *ChangeStore) ListChanges(ctx context.Context, after int64, limit int) ([]domain.Change, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT pos::text, kind, op, created_at, data
+		FROM changes
+		WHERE pos > $1
+		ORDER BY pos
+		LIMIT $2
+		`, after, limit)
+	if err != nil {
+		return nil, fmt.Errorf("err query changes after %d: %w", after, err)
+	}
+
+	changes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (c domain.Change, err error) {
+		err = row.Scan(&c.ID, &c.Kind, &c.Op, &c.At, &c.Data)
+		return
+	})
+	if err != nil {
+		return nil, fmt.Errorf("err scan changes after %d: %w", after, err)
+	}
+
+	return changes, nil
+}
+
+type reconcileStep struct {
+	name string
+	sql  string
+}
+
+// reconcileCreated and reconcileUpdated each insert pending changes, ordered so a kind's rows keep their created_at order.
+var reconcileCreated = []reconcileStep{
+	{"created source", `INSERT INTO changes (kind, op, ref) SELECT 'source', 'created', s.id::text FROM sources s
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'source' AND c.ref = s.id::text) ORDER BY s.created_at`},
+	{"created tag", `INSERT INTO changes (kind, op, ref) SELECT 'tag', 'created', t.key FROM tags t
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'tag' AND c.ref = t.key) ORDER BY t.created_at`},
+	{"created entity", `INSERT INTO changes (kind, op, ref) SELECT 'entity', 'created', e.id::text FROM entities e
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'entity' AND c.ref = e.id::text) ORDER BY e.created_at`},
+	{"created post", `INSERT INTO changes (kind, op, ref) SELECT 'post', 'created', p.id::text FROM posts p
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post' AND c.ref = p.id::text) ORDER BY p.created_at`},
+	{"created post_entity", `INSERT INTO changes (kind, op, ref) SELECT 'post_entity', 'created', pe.post_id || ':' || e.id FROM post_entities pe JOIN entities e ON e.key = pe.entity
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post_entity' AND c.ref = pe.post_id || ':' || e.id) ORDER BY pe.created_at`},
+}
+
+var reconcileUpdated = []reconcileStep{
+	{"updated source", `INSERT INTO changes (kind, op, ref) SELECT 'source', 'updated', s.id::text FROM sources s
+		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'source' AND ref = s.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
+		WHERE l.data IS DISTINCT FROM source_change(s.id) ORDER BY s.created_at`},
+	{"updated entity", `INSERT INTO changes (kind, op, ref) SELECT 'entity', 'updated', e.id::text FROM entities e
+		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'entity' AND ref = e.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
+		WHERE l.data IS DISTINCT FROM entity_change(e.id) ORDER BY e.created_at`},
+	{"updated tag", `INSERT INTO changes (kind, op, ref) SELECT 'tag', 'updated', t.key FROM tags t
+		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'tag' AND ref = t.key AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
+		WHERE l.data IS DISTINCT FROM tag_change(t.key) ORDER BY t.created_at`},
+}
+
+var reconcileRemoved = reconcileStep{"removed post_entity", `
+	INSERT INTO changes (kind, op, ref, data)
+	SELECT 'post_entity', 'removed', l.ref, l.data
+	FROM (
+		SELECT DISTINCT ON (ref) ref, op, data FROM changes
+		WHERE kind = 'post_entity' AND pos IS NOT NULL
+		ORDER BY ref, pos DESC
+	) l
+	WHERE l.op <> 'removed' AND post_entity_change(split_part(l.ref, ':', 1)::uuid, split_part(l.ref, ':', 2)::uuid) IS NULL`}
+
+// Reconcile records every row that has no change, every source, tag or entity that moved since its last change, and every link that is gone. It returns how many changes it recorded.
+func (s *ChangeStore) Reconcile(ctx context.Context) (int, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("err begin reconcile: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Two api instances starting together would otherwise both record the same rows.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('changes/reconcile'))`); err != nil {
+		return 0, fmt.Errorf("err lock reconcile: %w", err)
+	}
+
+	total := 0
+	for _, step := range slices.Concat(reconcileCreated, reconcileUpdated, []reconcileStep{reconcileRemoved}) {
+		tag, err := tx.Exec(ctx, step.sql)
+		if err != nil {
+			return 0, fmt.Errorf("err reconcile %s: %w", step.name, err)
+		}
+
+		total += int(tag.RowsAffected())
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("err commit reconcile: %w", err)
+	}
+
+	return total, nil
+}
+
+// record inserts a pending change. The changes_flush trigger gives it its position and snapshot at commit.
+func record(ctx context.Context, tx pgx.Tx, kind, op, ref string) error {
+	if _, err := tx.Exec(ctx, `INSERT INTO changes (kind, op, ref) VALUES ($1, $2, $3)`, kind, op, ref); err != nil {
+		return fmt.Errorf("err record %s %s %s: %w", kind, op, ref, err)
+	}
+
+	return nil
+}
+
+// recordRemoved snapshots the row now, so call it before the delete.
+func recordRemoved(ctx context.Context, tx pgx.Tx, kind, ref string, extra map[string]any) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO changes (kind, op, ref, data)
+		VALUES ($1, $2, $3, change_data($1, $3) || COALESCE($4::jsonb, '{}'))
+		`, kind, domain.OpRemoved, ref, extra); err != nil {
+		return fmt.Errorf("err record %s removed %s: %w", kind, ref, err)
+	}
+
+	return nil
+}

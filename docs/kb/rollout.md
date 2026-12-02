@@ -1,75 +1,61 @@
 # Rollout
 
-**Status:** done
-**Related:** [index](index.md)
+**Status:** in progress
+**Related:** [index](index.md), [architecture](architecture.md), [source-lifecycle](source-lifecycle.md)
 
 ## Summary
 
-Ships the design in six phases, in build order. Ingest starts once phase 1 runs. Features that need ingested data sit behind admin switches, and you turn each on when its readiness numbers look right.
+Ships the design in six phases, in build order. Phases 1, 4 and 5 run today, and phase 3 in part. The classifier gate and the source lifecycle jobs are not built. The admin switches that once held features back are gone.
 
 ## Current state
 
-All six phases are done, with the switches table and admin page. Every switch starts off. See [architecture](architecture.md) for the system today.
+- Phases 1, 4 and 5 are built. Phase 3 is partly built.
+- Not built: phase 2, the classifier gate, and phase 6, promotion, dormancy and probe.
+- The fold into [001_init.sql](../../internal/migrations/001_init.sql) dropped the `switches` table, and the code reads no switches. [main.go](../../cmd/main.go) guards the paid and risky workers by configuration instead.
+- Migrations are [001_init.sql](../../internal/migrations/001_init.sql) to [004_entities.sql](../../internal/migrations/004_entities.sql). `kharoborathus migrate` runs them with tern.
 
 ## Design
 
-| Phase | Ships                                                                                              | Switch              | Admin view                                   | Why this order                                                   |
-| ----- | -------------------------------------------------------------------------------------------------- | ------------------- | -------------------------------------------- | ---------------------------------------------------------------- |
-| 1     | [Tag lifecycle](tag-lifecycle.md) and the `enabled` rename on sources                              | None                | Tags: proposals, aliases, gate flag, enabled | The gate needs gate tags first.                                  |
-| 2     | [Classifier gate](classifier-gate.md) in shadow mode on current sources                            | `shadow_gate`       | Flagged sources                              | Tunes thresholds on trusted posts before any discovered content. |
-| 3     | [Post linking](post-linking.md)                                                                    | None                | None                                         | Ingest needs duplicate rejection.                                |
-| 4     | [Link extraction](link-extraction.md), [discovered ingest](discovered-ingest.md), proposed sources | `discovered_ingest` | `link_events` status counts                  | First discovered content, from free links only.                  |
-| 5     | [Search discovery](search-discovery.md)                                                            | `search_discovery`  | Daily Brave query count against budget       | Paid, so it comes after the free path works.                     |
-| 6     | Promotion, dormancy and probe from [source lifecycle](source-lifecycle.md)                         | `source_promotion`  | Source status                                | Needs weeks of `link_events` history.                            |
+| Phase | Ships | Today |
+| --- | --- | --- |
+| 1 | [Tag lifecycle](tag-lifecycle.md) and the `enabled` flag on sources | Built. Tags have no gate flag. |
+| 2 | [Classifier gate](classifier-gate.md) in shadow mode | Not built. Every post gets the same [quality gate](quality-gate.md). |
+| 3 | [Post linking](post-linking.md) | Partly built. The quality gate rejects near duplicates by simhash. Nothing writes `discovery_related_posts`. |
+| 4 | [Link extraction](link-extraction.md), [discovered ingest](discovered-ingest.md), proposed sources | Built. Trusted posts queue their outbound links in `discovery_posts`. |
+| 5 | [Search discovery](search-discovery.md) | Built. Queries live in `discovery_search_queries`. |
+| 6 | Promotion, dormancy and probe from [source lifecycle](source-lifecycle.md) | Not built. Proposed sources wait for review. |
 
-A phase ships as soon as it is built and does not wait for data. Its switch starts off, so new code can deploy before its data exists.
+Guards in place of switches:
 
-### Switches
+- Discovered ingest starts only when Jev is configured, through `TYPESAFE_API_KEY`. Without it every discovered page would be accepted.
+- Search discovery starts only with Jev and `BRAVE_API_KEY`.
+- A search is held back once 322 ran in the last day, or 50 depth searches. It is also held back while 200 links from the last 7 days are pending in `discovery_posts`.
+- Only trusted posts queue links or start new searches, see [trust-model](trust-model.md).
 
-A switch guards a feature that would do harm or cost money if it ran before enough data exists. Features that need no data, or hold back on their own thresholds, have no switch.
+Migration rules:
 
-- The `switches` table and the admin Switches page ship before phase 2, with no rows.
-- One row per switch in `switches`. A missing row means off.
-- The phase that builds a feature inserts its row in its migration. Admin lists only switches that do something.
-- The worker reads its key at the start of every tick and skips the tick when off. Changes apply without a restart.
-- Admin shows readiness next to each toggle. Readiness is never enforced, and nothing but you sets a switch.
-
-| Switch              | While off                                                        | Readiness shown                                                                  | Turn on when                                                     |
-| ------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `shadow_gate`       | Tagging runs. No `gate_passed` is stored and nothing is flagged. | Enabled `active` tags with `gate = true`                                         | Several gate tags exist.                                         |
-| `discovered_ingest` | Link extraction still fills `link_events`. Nothing is fetched.   | Posts with `gate_passed`, shadow pass rate, flagged sources                      | Shadow pass rates look right and few manual sources are flagged. |
-| `search_discovery`  | Event extraction still runs. No Brave calls.                     | `link_events` acceptance rate over the last 7 days                               | Free discovery accepts mostly relevant pages.                    |
-| `source_promotion`  | Proposed sources pile up. Dormancy and probe still run.          | Days of `link_events` history, proposed sources meeting the promotion thresholds | Weeks of history exist.                                          |
-
-Migration steps:
-
-- **Phase 1:** existing tags start `enabled` and `active`. The first broadness run sets `gate` and `match_rate`. Existing sentiment tags stay and end up with `gate = false`.
-- **Phase 1:** every source is manual, so every post is trusted. Trust checks arrive in phase 4 together with `origin` and source `status`, which existing sources get from column defaults.
-- **Every phase:** before migrations existed, schema changes went straight into `schema.sql`, which is now the `001_init.sql` baseline. New changes go in a new numbered file in `internal/migrations` and run with `kharoborathus migrate`.
-- **Phases 2, 4, 5 and 6:** `001_init.sql` inserts the phase's switch row with `ON CONFLICT DO NOTHING`, so a rerun never resets your choice.
-- **Entities (migration 003):** deploy the api right after the migration, outside DeepSeek's off-peak enrich window. A rollback to a pre-entities api needs the steps in [entities](entities.md#deploy-and-rollback).
+- `001_init.sql` is the baseline. It replaced `schema.sql` and was later folded and reworked.
+- A shipped file is never edited. Every schema change is a new numbered file in `internal/migrations`.
+- CI runs `go run ./cmd migrate` before the api deploys, see [infra](infra.md).
+- **Entities, migration 004:** deploy the api right after the migration, outside DeepSeek's off-peak enrich window. A rollback to a pre-entities api needs the steps in [entities](entities.md#deploy-and-rollback).
 
 Monitoring:
 
-- Each job logs counters per run through the existing slog handler: processed, accepted, rejected, failed, AI calls.
-- Brave usage per day is counted from `discovery_events.result_count` over the last 24 hours of `searched_at`.
+- The admin home shows flagged sources, posts in the last 24 hours, searches in the last 24 hours and `discovery_posts` counts by status. See [stats.go](../../internal/adapter/postgres/stats.go).
+- A search counts once its results are saved: `searched_at` in the last day and `result` set.
 
 ## Schema changes
 
-```sql
-CREATE TABLE IF NOT EXISTS switches (
-  key TEXT PRIMARY KEY,
-  enabled BOOLEAN NOT NULL DEFAULT false,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-```
+None. The tables each phase uses are on its own page.
 
 ## Defaults
 
-| Parameter  | Value | Why                                      |
-| ---------- | ----- | ---------------------------------------- |
-| New switch | Off   | You turn it on after checking readiness. |
+| Parameter | Value | Why |
+| --- | --- | --- |
+| Searches a day | 322 | `dailySearchBudget`. $50 a month at $5 per 1k queries. |
+| Depth searches a day | 50 | `dailyDepthBudget`, inside the 322. |
+| Pending links | 200 | `maxPendingResults`. More would age out before ingest. |
 
 ## Open questions
 
-- None.
+- Whether the classifier gate and the source lifecycle jobs are still wanted, and in what form.

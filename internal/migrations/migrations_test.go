@@ -3,7 +3,9 @@ package migrations_test
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"slices"
 	"testing"
 
 	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
@@ -234,5 +236,95 @@ func TestEntitiesBackfill(t *testing.T) {
 				t.Errorf("entity_terms = %d, want 2", n)
 			}
 		})
+	}
+}
+
+func TestFilesListsMigrations(t *testing.T) {
+	files := migrations.Files()
+
+	got, err := fs.Glob(files, "*.sql")
+	if err != nil {
+		t.Fatalf("err glob: %v", err)
+	}
+
+	want := []string{"001_init.sql", "002_post_trace.sql", "003_categories.sql", "004_entities.sql", "005_changes.sql"}
+	if !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
+
+	b, err := fs.ReadFile(files, "001_init.sql")
+	if err != nil {
+		t.Fatalf("err read 001_init.sql: %v", err)
+	}
+
+	if len(b) == 0 {
+		t.Errorf("001_init.sql is empty")
+	}
+}
+
+func TestFetchedAtBackfill(t *testing.T) {
+	ctx := context.Background()
+	connString := dbtest.Empty(t)
+	l := slog.New(slog.DiscardHandler)
+
+	if err := migrations.MigrateTo(ctx, connString, l, 4); err != nil {
+		t.Fatalf("err migrate to 4: %v", err)
+	}
+
+	conn, err := pgx.Connect(ctx, connString)
+	if err != nil {
+		t.Fatalf("err connect: %v", err)
+	}
+	defer conn.Close(ctx)
+
+	var domainID, sourceID string
+	if err := conn.QueryRow(ctx, `INSERT INTO domains (base_url) VALUES ('https://f.example') RETURNING id`).Scan(&domainID); err != nil {
+		t.Fatalf("err insert domain: %v", err)
+	}
+
+	if err := conn.QueryRow(ctx, `INSERT INTO sources (domain_id, adapter, url, enabled) VALUES ($1, 'rss', 'https://f.example/feed', true) RETURNING id`, domainID).Scan(&sourceID); err != nil {
+		t.Fatalf("err insert source: %v", err)
+	}
+
+	for _, q := range []struct {
+		name  string
+		query string
+	}{
+		{"raw post with content", `INSERT INTO raw_posts (source_id, url, lang, domain_id, content, created_at) VALUES ($1, 'https://f.example/fetched', 'sv', $2, '{"content": "c"}', '2026-01-02T00:00:00Z')`},
+		{"post of it", `INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, created_at) VALUES ($1, 'https://f.example/fetched', 'sv', $2, 't', 's', 'c', '2026-01-03T00:00:00Z')`},
+		{"raw post without content", `INSERT INTO raw_posts (source_id, url, lang, domain_id, created_at) VALUES ($1, 'https://f.example/empty', 'sv', $2, '2026-01-02T00:00:00Z')`},
+		{"resynced raw post", `INSERT INTO raw_posts (source_id, url, lang, domain_id, content, created_at) VALUES ($1, 'https://f.example/resynced', 'sv', $2, '{"content": "c"}', '2026-01-09T00:00:00Z')`},
+		{"post of the resynced one", `INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, created_at) VALUES ($1, 'https://f.example/resynced', 'sv', $2, 't', 's', 'c', '2026-01-04T00:00:00Z')`},
+		{"post without raw post", `INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, created_at) VALUES ($1, 'https://f.example/orphan', 'sv', $2, 't', 's', 'c', '2026-01-05T00:00:00Z')`},
+	} {
+		if _, err := conn.Exec(ctx, q.query, sourceID, domainID); err != nil {
+			t.Fatalf("err insert %s: %v", q.name, err)
+		}
+	}
+
+	if _, err := conn.Exec(ctx, `INSERT INTO entities (key, name, kind) VALUES ('volvo_cars', 'Volvo Cars', 'company'), ('ericsson', 'Ericsson', 'company')`); err != nil {
+		t.Fatalf("err insert entities: %v", err)
+	}
+
+	if err := migrations.MigrateTo(ctx, connString, l, 5); err != nil {
+		t.Fatalf("err migrate to 5: %v", err)
+	}
+
+	cases := map[string]struct {
+		query string
+		want  int
+	}{
+		"post fetched at its raw post's content": {`SELECT count(*) FROM posts WHERE url = 'https://f.example/fetched' AND fetched_at = '2026-01-02T00:00:00Z'`, 1},
+		"raw post fetched at its created_at":     {`SELECT count(*) FROM raw_posts WHERE url = 'https://f.example/fetched' AND fetched_at = '2026-01-02T00:00:00Z'`, 1},
+		"raw post without content not fetched":   {`SELECT count(*) FROM raw_posts WHERE url = 'https://f.example/empty' AND fetched_at IS NULL`, 1},
+		"resynced post keeps its earlier post":   {`SELECT count(*) FROM posts WHERE url = 'https://f.example/resynced' AND fetched_at = '2026-01-04T00:00:00Z'`, 1},
+		"post without raw post keeps created_at": {`SELECT count(*) FROM posts WHERE url = 'https://f.example/orphan' AND fetched_at = '2026-01-05T00:00:00Z'`, 1},
+		"every entity has an id":                 {`SELECT count(DISTINCT id) FROM entities`, 2},
+	}
+
+	for name, c := range cases {
+		if n := count(t, conn, c.query); n != c.want {
+			t.Errorf("%s: count = %d, want %d", name, n, c.want)
+		}
 	}
 }

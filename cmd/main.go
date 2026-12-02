@@ -25,6 +25,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/core/service/admin"
 	"github.com/dagulv/kharoborathus/internal/core/service/auth"
 	"github.com/dagulv/kharoborathus/internal/core/service/categories"
+	"github.com/dagulv/kharoborathus/internal/core/service/changes"
 	"github.com/dagulv/kharoborathus/internal/core/service/enrich"
 	"github.com/dagulv/kharoborathus/internal/core/service/entities"
 	"github.com/dagulv/kharoborathus/internal/core/service/posts"
@@ -131,6 +132,7 @@ func app(ctx context.Context) (err error) {
 	postStore := postgres.NewPostStore(db)
 	tagStore := postgres.NewTagStore(db)
 	categoryStore := postgres.NewCategoryStore(db)
+	changeStore := postgres.NewChangeStore(db)
 	entityStore := postgres.NewEntityStore(db)
 	sessionStore := postgres.NewSessionStore(db)
 	userStore := postgres.NewUserStore(db)
@@ -138,6 +140,13 @@ func app(ctx context.Context) (err error) {
 	logStore := postgres.NewLogStore(db)
 	discoveryStore := discovery.NewStore(db)
 	discoveredStore := postgres.NewDiscoveredStore(db)
+
+	recorded, err := changeStore.Reconcile(ctx)
+	if err != nil {
+		return fmt.Errorf("err reconcile changes: %w", err)
+	}
+
+	l.Info("reconciled changes", "recorded", recorded)
 
 	llm, err := adapter.NewDeepSeek(env, l.WithGroup("deepseek"))
 	if err != nil {
@@ -196,6 +205,7 @@ func app(ctx context.Context) (err error) {
 
 	mux := http.NewServeMux()
 	posts.Routes(mux, &postStore, l.WithGroup("posts"))
+	changes.Routes(mux, &changeStore, l.WithGroup("changes"))
 	categories.Routes(mux, &categoryStore, l.WithGroup("categories"))
 	entities.Routes(mux, &entityStore, l.WithGroup("entities"))
 

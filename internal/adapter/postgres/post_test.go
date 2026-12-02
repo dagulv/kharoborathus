@@ -70,6 +70,54 @@ func TestSavePost(t *testing.T) {
 	}
 }
 
+func TestSavePostRecords(t *testing.T) {
+	db, _, base := rawPostDB(t)
+	ctx := context.Background()
+	s := NewPostStore(db)
+	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: "https://a.example/1", Lang: "sv", Title: "t", ShortContent: "s", Content: "c", Tags: []string{"acquisition"}}
+	contentAt := time.Now().Add(-time.Hour)
+
+	save := func(p domain.Post, contentAt time.Time) domain.Post {
+		t.Helper()
+
+		var out domain.Post
+
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
+			out, _, err = s.SavePost(ctx, tx, p, contentAt)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		return out
+	}
+
+	first := save(p, contentAt)
+
+	changes := changesOf(t, db, domain.ChangePost, first.ID)
+	if len(changes) != 1 || changes[0].Op != domain.OpCreated {
+		t.Fatalf("after insert: %+v, want one %s", changes, domain.OpCreated)
+	}
+
+	save(p, contentAt)
+
+	if got := changesOf(t, db, domain.ChangePost, first.ID); len(got) != 1 {
+		t.Errorf("current post recorded a change: %+v", got)
+	}
+
+	p.Title = "t2"
+
+	second := save(p, time.Now().Add(time.Minute))
+	if second.ID != first.ID {
+		t.Fatalf("overwrite id %s want %s", second.ID, first.ID)
+	}
+
+	changes = changesOf(t, db, domain.ChangePost, first.ID)
+	if len(changes) != 2 || changes[1].Op != domain.OpUpdated {
+		t.Fatalf("after overwrite: %+v, want created then %s", changes, domain.OpUpdated)
+	}
+}
+
 func TestTrusted(t *testing.T) {
 	db, _, base := rawPostDB(t)
 	ctx := context.Background()
@@ -639,6 +687,107 @@ func TestGetAdminPost(t *testing.T) {
 	for _, bad := range []string{"00000000-0000-0000-0000-000000000000", "x"} {
 		if _, err := s.GetAdminPost(ctx, bad); !errors.Is(err, pgx.ErrNoRows) {
 			t.Errorf("%s: %v", bad, err)
+		}
+	}
+}
+
+func TestSavePostFetchedAt(t *testing.T) {
+	db, _, base := rawPostDB(t)
+	ctx := context.Background()
+	s := NewPostStore(db)
+	t1 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(48 * time.Hour)
+	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: "https://a.example/fetched", Lang: "sv", Title: "t", ShortContent: "s", Content: "c", FetchedAt: t1}
+
+	save := func(p domain.Post, contentAt time.Time) {
+		t.Helper()
+
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
+			p, _, err = s.SavePost(ctx, tx, p, contentAt)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(label string) {
+		t.Helper()
+
+		var id string
+		if err := db.QueryRow(ctx, `SELECT id FROM posts WHERE url = $1`, p.URL).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := s.GetPost(ctx, id)
+		if err != nil || !got.FetchedAt.Equal(t1) {
+			t.Errorf("%s: get fetchedAt %v want %v, %v", label, got.FetchedAt, t1, err)
+		}
+
+		_, posts := listIDs(t, s, domain.PostFilter{})
+		if len(posts) != 1 || !posts[0].FetchedAt.Equal(t1) {
+			t.Errorf("%s: list %+v want fetchedAt %v", label, posts, t1)
+		}
+	}
+
+	save(p, time.Now().Add(-time.Hour))
+	check("insert")
+
+	p.Title, p.FetchedAt = "t2", t2
+	save(p, time.Now().Add(time.Minute))
+
+	var title string
+	if err := db.QueryRow(ctx, `SELECT title FROM posts WHERE url = $1`, p.URL).Scan(&title); err != nil || title != "t2" {
+		t.Fatalf("overwrite title %q, %v", title, err)
+	}
+
+	check("overwrite")
+}
+
+func TestPostSource(t *testing.T) {
+	db, s, volvo, _ := postsDB(t)
+	ctx := context.Background()
+	ss := NewSourceStore(db)
+
+	execAll(t, db, `UPDATE sources SET enabled = true, status = 'active' WHERE id = '`+volvo.SourceID+`'`)
+
+	proposedID, err := ss.CreateProposed(ctx, volvo.DomainID, "https://a.example/proposed", volvo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var disabledID string
+	if err := db.QueryRow(ctx, `
+		INSERT INTO sources (domain_id, adapter, url, enabled, status) VALUES ($1, 'rss', 'https://a.example/disabled', false, 'active')
+		RETURNING id
+		`, volvo.DomainID).Scan(&disabledID); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		id   string
+		want domain.PostSource
+	}{
+		{"enabled active manual", volvo.ID, domain.PostSource{Trusted: true, Status: domain.StatusActive, Origin: domain.OriginManual}},
+		{"enabled proposed discovered", addPost(t, db, domain.Post{SourceID: proposedID, DomainID: volvo.DomainID}, "https://a.example/p", []string{}, "1 hour"), domain.PostSource{Trusted: false, Status: domain.StatusProposed, Origin: domain.OriginDiscovered}},
+		{"disabled active manual", addPost(t, db, domain.Post{SourceID: disabledID, DomainID: volvo.DomainID}, "https://a.example/d", []string{}, "1 hour"), domain.PostSource{Trusted: false, Status: domain.StatusActive, Origin: domain.OriginManual}},
+	}
+
+	byID := map[string]domain.PostSource{}
+
+	_, listed := listIDs(t, s, domain.PostFilter{})
+	for _, p := range listed {
+		byID[p.ID] = p.Source
+	}
+
+	for _, c := range cases {
+		got, err := s.GetPost(ctx, c.id)
+		if err != nil || got.Source != c.want {
+			t.Errorf("%s: GetPost source %+v, %v, want %+v", c.name, got.Source, err, c.want)
+		}
+
+		if byID[c.id] != c.want {
+			t.Errorf("%s: ListPosts source %+v, want %+v", c.name, byID[c.id], c.want)
 		}
 	}
 }
