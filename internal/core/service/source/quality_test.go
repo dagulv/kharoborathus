@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 
@@ -17,8 +18,10 @@ import (
 	"github.com/dagulv/kharoborathus/internal/lib/schedule"
 )
 
+// scores answers each question id it is asked, so a test sets article and urgent apart.
 type fakeClassifier struct {
 	score     float64
+	urgent    float64
 	err       error
 	calls     int
 	state     map[string]string
@@ -32,24 +35,69 @@ func (f *fakeClassifier) Noul(_ context.Context, l *slog.Logger, state any, ques
 	f.state = state.(map[string]string)
 	f.questions = questions
 
-	return map[string]float64{"article": f.score}, f.err
+	scores := map[string]float64{}
+
+	for id := range questions {
+		switch id {
+		case "article":
+			scores[id] = f.score
+		case "urgent":
+			scores[id] = f.urgent
+		}
+	}
+
+	return scores, f.err
 }
 
-func TestIsArticle(t *testing.T) {
-	for _, score := range []float64{0.8, 0.95, 0.79, 0} {
-		c := &fakeClassifier{score: score}
+func TestJudge(t *testing.T) {
+	for _, c := range []struct{ article, urgent float64 }{{0.8, 0.1}, {0.95, 0.85}, {0.79, 0.99}, {0, 0}} {
+		f := &fakeClassifier{score: c.article, urgent: c.urgent}
 
-		got, err := isArticle(context.Background(), c, slog.New(slog.DiscardHandler), "Volvo köper Northvolt", "text")
-		if err != nil || got != score {
-			t.Errorf("%v: got %v, %v", score, got, err)
+		article, urgency, err := judge(context.Background(), f, slog.New(slog.DiscardHandler), "Volvo köper Northvolt", "text")
+		if err != nil || article != c.article || urgency != c.urgent {
+			t.Errorf("%+v: got %v, %v, %v", c, article, urgency, err)
 		}
 	}
 }
 
-func TestIsArticleRequest(t *testing.T) {
+func TestJudgeAsksArticleAndUrgent(t *testing.T) {
+	f := &fakeClassifier{score: 0.9, urgent: 0.85}
+
+	article, urgency, err := judge(context.Background(), f, slog.New(slog.DiscardHandler), "Title", "text")
+	if err != nil || article != 0.9 || urgency != 0.85 {
+		t.Fatalf("got %v, %v, %v", article, urgency, err)
+	}
+
+	if f.calls != 1 {
+		t.Errorf("calls %d, want 1", f.calls)
+	}
+
+	if len(f.questions) != 2 {
+		t.Errorf("questions %+v, want article and urgent only", f.questions)
+	}
+
+	want := port.NoulQuestion{
+		Instructions: "Is this news a reader would need within the hour: a new event, decision, result or announcement, published while it is still unfolding?",
+		Criteria: &port.NoulCriteria{
+			True:  "A fresh report of something that just happened or was just announced.",
+			False: "Analysis, opinion, background, guides, features, or coverage of something days old.",
+		},
+	}
+
+	got, ok := f.questions["urgent"]
+	if !ok || got.Instructions != want.Instructions || got.Criteria == nil || *got.Criteria != *want.Criteria {
+		t.Errorf("urgent question %+v, want %+v", got, want)
+	}
+
+	if q, ok := f.questions["article"]; !ok || q.Criteria == nil || q.Instructions == "" {
+		t.Errorf("article question %+v", q)
+	}
+}
+
+func TestJudgeRequest(t *testing.T) {
 	c := &fakeClassifier{score: 1}
 
-	if _, err := isArticle(context.Background(), c, slog.New(slog.DiscardHandler), "Title", strings.Repeat("å", 70_000)); err != nil {
+	if _, _, err := judge(context.Background(), c, slog.New(slog.DiscardHandler), "Title", strings.Repeat("å", 70_000)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -62,11 +110,13 @@ func TestIsArticleRequest(t *testing.T) {
 	}
 }
 
-func TestIsArticleError(t *testing.T) {
-	c := &fakeClassifier{err: port.ErrUnavailable}
+func TestJudgeError(t *testing.T) {
+	for _, err := range []error{port.ErrUnavailable, port.ErrIncomplete} {
+		c := &fakeClassifier{score: 0.9, urgent: 0.9, err: err}
 
-	if _, err := isArticle(context.Background(), c, slog.New(slog.DiscardHandler), "t", "a"); !errors.Is(err, port.ErrUnavailable) {
-		t.Errorf("err %v", err)
+		if _, _, got := judge(context.Background(), c, slog.New(slog.DiscardHandler), "t", "a"); !errors.Is(got, err) {
+			t.Errorf("err %v, want %v", got, err)
+		}
 	}
 }
 
@@ -153,11 +203,80 @@ func TestCheckQualityJevError(t *testing.T) {
 	}
 }
 
+func TestCheckQualityMissingUrgency(t *testing.T) {
+	s, base := qualityService(t, &fakeClassifier{score: 0.9, urgent: 0.9, err: port.ErrIncomplete})
+
+	p, err := insertAndCheck(t, s, base, "https://a.example/1")
+	if !errors.Is(err, pipeline.ErrSkip) || !errors.Is(err, port.ErrIncomplete) || p.Status != domain.StatusPending {
+		t.Errorf("status %q, %v", p.Status, err)
+	}
+
+	if p.Urgency != nil {
+		t.Errorf("urgency %v, want nil", *p.Urgency)
+	}
+}
+
+func TestCheckQualitySetsUrgency(t *testing.T) {
+	cases := []struct {
+		name            string
+		article, urgent float64
+		status          string
+	}{
+		{"accepted", 0.9, 0.85, domain.StatusAccepted},
+		{"rejected still scored", 0.5, 0.95, domain.StatusRejected},
+	}
+
+	for _, c := range cases {
+		s, base := qualityService(t, &fakeClassifier{score: c.article, urgent: c.urgent})
+		ctx := context.Background()
+
+		p, err := insertAndCheck(t, s, base, "https://a.example/1")
+		if err != nil || p.Status != c.status {
+			t.Fatalf("%s: status %q, %v", c.name, p.Status, err)
+		}
+
+		if p.Urgency == nil || *p.Urgency != c.urgent {
+			t.Errorf("%s: returned urgency %v, want %v", c.name, p.Urgency, c.urgent)
+		}
+
+		if err := s.saveStatus(ctx, slog.New(slog.DiscardHandler), p); err != nil {
+			t.Fatalf("%s: err save status: %v", c.name, err)
+		}
+
+		stored, err := s.RawPostStore.GetRawPost(ctx, p.ID)
+		if err != nil {
+			t.Fatalf("%s: err get raw post: %v", c.name, err)
+		}
+
+		if stored.Status != c.status || stored.Urgency == nil || math.Abs(*stored.Urgency-c.urgent) > 1e-6 {
+			t.Errorf("%s: stored status %q, urgency %v, want %v", c.name, stored.Status, stored.Urgency, c.urgent)
+		}
+	}
+}
+
 func TestCheckQualityNoClassifier(t *testing.T) {
 	s, base := qualityService(t, nil)
 
-	if p, err := insertAndCheck(t, s, base, "https://a.example/1"); err != nil || p.Status != domain.StatusAccepted {
+	p, err := insertAndCheck(t, s, base, "https://a.example/1")
+	if err != nil || p.Status != domain.StatusAccepted {
 		t.Errorf("status %q, %v", p.Status, err)
+	}
+
+	if p.Urgency != nil {
+		t.Errorf("urgency %v, want nil", *p.Urgency)
+	}
+}
+
+func TestQualityStepOutputHasUrgency(t *testing.T) {
+	s, base := qualityService(t, &fakeClassifier{score: 0.9, urgent: 0.85})
+	rec := newCapture()
+	s.Calls = slog.New(rec)
+
+	p, _ := insertAndCheck(t, s, base, "https://a.example/1")
+
+	out, _ := rec.last(p.ID).attrs["response"].(map[string]any)
+	if out["urgency"] != 0.85 {
+		t.Errorf("quality step output %v, want urgency 0.85", out)
 	}
 }
 
