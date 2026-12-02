@@ -39,7 +39,7 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 
 - A post's `source` is `{ trusted, status, origin }` as it was when the post changed. `origin` is `discovered` when the source has a discovering post, otherwise `manual`.
 - A post snapshot has no content and no entities. Its `tags` holds every stored key, proposed ones too. Consumers show the keys whose latest tag change is enabled and active.
-- An entity snapshot has no terms and no focus. Its `tags` holds every linked tag key, proposed and disabled ones too. Consumers filter them by tag changes.
+- An entity snapshot has no terms and no focus. Its `tags` holds every linked tag key, proposed and disabled ones too. Consumers filter them by tag changes, and map a merged key through the tag's `mergedInto`.
 
 **Ops.** `created`, `updated` and `removed`. Only an entity, a tag and a post-entity link are ever removed.
 
@@ -56,7 +56,7 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 
 - A post insert records `post created`. A stale post a resync overwrites records `post updated`.
 - Linking a post to an entity records `post_entity created`, and `entity created` when the entity is new. Promotion and admin edits to `enabled`, `kind`, `name` and tags record `entity updated`.
-- An entity merge records `post_entity created` for each link moved, and `post_entity removed` for each link of the old entity. It then records `entity removed` with `mergedInto`, and `entity updated` for the target.
+- An entity merge records `entity removed` with `mergedInto` first, then `post_entity created` for each link moved, `entity updated` for the target and `post_entity removed` for each link of the old entity. All of them commit together.
 - A new source records `source created`. Approving or disabling one records `source updated`.
 - A proposed tag records `tag created`. Promotion and enabling or disabling record `tag updated`.
 - A tag merge records `tag removed` with `mergedInto`, and `tag updated` for the target.
