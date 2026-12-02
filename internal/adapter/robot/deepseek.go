@@ -69,7 +69,7 @@ func (d deepSeek) Prompt(ctx context.Context, l *slog.Logger, req port.Request) 
 		return
 	}
 
-	msg, err := d.send(ctx, l, params)
+	msg, err := d.send(ctx, l, params, req.Peak)
 
 	if err != nil {
 		return
@@ -105,7 +105,7 @@ func (d deepSeek) Unmarshal(ctx context.Context, l *slog.Logger, req port.Reques
 	params.Tools = []anthropic.ToolUnionParam{tool}
 	params.ToolChoice = anthropic.ToolChoiceParamOfTool(outputTool)
 
-	msg, err := d.send(ctx, l, params)
+	msg, err := d.send(ctx, l, params, req.Peak)
 
 	if err != nil {
 		return
@@ -124,8 +124,8 @@ func (d deepSeek) Unmarshal(ctx context.Context, l *slog.Logger, req port.Reques
 	return fmt.Errorf("deepseek: no %s call in response", outputTool)
 }
 
-func (d deepSeek) send(ctx context.Context, l *slog.Logger, params anthropic.MessageNewParams) (msg *anthropic.Message, err error) {
-	if err = d.gate(); err != nil {
+func (d deepSeek) send(ctx context.Context, l *slog.Logger, params anthropic.MessageNewParams, peak bool) (msg *anthropic.Message, err error) {
+	if err = d.gate(time.Now(), peak); err != nil {
 		return
 	}
 
@@ -283,10 +283,8 @@ func (d deepSeek) Schedule() schedule.Schedule {
 
 // gate refuses the call during peak hours. Callers back off until the schedule
 // opens again, or drive their flow off Schedule().Tick.
-func (d deepSeek) gate() error {
-	now := time.Now()
-
-	if OffPeak.Active(now) {
+func (d deepSeek) gate(now time.Time, peak bool) error {
+	if peak || OffPeak.Active(now) {
 		return nil
 	}
 

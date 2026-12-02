@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,42 @@ func TestOffPeak(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			if got := OffPeak.Active(mustParse(t, c.at)); got != c.avail {
 				t.Errorf("Active(%s) = %t, want %t", c.at, got, c.avail)
+			}
+		})
+	}
+}
+
+func TestGatePeak(t *testing.T) {
+	cases := []struct {
+		name    string
+		at      string
+		peak    bool
+		blocked bool
+	}{
+		{"peak hours refused", "2026-09-21T07:00:00Z", false, true},
+		{"peak hours allowed by request", "2026-09-21T07:00:00Z", true, false},
+		{"off peak without request", "2026-09-21T12:00:00Z", false, false},
+		{"off peak with request", "2026-09-21T12:00:00Z", true, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := deepSeek{}.gate(mustParse(t, c.at), c.peak)
+
+			if !c.blocked {
+				if err != nil {
+					t.Errorf("gate(%s, %t) = %v, want nil", c.at, c.peak, err)
+				}
+
+				return
+			}
+
+			if !errors.Is(err, port.ErrPeakHours) {
+				t.Errorf("gate(%s, %t) = %v, want port.ErrPeakHours", c.at, c.peak, err)
+			}
+
+			if !errors.Is(err, port.ErrUnavailable) {
+				t.Errorf("gate(%s, %t) = %v, want port.ErrUnavailable", c.at, c.peak, err)
 			}
 		})
 	}
