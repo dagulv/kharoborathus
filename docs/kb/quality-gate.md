@@ -9,12 +9,12 @@ Step 1 asks Jev whether each raw post is an article before enrich sees it. Listi
 
 ## Current state
 
-- [quality.go](../../internal/core/service/source/quality.go): `checkQuality` runs the near-duplicate check, then the Jev `article` question.
-- [sourced.go](../../internal/core/service/source/sourced.go): the check is the last stage of the source pipeline. `saveStatus` stores the result.
+- [quality.go](../../internal/core/service/source/quality.go): `checkQuality` runs the near-duplicate check, then the Jev `article` and `urgent` questions in one request.
+- [sourced.go](../../internal/core/service/source/sourced.go): the check is the last stage of the source pipeline. `saveStatus` stores the status and the urgency score together.
 - [discovered.go](../../internal/core/service/source/discovered.go): discovered links run the same check after their fetch.
 - [resync.go](../../internal/core/service/source/resync.go): an admin resync runs the check again.
 - [retry.go](../../internal/core/service/source/retry.go): `retryPending` rechecks pending posts every minute.
-- [raw_post.go](../../internal/adapter/postgres/raw_post.go): `HasDuplicate`, `ListPending` and `SetStatus`.
+- [raw_post.go](../../internal/adapter/postgres/raw_post.go): `HasDuplicate`, `ListPending`, `SetStatus` and `SaveStatus`.
 
 ## Design
 
@@ -30,6 +30,19 @@ Step 1 asks Jev whether each raw post is an article before enrich sees it. Listi
 6. A score of 0.8 or more sets `accepted`. A lower score sets `rejected`.
 7. An accepted id goes to enrich without blocking. A full queue leaves it for enrich's catch-up job.
 
+**Urgency**
+
+1. The same Jev request carries a second question, `urgent`. It runs on the same title and markdown.
+2. The instructions read: "Is this news a reader would need within the hour: a new event, decision, result or announcement, published while it is still unfolding?"
+3. True means "A fresh report of something that just happened or was just announced."
+4. False means "Analysis, opinion, background, guides, features, or coverage of something days old."
+5. The score is saved as `raw_posts.urgency`, in the same write as the status. A rejected post keeps its score too.
+6. Urgency never decides acceptance. Only the `article` score does.
+7. The score stays NULL when the check did not run. That covers no Jev key, a manual override and a duplicate.
+8. The score is also in the `quality_check` step output as `urgency`. Enrich reads it, see [enrich](enrich.md).
+9. A resync clears the score with `Reclaim`, then the check sets it again.
+10. Jev fails the whole request when any answer is missing. So a missing urgency answer is an error and leaves the post `pending`.
+
 **Retry**
 
 1. Every minute, `retryPending` takes up to 20 pending posts with content, older than 5 minutes, oldest first.
@@ -44,13 +57,14 @@ Rules:
 
 ## Schema changes
 
-`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. `posts` has no status column.
+`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [006_urgency.sql](../../internal/migrations/006_urgency.sql) adds `raw_posts.urgency`. [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. `posts` has no status column.
 
 ## Defaults
 
 | Parameter | Value | Why |
 |---|---|---|
 | Article threshold | 0.8 | `articleThreshold`, same as the tag threshold. |
+| Urgency threshold | 0.8 | `urgencyThreshold` in enrich, see [enrich](enrich.md). |
 | Article text | 60,000 characters | `maxArticleState`. |
 | Duplicate window | 7 days | `duplicateWindowDays`. |
 | Duplicate distance | 3 bits | `maxDuplicateDistance`. |
