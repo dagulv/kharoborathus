@@ -40,7 +40,7 @@ States: `proposed` and `active`. A merged tag becomes an alias.
    - Keys are locked in key order, so two posts cannot deadlock.
    - A promoted tag keeps its terms and categories.
 4. **Feed.** A new proposal, a promotion and a switch of `enabled` reach the feed as tag changes, see [change-feed](change-feed.md).
-5. **Show.** `posts.tags` holds active and proposed keys. The feed shows only enabled, active ones.
+5. **Show.** `posts.tags` holds active and proposed keys. `GET /posts` shows only enabled, active ones. The feed carries every key, see [change-feed](change-feed.md).
 6. **Merge.** `MergeTag` folds tag `from` into an existing tag `to`, in one transaction:
    - It copies `from`'s terms, categories and entity links to `to`.
    - It rewrites `posts.tags` with `array_replace` and drops duplicates.

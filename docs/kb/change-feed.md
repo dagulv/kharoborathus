@@ -24,7 +24,7 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 - `limit` follows the posts route. The default is 50 and the most is 200.
 - The answer is `{ "changes": [...], "cursor": "..." }`. `changes` is never null.
 - `cursor` is the last returned id, or `after` unchanged when nothing is new.
-- A change is `{ "id", "kind", "op", "at", "data" }`. `id` is the position as text. `at` is when the change was recorded.
+- A change is `{ "id", "kind", "op", "at", "data" }`. `id` is the position as text. `at` is when the writing transaction started. It is `now()`, not the commit time.
 - The route is public, like the rest of the read API.
 
 **Kinds.**
@@ -39,7 +39,7 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 
 - A post's `source` is `{ trusted, status, origin }` as it was when the post changed. `origin` is `discovered` when the source has a discovering post, otherwise `manual`.
 - A post snapshot has no content and no entities. Its `tags` holds every stored key, proposed ones too. Consumers show the keys whose latest tag change is enabled and active.
-- An entity snapshot has no terms and no focus. Its `tags` holds enabled, active tag keys.
+- An entity snapshot has no terms and no focus. Its `tags` holds every linked tag key, proposed and disabled ones too. Consumers filter them by tag changes.
 
 **Ops.** `created`, `updated` and `removed`. Only an entity, a tag and a post-entity link are ever removed.
 
@@ -48,6 +48,8 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 - SQL functions build them: `post_change`, `entity_change`, `post_entity_change`, `source_change` and `tag_change`. `change_data` picks one by kind.
 - A `created` or `updated` snapshot is built at commit. It holds the transaction's final state.
 - A `removed` snapshot is built when the removal is recorded, so it has the row's last state.
+- A merge records the removal before it moves anything. The snapshot keeps the old aliases.
+- Each snapshot function sets its time zone to UTC. Timestamps render the same in every session.
 - A removed entity or tag also carries `mergedInto`. It is the target's id for an entity and its key for a tag.
 
 **What records a change.**
@@ -76,13 +78,19 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 2. It records `created` for every source, tag, entity, post and link that has no change. Each kind goes in `created_at` order.
 3. It records `updated` for every source, entity and tag whose latest change differs from its current snapshot.
 4. It records `removed` for every link whose latest change is not `removed` and whose row is gone.
-5. It assumes one api instance starts at a time. Two at once could record the same row twice.
+5. It takes an advisory lock first. Two api instances starting together run it one after the other.
 
 **Consumers.**
 
 - Start with no cursor. Keep the cursor of the last page applied.
 - A replayed change has the same id, so dedupe on it.
 - Apply tag and source changes to the posts you hold. A post change does not repeat them.
+
+## Operations
+
+- On the first deploy of the feed, restart the api once after the old container is gone.
+- The old api keeps writing after `Reconcile` ran. Those writes reach the feed only at the next start.
+- The old api records no merges. Avoid admin merges during that deploy.
 
 ## Schema changes
 
@@ -103,5 +111,4 @@ All in [005_changes.sql](../../internal/migrations/005_changes.sql):
 
 ## Open questions
 
-- A removed tag or entity snapshot may be taken after its aliases moved to the merge target. Its aliases can then be missing.
 - A row created and removed in one transaction gives a removed change and a created change with null data.
