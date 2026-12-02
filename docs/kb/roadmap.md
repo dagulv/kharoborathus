@@ -5,46 +5,68 @@
 
 ## Summary
 
-Features to build after the market add-on's build order, ranked by value. Each one is something comparable news products already ship, checked against vendor docs on 2026-11-30. Every feature is general and none narrows Kharoborathus to markets.
+The market add-on's build order and the features to build after it, ranked by value. Each feature is something comparable news products already ship, checked against vendor docs on 2026-11-30. Every feature is general and none narrows Kharoborathus to markets.
 
 ## Current state
 
-The add-on build order from the 2026-11-26 project review:
+The add-on build order. It started in the 2026-11-26 project review. Duplicate linking and clustering moved to step 3 on 2026-12-02.
 
 | Step | What | Today |
 | --- | --- | --- |
 | 1 | Change feed, `fetchedAt`, source trust and origin, entity UUID | Built, see [change-feed](change-feed.md). |
 | 2 | Latency for urgent posts | Designed in `2026-12-02-urgent-enrich-design.md`. |
-| 3 | Relevance and sentiment per entity link | Not started. |
-| 4 | Listed companies with identifiers | Not started. Needs a data source. |
-| 5 | Post links and events in the API and feed | Designed in [post-linking](post-linking.md). Nothing writes links. |
-| 6 | Multi-year history | Not started. Depth target open. |
+| 3 | Duplicate links and story clustering | Designed in part in [post-linking](post-linking.md). Step 1 drops duplicates. |
+| 4 | Relevance and sentiment per entity link | Not started. |
+| 5 | Listed companies with identifiers | Not started. Needs a data source. |
+| 6 | Discovered links and events in the API and feed | Not started. Events are stored per post. |
+| 7 | Multi-year history | Not started. Depth target open. |
 
-The features below extend that order. Items 1 to 3 change how steps 3 to 5 should be built.
+Step 3 comes before relevance and sentiment because it changes what a post is. A consumer that stores a sentiment per post would otherwise count one story many times, once per copy.
 
 ## Design
 
+### What clustering means
+
+A story is one real-world happening, such as Volvo Cars publishing its Q3 report. Many articles report it. Clustering groups those articles into one story, so a reader or a consumer sees the happening once with every article under it.
+
+Two levels of sameness feed it:
+
+- **Duplicate.** The same text published twice: a wire item republished by several sites, or a press release copied with small edits. Simhash finds it, at 3 bits or fewer apart within 7 days. A duplicate adds a source but no new content.
+- **Same story.** Different text about the same happening. A press release, a Reuters item and a Dagens industri analysis of the Q3 report share no text. They share an entity and an event action, such as Volvo Cars and `reports_earnings`, within a short window. This is the `same_event` relation in [post-linking](post-linking.md).
+
+What a story gives:
+
+- One id per story, anchored on its earliest post.
+- Every post in it, with its relation to the anchor: `duplicate_of` or `same_event`.
+- A post count and a distinct source count. Many independent sources on one story signal weight. Many copies from one wire do not.
+- The first report: which source had it first, and when, from `fetchedAt`.
+
+Comparable products show it as one item with "N sources": Google Full Coverage, Ground News, Particle and Techmeme. Event Registry and Perigon put a story id on every article in their APIs.
+
+Step 3 builds it in two parts:
+
+1. **Keep duplicates as links.** Step 1 marks a duplicate and drops it today. It should instead link the duplicate to its first post with `duplicate_of` and skip enrich, since the first post already holds the summary, tags and entities.
+2. **Link same-story posts.** At enrich, a post whose entity and event action match a post from the last few days gets a `same_event` link to the earliest one. The story id and counts follow from the links, and both kinds of link go into the change feed.
+
 ### Priority 1: shape the steps already planned
 
-1. **Relevance and sentiment per link, set the way the leaders do.** RavenPack scores relevance 0 to 100 from where an entity appears: headline 100, first paragraphs 80 to 89, a quoted source 10. LSEG uses 0 to 1 per asset. Both store sentiment per entity and per event, from -1 to 1, never per article. Enrich already extracts entities and events, so the same call can return both fields.
-2. **Keep near duplicates as links, do not drop them.** Event Registry flags duplicates, Perigon keeps reprint groups, Feedly and Google News show one item with "N sources". Step 1 drops duplicates today, which throws away the source count clustering needs. A duplicate should become a `duplicate_of` link to its first post and skip enrich.
-3. **Story clustering with a source count.** Ground News, Particle, Google, Kagi, Techmeme, Event Registry and Perigon all group articles into stories. Build `same_event` from [post-linking](post-linking.md) on top of item 2. Expose the story's post count and distinct source count.
-4. **Identifiers with validity ranges.** RavenPack maps one permanent entity id to ISIN, ticker and exchange, each valid from a date to a date. Point-in-time lookups then stay correct after a ticker change. Store identifiers this way in step 4.
-5. **Wikidata ids on entities.** Event Registry, Perigon and Diffbot link entities to Wikidata, Wikipedia or DBpedia. It disambiguates entities that are not listed companies, which step 4 does not cover, and it is cheaper.
+1. **Relevance and sentiment per link, set the way the leaders do.** This is step 4. RavenPack scores relevance 0 to 100 from where an entity appears: headline 100, first paragraphs 80 to 89, a quoted source 10. LSEG uses 0 to 1 per asset. Both store sentiment per entity and per event, from -1 to 1, never per article. Enrich already extracts entities and events, so the same call can return both fields.
+2. **Identifiers with validity ranges.** This is step 5. RavenPack maps one permanent entity id to ISIN, ticker and exchange, each valid from a date to a date. Point-in-time lookups then stay correct after a ticker change.
+3. **Wikidata ids on entities.** Event Registry, Perigon and Diffbot link entities to Wikidata, Wikipedia or DBpedia. It disambiguates entities that are not listed companies, which step 5 does not cover, and it is cheaper. Better entity matching also makes `same_event` links more accurate.
 
 ### Priority 2: new fields on what is stored
 
-6. **Novelty.** RavenPack stores the days since the last similar event. LSEG counts similar items over 12 hours to 7 days and links to the earlier ones. With simhash and stored events, novelty per entity and event is one query at enrich time.
-7. **Content type and source rank.** RavenPack tags each item as flash, full article, press release or table, and ranks sources 1 to 10. Perigon stores source rank and paywall. Today a source is only trusted or not. Add a content type per post and a rank per source.
-8. **Press releases as sources.** Newsfilter, Benzinga, Inderes and Feedly Market Intelligence ingest press releases and filings next to news. MFN is the first candidate for the Nordic market.
-9. **Fact, forecast or opinion per event.** RavenPack tags every event this way. It is the "claim certainty" item from the review, and enrich can return it.
+4. **Novelty.** RavenPack stores the days since the last similar event. LSEG counts similar items over 12 hours to 7 days and links to the earlier ones. With stories from step 3, novelty is the time since the entity's previous story with the same action.
+5. **Content type and source rank.** RavenPack tags each item as flash, full article, press release or table, and ranks sources 1 to 10. Perigon stores source rank and paywall. Today a source is only trusted or not. Add a content type per post and a rank per source.
+6. **Press releases as sources.** Newsfilter, Benzinga, Inderes and Feedly Market Intelligence ingest press releases and filings next to news. MFN is the first candidate for the Nordic market. A press release is often the first post of a story.
+7. **Fact, forecast or opinion per event.** RavenPack tags every event this way. It is the "claim certainty" item from the review, and enrich can return it.
 
 ### Priority 3: delivery and the public app
 
-10. **Push on top of the change feed.** Benzinga, Perigon, LSEG and Dataminr push through WebSocket or webhooks. The change feed design leaves this out, and a stream can read the same `changes` table.
-11. **Urgency as a level.** LSEG, Benzinga and Dataminr expose urgency or importance on each item. The urgent enrich design keeps the score internal. Expose it once a consumer asks.
-12. **RSS out per tag, entity or search.** Inoreader, Kagi and Techmeme publish feeds. It is cheap and needs no accounts.
-13. **Story timeline and entity pages.** Google Full Coverage and Kagi show a timeline per story. Particle has entity pages. Both read data that items 3 and 6 produce.
+8. **Push on top of the change feed.** Benzinga, Perigon, LSEG and Dataminr push through WebSocket or webhooks. The change feed design leaves this out, and a stream can read the same `changes` table.
+9. **Urgency as a level.** LSEG, Benzinga and Dataminr expose urgency or importance on each item. The urgent enrich design keeps the score internal. Expose it once a consumer asks.
+10. **RSS out per tag, entity or search.** Inoreader, Kagi and Techmeme publish feeds. It is cheap and needs no accounts.
+11. **Story pages and entity pages.** Google Full Coverage and Kagi show each story with its timeline. Particle has entity pages. Both read the stories from step 3.
 
 ### Out of scope
 
@@ -58,18 +80,22 @@ Swedish coverage is weak across these products. LSEG covers English and Japanese
 
 ## Schema changes
 
-None yet. Each item gets its own spec.
+None yet. Each step gets its own spec. Step 3 writes the existing `discovery_related_posts` table.
 
 ## Defaults
 
 | Parameter | Value | Why |
 | --- | --- | --- |
+| Duplicate distance | 3 of 64 bits | `maxDuplicateDistance` today. |
+| Duplicate window | 7 days | `duplicateWindowDays` today. |
 | Relevance scale | 0 to 100 | RavenPack's scale, fine enough to rank by position. |
-| Sentiment scale | -1 to 1 | Shared by RavenPack, Event Registry and Bloomberg. |
+| Sentiment scale | -1 to 1 | Shared by RavenPack, Event Registry and Bigdata.com. |
 
 ## Open questions
 
-- Whether items 2 and 3 should come before step 3, since clustering changes what a post is.
+- A duplicate stays a raw post and never becomes a post. Should `duplicate_of` link a raw post to a post, or should a duplicate become a post that borrows its first post's enrich?
+- How long a same-story window is: a day, or the 7 days duplicates use.
+- Whether a story needs an entity and an action to match, or also a minimum text similarity.
 - Source for identifiers: GLEIF, exchange lists or MFN.
 - Whether source rank is set by hand, learned from gate pass rates, or both.
 - Whether the public app should get RSS out before story pages.
