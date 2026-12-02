@@ -20,6 +20,11 @@ import (
 const (
 	maxRetries   = 10
 	maxProposals = 5
+
+	urgencyThreshold = 0.8
+	// DeepSeek peak calls per UTC day.
+	peakCap       = 200
+	urgencyMaxAge = 6 * time.Hour
 )
 
 type Service struct {
@@ -50,7 +55,7 @@ type answer struct {
 
 // A closed schedule or shutdown is not an attempt. Any other error fails the raw post and counts a retry.
 func (s *Service) Enrich(ctx context.Context, l *slog.Logger, rawPostID string) error {
-	post, found, err := s.enrich(ctx, l, rawPostID)
+	post, found, rushed, err := s.enrich(ctx, l, rawPostID)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -71,11 +76,17 @@ func (s *Service) Enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 	}
 
 	if post.ID != "" {
-		domain.LogStep(ctx, s.callsFor(rawPostID, domain.StepEnrich), domain.OutcomePassed, "", nil, map[string]any{
+		out := map[string]any{
 			"postId":  post.ID,
 			"tags":    post.Tags,
 			"summary": post.ShortContent,
-		})
+		}
+		if rushed != nil {
+			out["peak"] = true
+			out["urgency"] = *rushed
+		}
+
+		domain.LogStep(ctx, s.callsFor(rawPostID, domain.StepEnrich), domain.OutcomePassed, "", nil, out)
 		domain.LogStep(ctx, s.callsFor(rawPostID, domain.StepDiscover), domain.OutcomePassed, "", nil, map[string]any{
 			"queries": found.Queries,
 			"links":   len(found.Links),
@@ -97,24 +108,25 @@ func (s *Service) callsFor(rawPostID, step string) *slog.Logger {
 	return s.Calls.With("raw_post_id", rawPostID, "step", step)
 }
 
-// post has no id when enrich skipped the raw post.
-func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) (domain.Post, discovery.Found, error) {
+// post has no id when enrich skipped the raw post. rushed is the urgency when the call ran at peak.
+func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) (domain.Post, discovery.Found, *float64, error) {
 	p, err := s.RawPosts.GetRawPost(ctx, rawPostID)
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, err
+		return domain.Post{}, discovery.Found{}, nil, err
 	}
 
 	if p.Status != domain.StatusAccepted && (p.Status != domain.StatusFailed || p.RetryCount >= maxRetries) {
-		return domain.Post{}, discovery.Found{}, nil
+		return domain.Post{}, discovery.Found{}, nil, nil
 	}
 
 	current, err := s.Posts.PostCurrent(ctx, p.URL, p.CreatedAt)
 	if err != nil || current {
-		return domain.Post{}, discovery.Found{}, err
+		return domain.Post{}, discovery.Found{}, nil, err
 	}
 
-	if !s.LLM.Schedule().Active(time.Now()) {
-		return domain.Post{}, discovery.Found{}, nil
+	peak := !s.LLM.Schedule().Active(time.Now())
+	if peak && !urgent(p) {
+		return domain.Post{}, discovery.Found{}, nil, nil
 	}
 
 	l = l.With("raw_post_id", p.ID, "url", p.URL)
@@ -122,7 +134,7 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 
 	set, err := s.tags.get(ctx, p.Lang, s.loadTags)
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, err
+		return domain.Post{}, discovery.Found{}, nil, err
 	}
 
 	classifiable := set.classifiable
@@ -132,7 +144,7 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 	// Before DeepSeek, so a Jev outage never wastes a paid call.
 	if s.Classifier != nil {
 		if tags, err = jevTags(ctx, s.Classifier, calls, p.Lang, p.Title, p.Content, set.categories, classifiable); err != nil {
-			return domain.Post{}, discovery.Found{}, err
+			return domain.Post{}, discovery.Found{}, nil, err
 		}
 	}
 
@@ -151,20 +163,37 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 
 	prompt, err := userPrompt(p.Lang, p.Title, p.Authors, set.keys, quality, categoryKeys, p.Content, set.entityKeys)
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, err
+		return domain.Post{}, discovery.Found{}, nil, err
+	}
+
+	var rushed *float64
+
+	if peak {
+		claimed, err := s.RawPosts.ClaimPeakSlot(ctx, p.ID, peakCap)
+		if err != nil {
+			return domain.Post{}, discovery.Found{}, nil, fmt.Errorf("err claim peak slot: %w", err)
+		}
+
+		// The post waits for the next window or the next day's slots.
+		if !claimed {
+			domain.LogStep(ctx, calls, domain.OutcomeStopped, "cap reached", nil, nil)
+			return domain.Post{}, discovery.Found{}, nil, nil
+		}
+
+		rushed = p.Urgency
 	}
 
 	temp := 0.2
 
 	var a answer
 
-	if err := s.LLM.Unmarshal(ctx, calls, port.Request{System: systemPrompt, Prompt: prompt, Temperature: &temp}, &a); err != nil {
-		return domain.Post{}, discovery.Found{}, fmt.Errorf("err enrich answer: %w", err)
+	if err := s.LLM.Unmarshal(ctx, calls, port.Request{System: systemPrompt, Prompt: prompt, Temperature: &temp, Peak: peak}, &a); err != nil {
+		return domain.Post{}, discovery.Found{}, nil, fmt.Errorf("err enrich answer: %w", err)
 	}
 
 	trusted, err := s.Posts.Trusted(ctx, p.SourceID)
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, err
+		return domain.Post{}, discovery.Found{}, nil, err
 	}
 
 	proposals := make([]postgres.Proposal, 0, maxProposals)
@@ -253,7 +282,7 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 		return err
 	})
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, fmt.Errorf("err save post: %w", err)
+		return domain.Post{}, discovery.Found{}, nil, fmt.Errorf("err save post: %w", err)
 	}
 
 	if len(promoted) > 0 {
@@ -264,7 +293,11 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 		l.Info("dropped event without a linked entity", "entity", e.Entity, "action", e.Action)
 	}
 
-	return inserted, found, nil
+	return inserted, found, rushed, nil
+}
+
+func urgent(p domain.RawPost) bool {
+	return p.Urgency != nil && *p.Urgency >= urgencyThreshold && p.FetchedAt != nil && time.Since(*p.FetchedAt) < urgencyMaxAge
 }
 
 func (s *Service) loadTags(ctx context.Context, lang string) (tagSet, error) {

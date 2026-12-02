@@ -26,6 +26,7 @@ type fakeLLM struct {
 	err      error
 	schedule schedule.Schedule
 	calls    int
+	requests []port.Request
 	prompt   string
 	cancel   context.CancelFunc
 	l        *slog.Logger
@@ -40,6 +41,7 @@ func (f *fakeLLM) Prompt(context.Context, *slog.Logger, port.Request) (string, e
 func (f *fakeLLM) Unmarshal(_ context.Context, l *slog.Logger, req port.Request, out any) error {
 	f.calls++
 	f.l = l
+	f.requests = append(f.requests, req)
 	f.prompt = req.Prompt
 
 	if f.cancel != nil {
@@ -659,5 +661,174 @@ func TestEnrichCarriesFetchedAt(t *testing.T) {
 
 	if got := fetchedAt(); !got.Equal(first) {
 		t.Errorf("fetchedAt after resync %v want %v", got, first)
+	}
+}
+
+func (f fixture) score(t *testing.T, id string, urgency *float64, fetchedAgo string) {
+	t.Helper()
+
+	if _, err := f.db.Exec(context.Background(), `UPDATE raw_posts SET urgency = $2, fetched_at = now() - $3::interval WHERE id = $1`, id, urgency, fetchedAgo); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ptr(v float64) *float64 { return &v }
+
+func TestEnrichUrgentAtPeak(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	rec := newCapture()
+	f.s.Calls = slog.New(rec)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, ptr(0.9), "10 minutes")
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := f.post(t, raw.URL); !ok {
+		t.Error("post not created")
+	}
+
+	if len(f.llm.requests) != 1 || !f.llm.requests[0].Peak {
+		t.Errorf("llm requests %+v, want one with Peak", f.llm.requests)
+	}
+
+	if f.raw(t, raw.ID).RushedAt == nil {
+		t.Error("rushed_at not set")
+	}
+
+	var out map[string]any
+
+	if steps := rec.steps(raw.ID); len(steps) > 0 {
+		out, _ = steps[0].attrs["response"].(map[string]any)
+	}
+
+	if out["peak"] != true || out["urgency"] == nil {
+		t.Errorf("enrich output %v, want peak true and urgency", out)
+	}
+}
+
+func TestEnrichNotUrgentAtPeak(t *testing.T) {
+	cases := map[string]*float64{"low": ptr(0.5), "unscored": nil}
+
+	for name, urgency := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.llm.schedule = closed
+			raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+			f.score(t, raw.ID, urgency, "10 minutes")
+
+			if err := enrich(f, raw.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, ok := f.post(t, raw.URL); ok || f.llm.calls != 0 {
+				t.Errorf("post created %v, llm calls %d", ok, f.llm.calls)
+			}
+
+			if got := f.raw(t, raw.ID); got.RushedAt != nil || got.Status != domain.StatusAccepted || got.RetryCount != 0 {
+				t.Errorf("rushedAt %v, status %q, retries %d", got.RushedAt, got.Status, got.RetryCount)
+			}
+		})
+	}
+}
+
+func TestEnrichUrgentTooOld(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, ptr(0.9), "7 hours")
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := f.post(t, raw.URL); ok || f.llm.calls != 0 {
+		t.Errorf("post created %v, llm calls %d", ok, f.llm.calls)
+	}
+
+	if f.raw(t, raw.ID).RushedAt != nil {
+		t.Error("rushed_at set")
+	}
+}
+
+func TestEnrichCapReached(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	rec := newCapture()
+	f.s.Calls = slog.New(rec)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, ptr(0.9), "10 minutes")
+
+	if _, err := f.db.Exec(context.Background(), `
+		INSERT INTO raw_posts (source_id, url, lang, domain_id, raw_content, content, status, rushed_at)
+		SELECT source_id, 'https://own.example/rushed-' || g, lang, domain_id, raw_content, content, 'rejected', now()
+		FROM raw_posts, generate_series(1, 200) g WHERE id = $1
+		`, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := f.post(t, raw.URL); ok || f.llm.calls != 0 {
+		t.Errorf("post created %v, llm calls %d", ok, f.llm.calls)
+	}
+
+	if got := f.raw(t, raw.ID); got.RushedAt != nil || got.Status != domain.StatusAccepted || got.RetryCount != 0 {
+		t.Errorf("rushedAt %v, status %q, retries %d", got.RushedAt, got.Status, got.RetryCount)
+	}
+
+	if got := rec.last(raw.ID); got.attrs["step"] != domain.StepEnrich || got.attrs["reason"] != "cap reached" {
+		t.Errorf("last step %v, steps %q", got.attrs, rec.stepLine(raw.ID))
+	}
+}
+
+func TestEnrichJevFailsAtPeak(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	f.jev.err = errors.New("jev 500")
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, ptr(0.9), "10 minutes")
+
+	enrich(f, raw.ID)
+
+	if f.llm.calls != 0 {
+		t.Errorf("deepseek called %d times after jev failed", f.llm.calls)
+	}
+
+	if f.raw(t, raw.ID).RushedAt != nil {
+		t.Error("slot taken before jev succeeded")
+	}
+}
+
+func TestEnrichOpenSchedule(t *testing.T) {
+	f := setup(t)
+	rec := newCapture()
+	f.s.Calls = slog.New(rec)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, ptr(0.9), "10 minutes")
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(f.llm.requests) != 1 || f.llm.requests[0].Peak {
+		t.Errorf("llm requests %+v, want one without Peak", f.llm.requests)
+	}
+
+	if f.raw(t, raw.ID).RushedAt != nil {
+		t.Error("rushed_at set while open")
+	}
+
+	steps := rec.steps(raw.ID)
+	if len(steps) == 0 {
+		t.Fatal("no steps")
+	}
+
+	if out, _ := steps[0].attrs["response"].(map[string]any); out["peak"] != nil {
+		t.Errorf("enrich output %v has peak while open", out)
 	}
 }
