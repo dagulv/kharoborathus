@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -587,5 +589,292 @@ func TestSaveContentFetchedAt(t *testing.T) {
 
 	if !got.CreatedAt.After(before.CreatedAt) {
 		t.Errorf("createdAt %v did not move past %v", got.CreatedAt, before.CreatedAt)
+	}
+}
+
+func TestSaveStatusUrgency(t *testing.T) {
+	_, s, base := rawPostDB(t)
+	ctx := context.Background()
+	p := create(t, s, base, "https://a.example/1", 1)
+
+	if p.Urgency != nil || p.RushedAt != nil {
+		t.Errorf("new post urgency %v, rushedAt %v", p.Urgency, p.RushedAt)
+	}
+
+	if err := s.SaveStatus(ctx, p.ID, domain.StatusAccepted, new(0.9)); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.GetRawPost(ctx, p.ID)
+	if err != nil || got.Status != domain.StatusAccepted || got.Urgency == nil || math.Abs(*got.Urgency-0.9) > 1e-6 {
+		t.Fatalf("status %q, urgency %v, %v", got.Status, got.Urgency, err)
+	}
+
+	if err := s.SaveStatus(ctx, p.ID, domain.StatusRejected, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = s.GetRawPost(ctx, p.ID)
+	if err != nil || got.Status != domain.StatusRejected || got.Urgency != nil {
+		t.Errorf("status %q, urgency %v, %v", got.Status, got.Urgency, err)
+	}
+}
+
+func TestReclaimClearsUrgency(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+	p := create(t, s, base, "https://a.example/1", 1)
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'accepted', urgency = 0.9, rushed_at = now(), created_at = now() - interval '1 day' WHERE id = $1`, p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := s.GetRawPost(ctx, p.ID)
+	if err != nil || before.Urgency == nil || before.RushedAt == nil {
+		t.Fatalf("before urgency %v, rushedAt %v, %v", before.Urgency, before.RushedAt, err)
+	}
+
+	got, ok, err := s.Reclaim(ctx, p.ID)
+	if err != nil || !ok {
+		t.Fatalf("reclaim ok %v, %v", ok, err)
+	}
+
+	if got.Urgency != nil || got.RushedAt != nil {
+		t.Errorf("returned post kept urgency %v, rushedAt %v", got.Urgency, got.RushedAt)
+	}
+
+	var cleared bool
+	if err := db.QueryRow(ctx, `SELECT urgency IS NULL AND rushed_at IS NULL FROM raw_posts WHERE id = $1`, p.ID).Scan(&cleared); err != nil || !cleared {
+		t.Errorf("stored urgency and rushed_at not cleared: %v, %v", cleared, err)
+	}
+}
+
+func TestClaimPeakSlot(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	posts := make([]string, 4)
+	for i := range posts {
+		posts[i] = create(t, s, base, fmt.Sprintf("https://a.example/%d", i), int64(i)).ID
+	}
+
+	claim := func(name, id string, limit int, want bool) {
+		t.Helper()
+
+		if got, err := s.ClaimPeakSlot(ctx, id, limit); err != nil || got != want {
+			t.Errorf("%s: got %v, %v, want %v", name, got, err, want)
+		}
+	}
+
+	rushed := func() int {
+		t.Helper()
+
+		var n int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM raw_posts WHERE rushed_at IS NOT NULL`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+
+		return n
+	}
+
+	claim("first", posts[0], 2, true)
+	claim("second", posts[1], 2, true)
+	claim("third over the cap", posts[2], 2, false)
+
+	if n := rushed(); n != 2 {
+		t.Errorf("rushed after cap = %d, want 2", n)
+	}
+
+	if got, err := s.GetRawPost(ctx, posts[2]); err != nil || got.RushedAt != nil {
+		t.Errorf("refused post rushedAt %v, %v", got.RushedAt, err)
+	}
+
+	first, err := s.GetRawPost(ctx, posts[0])
+	if err != nil || first.RushedAt == nil || time.Since(*first.RushedAt) > time.Minute {
+		t.Fatalf("first rushedAt %v, %v", first.RushedAt, err)
+	}
+
+	claim("first again", posts[0], 2, true)
+
+	if n := rushed(); n != 2 {
+		t.Errorf("rushed after repeat = %d, want 2", n)
+	}
+
+	if again, err := s.GetRawPost(ctx, posts[0]); err != nil || again.RushedAt == nil || !again.RushedAt.Equal(*first.RushedAt) {
+		t.Errorf("first again rushedAt %v want %v, %v", again.RushedAt, first.RushedAt, err)
+	}
+
+	claim("zero limit", posts[3], 0, false)
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET rushed_at = date_trunc('day', now() AT TIME ZONE 'utc') AT TIME ZONE 'utc' - interval '1 hour' WHERE id = $1`, posts[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	claim("third after yesterday does not count", posts[2], 2, true)
+	claim("fourth over the cap again", posts[3], 2, false)
+}
+
+func TestClaimPeakSlotConcurrent(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	const workers = 5
+
+	posts := make([]string, workers)
+	for i := range posts {
+		posts[i] = create(t, s, base, fmt.Sprintf("https://a.example/%d", i), int64(i)).ID
+	}
+
+	// Repeated so a check-then-set race has more than one chance to show.
+	for round := range 20 {
+		if _, err := db.Exec(ctx, `UPDATE raw_posts SET rushed_at = NULL`); err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		granted := make([]bool, workers)
+		errs := make([]error, workers)
+
+		for i, id := range posts {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				<-start
+
+				granted[i], errs[i] = s.ClaimPeakSlot(ctx, id, 1)
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+
+		wins := 0
+		for i := range workers {
+			if errs[i] != nil {
+				t.Fatalf("round %d worker %d: %v", round, i, errs[i])
+			}
+
+			if granted[i] {
+				wins++
+			}
+		}
+
+		var rushed int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM raw_posts WHERE rushed_at IS NOT NULL`).Scan(&rushed); err != nil {
+			t.Fatal(err)
+		}
+
+		if wins != 1 || rushed != 1 {
+			t.Fatalf("round %d: %d granted, %d rushed, want 1 and 1", round, wins, rushed)
+		}
+	}
+}
+
+func TestListUrgent(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	mk := func(url, status string, urgency *float64, retries int, fetched, created string) string {
+		p := create(t, s, base, url, 1)
+		if _, err := db.Exec(ctx, `
+			UPDATE raw_posts
+			SET status = $2, urgency = $3, retry_count = $4, fetched_at = now() - $5::interval, created_at = now() - $6::interval
+			WHERE id = $1
+			`, p.ID, status, urgency, retries, fetched, created); err != nil {
+			t.Fatal(err)
+		}
+
+		return p.ID
+	}
+
+	high, low := 0.9, 0.5
+
+	urgent := mk("https://a.example/urgent", domain.StatusAccepted, &high, 0, "1 hour", "1 hour")
+	retried := mk("https://a.example/retried", domain.StatusFailed, &high, 3, "90 minutes", "90 minutes")
+	mk("https://a.example/low", domain.StatusAccepted, &low, 0, "1 hour", "1 hour")
+	mk("https://a.example/no-score", domain.StatusAccepted, nil, 0, "1 hour", "1 hour")
+	mk("https://a.example/old", domain.StatusAccepted, &high, 0, "7 hours", "1 hour")
+	mk("https://a.example/rejected", domain.StatusRejected, &high, 0, "1 hour", "1 hour")
+	mk("https://a.example/exhausted", domain.StatusFailed, &high, 10, "1 hour", "1 hour")
+	mk("https://a.example/fresh", domain.StatusAccepted, &high, 0, "1 minute", "1 minute")
+	enriched := mk("https://a.example/enriched", domain.StatusAccepted, &high, 0, "1 hour", "1 hour")
+
+	if _, err := db.Exec(ctx, `
+		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content)
+		SELECT source_id, url, lang, domain_id, 't', 's', 'c' FROM raw_posts WHERE id = $1
+		`, enriched); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{urgent, retried}; !slices.Equal(ids, want) {
+		t.Errorf("got %v, want %v", ids, want)
+	}
+}
+
+func TestListUrgentNewestFetchedFirst(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	// created_at runs the other way, so the order can only come from fetched_at.
+	mk := func(url, fetched, created string) string {
+		p := create(t, s, base, url, 1)
+		if _, err := db.Exec(ctx, `
+			UPDATE raw_posts
+			SET status = 'accepted', urgency = 0.9, fetched_at = now() - $2::interval, created_at = now() - $3::interval
+			WHERE id = $1
+			`, p.ID, fetched, created); err != nil {
+			t.Fatal(err)
+		}
+
+		return p.ID
+	}
+
+	older := mk("https://a.example/older", "3 hours", "10 minutes")
+	newer := mk("https://a.example/newer", "1 hour", "2 hours")
+	middle := mk("https://a.example/middle", "2 hours", "1 hour")
+
+	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{newer, middle, older}; !slices.Equal(ids, want) {
+		t.Errorf("got %v, want %v", ids, want)
+	}
+
+	ids, err = s.ListUrgent(ctx, 1, 5*time.Minute, 6*time.Hour, 0.8, 10)
+	if err != nil || !slices.Equal(ids, []string{newer}) {
+		t.Errorf("limit 1: got %v, %v, want [%s]", ids, err, newer)
+	}
+}
+
+func TestListUrgentThreshold(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	// 0.5 and 0.25 are exact in REAL, so the comparison has no rounding to hide behind.
+	mk := func(url string, urgency float64) string {
+		p := create(t, s, base, url, 1)
+		if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'accepted', urgency = $2, fetched_at = now() - interval '1 hour', created_at = now() - interval '1 hour' WHERE id = $1`, p.ID, urgency); err != nil {
+			t.Fatal(err)
+		}
+
+		return p.ID
+	}
+
+	at := mk("https://a.example/at", 0.5)
+	mk("https://a.example/below", 0.25)
+
+	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.5, 10)
+	if err != nil || !slices.Equal(ids, []string{at}) {
+		t.Errorf("got %v, %v, want [%s]", ids, err, at)
 	}
 }

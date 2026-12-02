@@ -32,7 +32,9 @@ const rawPostColumns = `
 	retry_count,
 	created_at,
 	discovery_post_id,
-	fetched_at`
+	fetched_at,
+	urgency,
+	rushed_at`
 
 // The content column, which carries what the fetch and extraction found until the post is created.
 type rawContent struct {
@@ -145,7 +147,7 @@ func (s *RawPostStore) Reclaim(ctx context.Context, id string) (p domain.RawPost
 			FOR UPDATE
 		), reset AS (
 			UPDATE raw_posts r
-			SET status = 'pending', raw_content = NULL, content = NULL, simhash = NULL, retry_count = 0, created_at = now()
+			SET status = 'pending', raw_content = NULL, content = NULL, simhash = NULL, retry_count = 0, created_at = now(), urgency = NULL, rushed_at = NULL
 			FROM old WHERE r.id = old.id
 		)
 		SELECT `+rawPostColumns+` FROM old
@@ -159,6 +161,7 @@ func (s *RawPostStore) Reclaim(ctx context.Context, id string) (p domain.RawPost
 	}
 
 	p.Status = domain.StatusPending
+	p.Urgency, p.RushedAt = nil, nil
 
 	return p, true, nil
 }
@@ -189,6 +192,49 @@ func (s *RawPostStore) SetStatus(ctx context.Context, id, status string) error {
 	}
 
 	return nil
+}
+
+// SaveStatus writes the status and the urgency score together. A nil urgency stores NULL.
+func (s *RawPostStore) SaveStatus(ctx context.Context, id, status string, urgency *float64) error {
+	if _, err := s.db.Exec(ctx, `UPDATE raw_posts SET status = $2, urgency = $3 WHERE id = $1`, id, status, urgency); err != nil {
+		return fmt.Errorf("err save raw post status: %w", err)
+	}
+
+	return nil
+}
+
+// ClaimPeakSlot gives the post a slot of the current UTC day while fewer than limit are taken.
+// A post that already holds today's slot gets true without being counted again.
+// The advisory lock serializes claims, since under READ COMMITTED concurrent counts would both see room.
+func (s *RawPostStore) ClaimPeakSlot(ctx context.Context, id string, limit int) (claimed bool, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('raw_posts/peak_slot'))`); err != nil {
+			return fmt.Errorf("err lock peak slots: %w", err)
+		}
+
+		if err := tx.QueryRow(ctx, `
+			WITH day AS (
+				SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS start
+			), held AS (
+				SELECT 1 FROM raw_posts, day WHERE id = $1 AND rushed_at >= day.start
+			), taken AS (
+				UPDATE raw_posts SET rushed_at = now() FROM day
+				WHERE id = $1 AND (rushed_at IS NULL OR rushed_at < day.start)
+					AND (SELECT count(*) FROM raw_posts WHERE rushed_at >= day.start) < $2
+				RETURNING 1
+			)
+			SELECT EXISTS (SELECT 1 FROM held) OR EXISTS (SELECT 1 FROM taken)
+			`, id, limit).Scan(&claimed); err != nil {
+			return fmt.Errorf("err claim slot: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("err claim peak slot %s: %w", id, err)
+	}
+
+	return claimed, nil
 }
 
 func (s *RawPostStore) GetRawPost(ctx context.Context, id string) (domain.RawPost, error) {
@@ -245,6 +291,31 @@ func (s *RawPostStore) ListUnenriched(ctx context.Context, limit int, minAge tim
 	return ids, nil
 }
 
+// Eligible like ListUnenriched, but only recent posts scored at or above the threshold, newest first.
+func (s *RawPostStore) ListUrgent(ctx context.Context, limit int, minAge, maxAge time.Duration, threshold float64, maxRetries int) ([]string, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT r.id FROM raw_posts r
+		WHERE (r.status = 'accepted' OR (r.status = 'failed' AND r.retry_count < $5))
+			AND r.content IS NOT NULL
+			AND r.urgency >= $4
+			AND r.created_at < now() - $2::interval
+			AND r.fetched_at > now() - $3::interval
+			AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.url = r.url AND p.updated_at >= r.created_at)
+		ORDER BY r.fetched_at DESC
+		LIMIT $1
+		`, limit, minAge, maxAge, threshold, maxRetries)
+	if err != nil {
+		return nil, fmt.Errorf("err query urgent raw posts: %w", err)
+	}
+
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("err scan urgent raw posts: %w", err)
+	}
+
+	return ids, nil
+}
+
 func (s *RawPostStore) FailEnrich(ctx context.Context, id string) error {
 	if _, err := s.db.Exec(ctx, `UPDATE raw_posts SET status = 'failed', retry_count = retry_count + 1 WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("err fail enrich: %w", err)
@@ -271,6 +342,8 @@ func scanRawPost(row pgx.Row, p domain.RawPost) (domain.RawPost, error) {
 		&p.CreatedAt,
 		&discoveryPostID,
 		&p.FetchedAt,
+		&p.Urgency,
+		&p.RushedAt,
 	); err != nil {
 		return p, err
 	}
