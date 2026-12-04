@@ -1213,3 +1213,42 @@ func TestFindDuplicateSkipsLegacyDuplicates(t *testing.T) {
 		t.Errorf("matched an unresolved duplicate: %s, %v, %v", id, found, err)
 	}
 }
+
+func TestBackfillDuplicates(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	o := create(t, s, base, "https://a.example/o", 0b111)
+	d1 := create(t, s, base, "https://a.example/d1", 0b11111)
+	// Five bits from o and three from d1, so only d1's new pointer leads to o.
+	d2 := create(t, s, base, "https://a.example/d2", 0b1111110)
+	postID := addPost(t, db, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID}, o.URL, []string{}, "0")
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'duplicate' WHERE id IN ($1, $2)`, d1.ID, d2.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := s.BackfillDuplicates(ctx); err != nil || n != 2 {
+		t.Fatalf("set %d, %v, want 2", n, err)
+	}
+
+	for _, d := range []domain.RawPost{d1, d2} {
+		got, err := s.GetRawPost(ctx, d.ID)
+		if err != nil || got.DuplicateOf == nil || *got.DuplicateOf != o.ID {
+			t.Errorf("%s duplicateOf %v, %v, want %s", d.URL, deref(got.DuplicateOf), err, o.ID)
+		}
+
+		c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), d.URL)
+		if c.Op != domain.OpCreated || dataOf(t, c)["postId"] != postID {
+			t.Errorf("%s op %s, postId %v, want %s %s", d.URL, c.Op, dataOf(t, c)["postId"], domain.OpCreated, postID)
+		}
+	}
+
+	if n, err := s.BackfillDuplicates(ctx); err != nil || n != 0 {
+		t.Errorf("second run set %d, %v, want 0", n, err)
+	}
+
+	for _, d := range []domain.RawPost{d1, d2} {
+		one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), d.URL+" after second run")
+	}
+}

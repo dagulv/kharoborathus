@@ -143,6 +143,20 @@ func app(ctx context.Context) (err error) {
 	discoveryStore := discovery.NewStore(db)
 	discoveredStore := postgres.NewDiscoveredStore(db)
 
+	duplicates, err := rawPostStore.BackfillDuplicates(ctx)
+	if err != nil {
+		return fmt.Errorf("err backfill duplicates: %w", err)
+	}
+
+	l.Info("backfilled duplicates", "set", duplicates)
+
+	memberships, err := eventStore.Backfill(ctx)
+	if err != nil {
+		return fmt.Errorf("err backfill events: %w", err)
+	}
+
+	l.Info("backfilled events", "memberships", memberships)
+
 	recorded, err := changeStore.Reconcile(ctx)
 	if err != nil {
 		return fmt.Errorf("err reconcile changes: %w", err)

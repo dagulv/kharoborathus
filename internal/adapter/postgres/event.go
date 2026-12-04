@@ -102,6 +102,105 @@ func (s *EventStore) Join(ctx context.Context, tx pgx.Tx, post domain.Post, trus
 	return slices.Compact(ids), nil
 }
 
+// Backfill replays the stored mentions of each post in order of t, as Join would have seen them
+// live, with today's trust and relevance. A pair already in an event is skipped.
+func (s *EventStore) Backfill(ctx context.Context) (int, error) {
+	conn, err := lockedConn(ctx, s.db, "events/backfill")
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close(ctx)
+
+	// Tag merges leave a query's action as it was, so one that is no tag key can start no event.
+	rows, err := conn.Query(ctx, `
+		SELECT DISTINCT p.id::text, p.source_id::text, p.posted_at, p.fetched_at, q.normalized_entity, q.action, pe.relevance,
+			CASE WHEN p.posted_at IS NULL OR p.posted_at > p.fetched_at THEN p.fetched_at ELSE p.posted_at END AS t
+		FROM discovery_search_query_posts qp
+		JOIN discovery_search_queries q ON q.id = qp.query_id
+		JOIN posts p ON p.id = qp.post_id
+		JOIN post_entities pe ON pe.post_id = p.id AND pe.entity = q.normalized_entity
+		JOIN tags tg ON tg.key = q.action
+		WHERE q.action <> $1
+			AND NOT EXISTS (
+				SELECT 1 FROM event_posts ep
+				JOIN events ev ON ev.id = ep.event_id
+				WHERE ep.post_id = p.id AND ev.entity = q.normalized_entity AND ev.action = q.action
+			)
+		ORDER BY t, p.id::text, q.normalized_entity, q.action
+		`, discovery.DepthAction)
+	if err != nil {
+		return 0, fmt.Errorf("err query stored mentions: %w", err)
+	}
+
+	type pair struct {
+		post    domain.Post
+		mention discovery.ResolvedMention
+	}
+
+	pairs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (p pair, err error) {
+		var relevance *int
+
+		// t is selected only because DISTINCT needs what it orders by.
+		err = row.Scan(&p.post.ID, &p.post.SourceID, &p.post.PostedAt, &p.post.FetchedAt, &p.mention.Entity, &p.mention.Action, &relevance, nil)
+		p.mention.Relevant = domain.Relevant(relevance)
+
+		return
+	})
+	if err != nil {
+		return 0, fmt.Errorf("err scan stored mentions: %w", err)
+	}
+
+	n := 0
+
+	for i := 0; i < len(pairs); {
+		post := pairs[i].post
+
+		var mentions []discovery.ResolvedMention
+		for ; i < len(pairs) && pairs[i].post.ID == post.ID; i++ {
+			mentions = append(mentions, pairs[i].mention)
+		}
+
+		var ids []string
+
+		err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			var trusted bool
+			if err := tx.QueryRow(ctx, `SELECT enabled AND status = 'active' FROM sources WHERE id = $1`, post.SourceID).Scan(&trusted); err != nil {
+				return fmt.Errorf("err get source trust: %w", err)
+			}
+
+			var err error
+			ids, err = s.Join(ctx, tx, post, trusted, mentions)
+
+			return err
+		})
+		if err != nil {
+			return n, fmt.Errorf("err backfill events of post %s: %w", post.ID, err)
+		}
+
+		n += len(ids)
+	}
+
+	return n, nil
+}
+
+// lockedConn takes key on a connection out of the pool, so closing it releases the lock even when
+// ctx is cancelled. The backfills commit as they go, so a transaction lock cannot cover them.
+func lockedConn(ctx context.Context, db *database.Database, key string) (*pgx.Conn, error) {
+	pooled, err := db.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("err acquire conn for %s: %w", key, err)
+	}
+
+	conn := pooled.Hijack()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext($1))`, key); err != nil {
+		conn.Close(ctx)
+		return nil, fmt.Errorf("err lock %s: %w", key, err)
+	}
+
+	return conn, nil
+}
+
 // foldEvents restores the window rule after a merge. Each event is checked against the last kept
 // one, not its neighbour, so a chain of events 6 days apart does not fold into one.
 func foldEvents(ctx context.Context, tx pgx.Tx, entity, action string) error {

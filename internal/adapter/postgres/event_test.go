@@ -955,3 +955,146 @@ func TestGetEventLists(t *testing.T) {
 		t.Errorf("no duplicates %v", empty.Duplicates)
 	}
 }
+
+// mention stores a non-depth query of entity and action that found post, and links post to entity at relevance.
+func (f *eventFixture) mention(post domain.Post, entity, action string, relevance *int) (queryID string) {
+	f.t.Helper()
+	ctx := context.Background()
+
+	if err := f.db.QueryRow(ctx, `
+		INSERT INTO discovery_search_queries (normalized_entity, action, query) VALUES ($1, $2, $1 || ' ' || $2)
+		ON CONFLICT (query) WHERE action <> 'depth' DO UPDATE SET query = EXCLUDED.query
+		RETURNING id
+		`, entity, action).Scan(&queryID); err != nil {
+		f.t.Fatalf("err insert query: %v", err)
+	}
+
+	if _, err := f.db.Exec(ctx, `INSERT INTO discovery_search_query_posts (query_id, post_id) VALUES ($1, $2)`, queryID, post.ID); err != nil {
+		f.t.Fatalf("err link query: %v", err)
+	}
+
+	if _, err := f.db.Exec(ctx, `INSERT INTO post_entities (post_id, entity, relevance) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, post.ID, entity, relevance); err != nil {
+		f.t.Fatalf("err link %s: %v", entity, err)
+	}
+
+	return queryID
+}
+
+func (f *eventFixture) backfill() int {
+	f.t.Helper()
+
+	n, err := f.store.Backfill(context.Background())
+	if err != nil {
+		f.t.Fatalf("err backfill: %v", err)
+	}
+
+	return n
+}
+
+func (f *eventFixture) members(id string) []string {
+	f.t.Helper()
+
+	rows, err := f.db.Query(context.Background(), `SELECT post_id::text FROM event_posts WHERE event_id = $1 ORDER BY post_id`, id)
+	if err != nil {
+		f.t.Fatalf("err query members: %v", err)
+	}
+
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		f.t.Fatalf("err scan members: %v", err)
+	}
+
+	return ids
+}
+
+func TestBackfillEventsReplays(t *testing.T) {
+	f := eventDB(t)
+	ctx := context.Background()
+
+	// Stored newest first, so only replaying by t lets the trusted day 0 post open the window.
+	posted := day(2)
+	untrusted := f.postFrom(f.source(false), &posted, posted)
+	recent := f.at(0)
+	old := f.at(-730)
+
+	var q string
+	for _, p := range []domain.Post{untrusted, recent, old} {
+		q = f.mention(p, "volvo_cars", "acquisition", new(80))
+	}
+
+	if n := f.backfill(); n != 3 {
+		t.Errorf("memberships %d, want 3", n)
+	}
+
+	events := f.events("volvo_cars")
+	if len(events) != 2 {
+		t.Fatalf("events %v, want 2", events)
+	}
+
+	if got := f.startedAt(events[0]); !got.Equal(day(-730)) {
+		t.Errorf("old event started %v, want %v", got, day(-730))
+	}
+
+	if got, want := f.members(events[0]), []string{old.ID}; !slices.Equal(got, want) {
+		t.Errorf("old event posts %v, want %v", got, want)
+	}
+
+	if got := f.startedAt(events[1]); !got.Equal(day(0)) {
+		t.Errorf("recent event started %v, want %v", got, day(0))
+	}
+
+	if got, want := f.members(events[1]), sorted([]string{recent.ID, untrusted.ID}); !slices.Equal(got, want) {
+		t.Errorf("recent event posts %v, want %v", got, want)
+	}
+
+	var eventID string
+	if err := f.db.QueryRow(ctx, `SELECT event_id::text FROM discovery_search_queries WHERE id = $1`, q).Scan(&eventID); err != nil {
+		t.Fatalf("err get query: %v", err)
+	}
+
+	if eventID != events[0] {
+		t.Errorf("query event %s, want the old event %s", eventID, events[0])
+	}
+}
+
+func TestBackfillEventsSkipsIrrelevant(t *testing.T) {
+	f := eventDB(t)
+
+	f.mention(f.at(0), "volvo_cars", "acquisition", new(20))
+
+	unlinked := f.at(0)
+	f.mention(unlinked, "volvo_cars", "acquisition", nil)
+
+	if _, err := f.db.Exec(context.Background(), `DELETE FROM post_entities WHERE post_id = $1`, unlinked.ID); err != nil {
+		t.Fatalf("err unlink: %v", err)
+	}
+
+	if n := f.backfill(); n != 0 {
+		t.Errorf("memberships %d, want 0", n)
+	}
+
+	if n := f.count(`SELECT count(*) FROM events`); n != 0 {
+		t.Errorf("events %d, want 0", n)
+	}
+}
+
+func TestBackfillEventsTwice(t *testing.T) {
+	f := eventDB(t)
+
+	f.mention(f.at(0), "volvo_cars", "acquisition", new(80))
+	f.mention(f.at(1), "volvo_cars", "acquisition", nil)
+
+	if n := f.backfill(); n != 2 {
+		t.Fatalf("first run memberships %d, want 2", n)
+	}
+
+	before := f.eventChanges()
+
+	if n := f.backfill(); n != 0 {
+		t.Errorf("second run memberships %d, want 0", n)
+	}
+
+	if got := f.eventChanges(); !slices.Equal(got, before) {
+		t.Errorf("changes = %v, want %v", got, before)
+	}
+}

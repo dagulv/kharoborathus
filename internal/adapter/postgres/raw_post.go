@@ -196,6 +196,70 @@ func (s *RawPostStore) FindDuplicate(ctx context.Context, p domain.RawPost) (ori
 	return originalID, true, nil
 }
 
+// BackfillDuplicates gives each legacy duplicate the original FindDuplicate finds. Each is committed
+// on its own, so a later duplicate can reach the original through an earlier one's new pointer.
+func (s *RawPostStore) BackfillDuplicates(ctx context.Context) (int, error) {
+	conn, err := lockedConn(ctx, s.db, "raw_posts/backfill_duplicates")
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close(ctx)
+
+	rows, err := conn.Query(ctx, `
+		SELECT id, url, created_at, simhash FROM raw_posts
+		WHERE status = 'duplicate' AND duplicate_of IS NULL
+		ORDER BY created_at, id
+		`)
+	if err != nil {
+		return 0, fmt.Errorf("err query legacy duplicates: %w", err)
+	}
+
+	legacy, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (p domain.RawPost, err error) {
+		err = row.Scan(&p.ID, &p.URL, &p.CreatedAt, &p.Simhash)
+		return
+	})
+	if err != nil {
+		return 0, fmt.Errorf("err scan legacy duplicates: %w", err)
+	}
+
+	n := 0
+
+	for _, p := range legacy {
+		originalID, found, err := s.FindDuplicate(ctx, p)
+		if err != nil {
+			return n, err
+		}
+
+		if !found {
+			continue
+		}
+
+		set := false
+
+		err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, `UPDATE raw_posts SET duplicate_of = $2 WHERE id = $1 AND status = 'duplicate' AND duplicate_of IS NULL`, p.ID, originalID)
+			if err != nil {
+				return fmt.Errorf("err set original: %w", err)
+			}
+
+			if set = tag.RowsAffected() == 1; !set {
+				return nil
+			}
+
+			return recordDuplicate(ctx, tx, p.ID)
+		})
+		if err != nil {
+			return n, fmt.Errorf("err backfill duplicate %s: %w", p.ID, err)
+		}
+
+		if set {
+			n++
+		}
+	}
+
+	return n, nil
+}
+
 func (s *RawPostStore) SetStatus(ctx context.Context, id, status string) error {
 	if _, err := s.db.Exec(ctx, `UPDATE raw_posts SET status = $2 WHERE id = $1`, id, status); err != nil {
 		return fmt.Errorf("err set raw post status: %w", err)
