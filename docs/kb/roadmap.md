@@ -9,23 +9,25 @@ The market add-on's build order and the features to build after it, ranked by va
 
 ## Current state
 
-The add-on build order. It started in the 2026-11-26 project review. Duplicate linking and clustering moved to step 3 on 2026-12-02.
+The add-on build order. It started in the 2026-11-26 project review. Duplicate linking and clustering moved to step 3 on 2026-12-02. Step 4 was built before it.
 
 | Step | What | Today |
 | --- | --- | --- |
-| 1 | Change feed, `fetchedAt`, source trust and origin, entity UUID | Built, see [change-feed](change-feed.md). |
-| 2 | Latency for urgent posts | Designed in `2026-12-02-urgent-enrich-design.md`. |
-| 3 | Duplicate links and story clustering | Designed in part in [post-linking](post-linking.md). Step 1 drops duplicates. |
+| 1 | Change feed, `fetchedAt`, source trust and origin, entity UUID | Built in PR 9, see [change-feed](change-feed.md). |
+| 2 | Latency for urgent posts | Built in PR 10, see `2026-12-02-urgent-enrich-design.md`. |
+| 3 | Copies and events | Designed in `2026-12-04-events-design.md`. Step 1 drops duplicates. |
 | 4 | Relevance and sentiment per entity link | Built, see [entities](entities.md). Kharoborathus uses relevance too. |
 | 5 | Listed companies with identifiers | Not started. Needs a data source. |
-| 6 | Discovered links and events in the API and feed | Not started. Events are stored per post. |
+| 6 | Discovered links and event mentions in the API and feed | Not started. Event mentions are stored per search query. |
 | 7 | Multi-year history | Not started. Depth target open. |
 
-Step 3 comes before relevance and sentiment because it changes what a post is. A consumer that stores a sentiment per post would otherwise count one story many times, once per copy.
+Step 3 keeps the source count and first report that dropping duplicates loses, and gives novelty, event pages and timelines a group to read. It uses step 4's relevance, so a passing mention never puts a post in an event.
 
 ## Design
 
 ### What clustering means
+
+The events spec names a story an **event**, and the per-post events from enrich **event mentions**.
 
 A story is one real-world happening, such as Volvo Cars publishing its Q3 report. Many articles report it. Clustering groups those articles into one story, so a reader or a consumer sees the happening once with every article under it.
 
