@@ -232,6 +232,28 @@ func TestJoinWindow(t *testing.T) {
 	}
 }
 
+func TestJoinWindowEdges(t *testing.T) {
+	f := eventDB(t)
+	first := f.one(f.join(f.at(0), true, volvoAcquisition))
+
+	if got := f.one(f.join(f.at(7), true, volvoAcquisition)); got != first {
+		t.Errorf("exactly 7 days after joined %s, want %s", got, first)
+	}
+
+	if got := f.one(f.join(f.at(-7), true, volvoAcquisition)); got != first {
+		t.Errorf("exactly 7 days before joined %s, want %s", got, first)
+	}
+
+	past := day(7).Add(time.Second)
+	if got := f.one(f.join(f.post(&past, past), true, volvoAcquisition)); got == first {
+		t.Errorf("7 days and 1 second after joined the day 0 event")
+	}
+
+	if n := f.count(`SELECT count(*) FROM events`); n != 2 {
+		t.Errorf("events %d, want 2", n)
+	}
+}
+
 func TestJoinClosest(t *testing.T) {
 	f := eventDB(t)
 	early := f.one(f.join(f.at(0), true, volvoAcquisition))

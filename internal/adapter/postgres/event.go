@@ -53,7 +53,7 @@ func (s *EventStore) Join(ctx context.Context, tx pgx.Tx, post domain.Post, trus
 		var id string
 		err := tx.QueryRow(ctx, `
 			SELECT id FROM events
-			WHERE entity = $1 AND action = $2 AND started_at > $3 AND started_at < $4
+			WHERE entity = $1 AND action = $2 AND started_at >= $3 AND started_at <= $4
 			ORDER BY abs(extract(epoch FROM started_at - $5::timestamptz)), started_at
 			LIMIT 1
 			`, m.Entity, m.Action, t.Add(-domain.EventWindow), t.Add(domain.EventWindow), t).Scan(&id)
