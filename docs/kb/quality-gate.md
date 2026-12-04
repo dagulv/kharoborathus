@@ -57,7 +57,7 @@ Rules:
 
 ## Schema changes
 
-`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [006_urgency.sql](../../internal/migrations/006_urgency.sql) adds `raw_posts.urgency`. [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. `posts` has no status column.
+`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. [006_urgency.sql](../../internal/migrations/006_urgency.sql) adds `raw_posts.urgency`. `posts` has no status column.
 
 ## Defaults
 

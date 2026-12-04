@@ -22,7 +22,7 @@ const (
 	maxProposals = 5
 
 	urgencyThreshold = 0.8
-	// DeepSeek peak calls per UTC day.
+	// Posts claiming a peak slot per UTC day. Retries and the rare double call share a slot.
 	peakCap       = 200
 	urgencyMaxAge = 6 * time.Hour
 )

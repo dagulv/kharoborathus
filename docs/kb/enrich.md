@@ -5,7 +5,7 @@
 
 ## Summary
 
-Step 2 of the event chain. Turns each accepted raw post into a post with a summary, tags and entities, and runs discovery, off peak. See [the design](../superpowers/specs/2026-11-08-enrich-design.md).
+Step 2 of the event chain. Turns each accepted raw post into a post with a summary, tags and entities, and runs discovery. It runs off peak, and for urgent posts at peak too. See [the design](../superpowers/specs/2026-11-08-enrich-design.md).
 
 ## Current state
 
@@ -38,11 +38,12 @@ Step 2 of the event chain. Turns each accepted raw post into a post with a summa
 1. While the schedule is closed, `Enrich` treats a post as urgent when its `urgency` is 0.8 or more. Its `fetched_at` must be within 6 hours. See [quality-gate](quality-gate.md).
 2. A post that is not urgent is left alone, as before.
 3. An urgent post runs Jev's tag scoring first. Claiming after Jev keeps a Jev outage from using a slot.
-4. Then `ClaimPeakSlot` claims a slot, and the DeepSeek call is sent with `Peak` set. Only enrich sets it, and only after a slot was granted.
-5. Without a slot, the step row records `cap reached` as stopped. The post waits for off peak or for a later claim.
-6. A call at peak adds `peak: true` and `urgency` to the enrich step output.
+4. Enrich checks the schedule again. If the window opened during Jev, the call goes off peak without a slot.
+5. Otherwise `ClaimPeakSlot` claims a slot, and the DeepSeek call is sent with `Peak` set. Only enrich sets it, and only after a slot was granted.
+6. Without a slot, the step row records `cap reached` as stopped. The post waits for off peak or for a later claim.
+7. A call at peak adds `peak: true` and `urgency` to the enrich step output.
 
-**Cap.** `ClaimPeakSlot` sets `raw_posts.rushed_at` when fewer than 200 posts have `rushed_at` in the current UTC day.
+**Cap.** The cap counts posts that claim a peak slot per UTC day. It does not count calls. Retries and the rare double call share a slot. `ClaimPeakSlot` sets `raw_posts.rushed_at` when fewer than 200 posts have `rushed_at` in the current UTC day.
 
 - An advisory lock serializes claims. Without it, two concurrent counts could both see room.
 - A post that already holds a slot from today is granted again without a new count.
@@ -54,9 +55,10 @@ Step 2 of the event chain. Turns each accepted raw post into a post with a summa
 **Peak catch-up.** Every minute while the schedule is closed, `peakCatchUp` runs.
 
 1. `ListUrgent` takes up to 20 raw posts that `ListUnenriched` would take, older than 5 minutes.
-2. They must also be urgent and fetched within 6 hours. They go newest first.
-3. Each one goes through `Enrich`, so the cap applies. The job stops at the first error.
-4. `TickClosed` follows the same `Open` holiday function as `Tick`. A holiday counts as open, so the job stays idle.
+2. They must also be urgent and fetched within 6 hours. A post is listed only if it holds today's slot or slots are left today. So a full cap lists no new posts.
+3. Fewest retries go first, then newest `fetched_at`. An outage cannot burn one post's retries in minutes.
+4. Each one goes through `Enrich`, so the cap applies. The job stops at the first error.
+5. `TickClosed` follows the same `Open` holiday function as `Tick`. A holiday counts as open, so the job stays idle.
 
 Rules:
 
@@ -84,13 +86,12 @@ Rules:
 | Workers | 5, `workers` | Same as the source pipeline. |
 | Queue | 100, `Queue` | A full queue drops to the catch-up job. |
 | Urgency threshold | 0.8, `urgencyThreshold` | Same as the article and tag checks. |
-| Peak calls per UTC day | 200, `peakCap` | About a dollar a day at peak prices. |
+| Peak slots per UTC day | 200, `peakCap` | About a dollar a day at peak prices. |
 | Urgency age limit | 6 hours since `fetched_at`, `urgencyMaxAge` | Longer than the longest closed window. |
-| Peak catch-up | 20 a minute, 5-minute gap, newest first | Same batch and gap as the off-peak job. |
+| Peak catch-up | 20 a minute, 5-minute gap, fewest retries then newest first | Same batch and gap as the off-peak job. |
 | Max retries | 10, `maxRetries` | Your pick. |
 
 ## Open questions
 
-- Once the cap is reached, the peak catch-up keeps re-scoring urgent posts with Jev each minute. It does not call DeepSeek.
 - A live worker and the peak catch-up can both call DeepSeek for one post if a live enrich takes over 5 minutes.
 - The add-on may want the urgency score on posts. Add it to the post and its snapshot when it does.
