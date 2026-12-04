@@ -14,7 +14,7 @@ Step 1 asks Jev whether each raw post is an article before enrich sees it. Listi
 - [discovered.go](../../internal/core/service/source/discovered.go): discovered links run the same check after their fetch.
 - [resync.go](../../internal/core/service/source/resync.go): an admin resync runs the check again.
 - [retry.go](../../internal/core/service/source/retry.go): `retryPending` rechecks pending posts every minute.
-- [raw_post.go](../../internal/adapter/postgres/raw_post.go): `HasDuplicate`, `ListPending`, `SetStatus` and `SaveStatus`.
+- [raw_post.go](../../internal/adapter/postgres/raw_post.go): `FindDuplicate`, `ListPending`, `SetStatus` and `SaveStatus`.
 
 ## Design
 
@@ -23,7 +23,7 @@ Step 1 asks Jev whether each raw post is an article before enrich sees it. Listi
 **Flow**
 
 1. Step 1 claims a raw post as `pending`, then fetches, extracts and saves its content.
-2. A raw post from the last 7 days within simhash distance 3 makes it `duplicate`.
+2. A raw post from the last 7 days within simhash distance 3 makes it `duplicate`. It keeps a pointer to its original in `raw_posts.duplicate_of`, see [events](events.md).
 3. A resync with override accepts the post without asking Jev. Only a rejected post can be resynced this way.
 4. Without a Jev key the check is off. Every post that is not a duplicate is accepted. Discovered ingest and search discovery are off too.
 5. Otherwise Jev gets the `article` question on the title and the first 60,000 characters of markdown.
@@ -49,6 +49,15 @@ Step 1 asks Jev whether each raw post is an article before enrich sees it. Listi
 2. It stops the batch while Jev is unavailable, so an outage costs one call a tick.
 3. A post Jev fails on is skipped and stays `pending`, so it cannot block the posts behind it.
 
+Duplicates:
+
+- The status stays next to `duplicate_of`. Every worker, the retry job and the admin filter read the status, and a duplicate needs a final state that is neither accepted nor rejected.
+- `duplicate_of` can be empty while the status is `duplicate`. That covers rows from before events, and rows whose original was deleted.
+- No constraint ties the two. The old api's resync sets a duplicate back to `pending` without clearing the pointer.
+- A duplicate is never enriched and never becomes a post. It is served with the post its original became.
+- `SaveStatus` writes the status, the urgency and the pointer together.
+- The `duplicate_check` step output carries `duplicateOf`.
+
 Rules:
 
 - An error never rejects a post. It leaves the post `pending`.
@@ -57,7 +66,7 @@ Rules:
 
 ## Schema changes
 
-`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. [006_urgency.sql](../../internal/migrations/006_urgency.sql) adds `raw_posts.urgency`. `posts` has no status column.
+`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. [006_urgency.sql](../../internal/migrations/006_urgency.sql) adds `raw_posts.urgency`. [008_events.sql](../../internal/migrations/008_events.sql) adds `raw_posts.duplicate_of`. `posts` has no status column.
 
 ## Defaults
 

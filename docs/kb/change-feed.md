@@ -5,12 +5,13 @@
 
 ## Summary
 
-Every write to a post, entity, post-entity link, source or tag becomes an append-only change with a snapshot. `GET /changes` serves them in commit order. Consumers replay the feed to build and follow their own copy. See [the design](../superpowers/specs/2026-11-25-change-feed-design.md).
+Every write to a post, entity, post-entity link, source, tag, event, event membership or duplicate becomes an append-only change with a snapshot. `GET /changes` serves them in commit order. Consumers replay the feed to build and follow their own copy. See [the design](../superpowers/specs/2026-11-25-change-feed-design.md).
 
 ## Current state
 
 - [005_changes.sql](../../internal/migrations/005_changes.sql): the tables, the snapshot functions and the commit trigger.
-- [change.go](../../internal/adapter/postgres/change.go): `ListChanges`, `Reconcile`, and the `record` and `recordRemoved` helpers.
+- [change.go](../../internal/adapter/postgres/change.go): `ListChanges`, `Reconcile`, and the `record`, `recordRemoved` and `recordDuplicate` helpers.
+- `ListChanges` orders by the numeric position. It once sorted the position as text, so a cursor skipped changes.
 - [changes/route.go](../../internal/core/service/changes/route.go): the public `GET /changes`.
 - [change.go](../../internal/core/domain/change.go): the kinds, the ops and the `Change` type.
 - [main.go](../../cmd/main.go): runs `Reconcile` once at start, before the workers.
@@ -36,17 +37,25 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 | `post_entity` | post id and entity id joined by a colon | `postId`, `entityId`, `entityKey`, `relevance`, `sentiment`, `createdAt` |
 | `source` | source id | `id`, `url`, `domainId`, `domainUrl`, `enabled`, `createdAt`, `trusted`, `status`, `origin` |
 | `tag` | tag key | `key`, `status`, `enabled`, `aliases`, `createdAt` |
+| `event` | event id | `id`, `entityId`, `entityKey`, `action`, `startedAt`, `createdAt`, `updatedAt` |
+| `event_post` | event id and post id joined by a colon | `eventId`, `postId`, `createdAt` |
+| `duplicate` | raw post id | `id`, `postId`, `url`, `sourceId`, `domainUrl`, `fetchedAt`, `source` |
 
 - A `post_entity` snapshot carries the link's `relevance` and `sentiment`. NULL means no score. That covers links made before [007_relevance.sql](../../internal/migrations/007_relevance.sql) and links the old api writes during a deploy. It also covers scores the model leaves out. They never change, so a link gets no `updated` change.
 - A post's `source` is `{ trusted, status, origin }` as it was when the post changed. `origin` is `discovered` when the source has a discovering post, otherwise `manual`.
 - A post snapshot has no content and no entities. Its `tags` holds every stored key, proposed ones too. Consumers show the keys whose latest tag change is enabled and active.
 - An entity snapshot has no terms and no focus. Its `tags` holds every linked tag key, proposed and disabled ones too. Consumers filter them by tag changes, and map a merged key through the tag's `mergedInto`.
 
-**Ops.** `created`, `updated` and `removed`. Only an entity, a tag and a post-entity link are ever removed.
+- An event snapshot has no counts, since counts would rewrite the event on every new post. Consumers count `event_post` and `duplicate` changes. A removed event adds `mergedInto`, the survivor's id.
+- A `duplicate` snapshot has the id of its raw post and `postId`, the post its original became. It reaches the feed only once that post exists. Saving the post records `duplicate created` for each duplicate that already points at it. A `duplicate` is created once and then updated. An `updated` follows a new original.
+- An event and its memberships are recorded in the transaction that saves the post, after `post created`. Events are created at that point, so `event created` comes before `event_post created`.
+- An event merge records the events as described in [events](events.md).
+
+**Ops.** `created`, `updated` and `removed`. Only an entity, a tag, a post-entity link, an event and an event membership are ever removed.
 
 **Snapshots.**
 
-- SQL functions build them: `post_change`, `entity_change`, `post_entity_change`, `source_change` and `tag_change`. `change_data` picks one by kind.
+- SQL functions build them: `post_change`, `entity_change`, `post_entity_change`, `source_change`, `tag_change`, `event_change`, `event_post_change` and `duplicate_change`. `change_data` picks one by kind.
 - A `created` or `updated` snapshot is built at commit. It holds the transaction's final state.
 - A `removed` snapshot is built when the removal is recorded, so it has the row's last state.
 - A merge records the removal before it moves anything. The snapshot keeps the old aliases.
@@ -75,10 +84,10 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 
 **Reconcile.** `Reconcile` backfills the history and covers the deploy window.
 
-1. It runs once at api start, in one transaction, before the workers.
-2. It records `created` for every source, tag, entity, post and link that has no change. Each kind goes in `created_at` order.
-3. It records `updated` for every source, entity and tag whose latest change differs from its current snapshot.
-4. It records `removed` for every link whose latest change is not `removed` and whose row is gone.
+1. It runs once at api start, in one transaction, before the workers and after the duplicate and event backfills.
+2. It records `created` for every source, tag, entity, post, link, event, event membership and duplicate that has no change. Each kind goes in `created_at` order.
+3. It records `updated` for every source, entity, tag, event and duplicate whose latest change differs from its current snapshot.
+4. It records `removed` for every link, event and event membership whose latest change is not `removed` and whose row is gone.
 5. It takes an advisory lock first. Two api instances starting together run it one after the other.
 
 **Consumers.**

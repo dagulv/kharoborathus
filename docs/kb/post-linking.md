@@ -5,16 +5,17 @@
 
 ## Summary
 
-Relations between two posts are meant to be rows in `discovery_related_posts`. The table exists, but nothing writes or reads it. Today other tables hold what the relations would say, and near duplicates are dropped in step 1.
+Relations between two posts are meant to be rows in `discovery_related_posts`. The table exists, but nothing writes or reads it. Other tables hold what the relations would say. Duplicates keep `raw_posts.duplicate_of` and events group posts, see [events](events.md).
 
 ## Current state
 
 - `discovery_related_posts` is in [001_init.sql](../../internal/migrations/001_init.sql). `DiscoveryRelatedPost` in [post.go](../../internal/core/domain/post.go) is unused.
-- Near duplicates are caught by a simhash check in step 1, see below. A duplicate never becomes a post, so no link is stored.
-- Posts about the same event share a row in `discovery_search_query_posts`. See [search-discovery](search-discovery.md).
+- Near duplicates are caught by a simhash check in step 1, see below. A duplicate never becomes a post. It keeps `raw_posts.duplicate_of`, so the `duplicate_of` relation below is built there and not in this table.
+- The `same_event` relation is built as events. `event_posts` holds the members, see [events](events.md).
+- Posts about the same event also share a row in `discovery_search_query_posts`. See [search-discovery](search-discovery.md).
 - A discovered post's origin is `raw_posts.discovery_post_id` and that row's `from_post_id`. See [discovered-ingest](discovered-ingest.md).
 - The feed groups nothing. Every post is listed flat.
-- Not built: writing any relation, and any feed use of them.
+- Not built: writing `discovered` or any other relation to this table.
 
 ## Design
 
@@ -23,9 +24,9 @@ Relations between two posts are meant to be rows in `discovery_related_posts`. T
 Built. Catches wire copies, for example a TT article republished on several sites.
 
 1. `SetSimhash` in [simhash.go](../../internal/core/service/source/simhash.go) computes a 64-bit simhash of the content before it is saved.
-2. `checkQuality` in [quality.go](../../internal/core/service/source/quality.go) calls `RawPostStore.HasDuplicate` in [raw_post.go](../../internal/adapter/postgres/raw_post.go) before Jev's article check.
-3. `HasDuplicate` looks for any earlier raw post within 7 days whose simhash differs by 3 bits or fewer.
-4. A match sets the raw post to `duplicate`. It is never enriched, so it never becomes a post.
+2. `checkQuality` in [quality.go](../../internal/core/service/source/quality.go) calls `RawPostStore.FindDuplicate` in [raw_post.go](../../internal/adapter/postgres/raw_post.go) before Jev's article check.
+3. `FindDuplicate` looks for the earliest raw post within 7 days whose simhash differs by 3 bits or fewer. A match that is a duplicate gives its original.
+4. A match sets the raw post to `duplicate` and stores the original in `duplicate_of`. It is never enriched, so it never becomes a post.
 
 Rules:
 
@@ -39,7 +40,7 @@ Rules:
 
 ### Relations
 
-Not built. The planned relations:
+Only `duplicate_of` and `same_event` have an equivalent, and not in this table. The planned relations:
 
 | Relation       | From       | To                                  | Metadata                                       |
 | -------------- | ---------- | ----------------------------------- | ---------------------------------------------- |
@@ -70,6 +71,5 @@ In [001_init.sql](../../internal/migrations/001_init.sql):
 
 ## Open questions
 
-- `duplicate_of` cannot be written while step 1 drops duplicates. Keep them as posts and hide them in the feed, or drop the relation?
-- `same_event` repeats what `discovery_search_query_posts` already holds. Is a copy in `discovery_related_posts` worth it?
+- Should `discovery_related_posts` be dropped or kept for `discovered`? Events and `duplicate_of` cover the other relations.
 - Entity spelling varies, like `Volvo Cars` and `Volvo Personvagnar`. Entity aliases and terms now resolve some of these. See [entities](entities.md).

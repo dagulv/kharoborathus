@@ -20,7 +20,7 @@ Searches the web with the Brave Search API for other sources on events found in 
 **Step 3: Discover.** Inside enrich's transaction, no extra LLM call.
 
 1. A post is trusted when its source is enabled and `active`. Trusted posts queue their outbound links in `discovery_posts` with no query id. See [link-extraction](link-extraction.md).
-2. Events are grounded: the entity must be in the article and in the query. At most 5 events per post are kept.
+2. Events here are mentions, see [events](events.md). They are grounded: the entity must be in the article and in the query. At most 5 events per post are kept.
 3. An event's entity must resolve to one of the post's linked entities, by key, then alias, then name or term. Otherwise the event is dropped and logged.
 4. Actions are normalized like tag keys and mapped through `tag_aliases`. Only active, enabled `quality` tags pass.
 5. `normalized_entity` is the key of that linked entity, like `volvo_cars`.
@@ -28,7 +28,8 @@ Searches the web with the Brave Search API for other sources on events found in 
 7. Otherwise a new query is inserted only when the post is trusted, not posted more than 7 days ago, the entity is `active` or focused, and the post links it relevantly. A relevant link has relevance 50 or more, or NULL. Joining an existing query, as in step 6, has no such gate. A `query` text conflict links to the existing row and is not searched again.
 8. A trusted post that links to a focused entity relevantly also queues a depth query, unless one for that entity was created within 7 days. Its action is `depth`, its text is the term the post names the entity by, and it links only to that post.
 9. Turning focus on in the admin also queues a depth query, from the entity's newest relevantly linked post.
-10. After commit, enrich sends new query ids with `Enqueue` and new `discovery_posts` ids with `EnqueueLink`. A full channel drops the id and logs it.
+10. Right after `Discover`, enrich's transaction runs `Join`, which puts the post in an event for each relevant mention. It sets `event_id` on the post's queries of that entity and action when it is empty. Aliased queries count too. Search budgets, windows and `discovery_search_query_posts` do not change.
+11. After commit, enrich sends new query ids with `Enqueue` and new `discovery_posts` ids with `EnqueueLink`. A full channel drops the id and logs it.
 
 An advisory lock per entity and action, held until commit, keeps two posts from creating the same query.
 
@@ -91,7 +92,8 @@ Results are read from `web.results` and `news.results` and deduplicated by URL. 
 In [001_init.sql](../../internal/migrations/001_init.sql):
 
 - `discovery_search_queries`: `id`, `normalized_entity`, `action`, `query`, `searched_at`, `result`, `created_at`.
-- `discovery_search_query_posts`: `query_id`, `post_id`. It links every post to the queries of its events.
+- `discovery_search_query_posts`: `query_id`, `post_id`. It links every post to the queries of its mentions.
+- `discovery_search_queries.event_id`: the event of the query's entity and action, set by `Join`. A folded event repoints its queries.
 - `discovery_posts`: queued URLs. See [discovered-ingest](discovered-ingest.md).
 - `tag_aliases`: read to map actions. The tag merge writes it.
 

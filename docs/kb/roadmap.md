@@ -1,7 +1,7 @@
 # Roadmap
 
 **Status:** idea
-**Related:** [index](index.md), [change-feed](change-feed.md), [post-linking](post-linking.md), [entities](entities.md), [trust-model](trust-model.md)
+**Related:** [index](index.md), [events](events.md), [change-feed](change-feed.md), [post-linking](post-linking.md), [entities](entities.md), [trust-model](trust-model.md)
 
 ## Summary
 
@@ -9,19 +9,19 @@ The market add-on's build order and the features to build after it, ranked by va
 
 ## Current state
 
-The add-on build order. It started in the 2026-11-26 project review. Duplicate linking and clustering moved to step 3 on 2026-12-02. Step 4 was built before it.
+The add-on build order. It started in the 2026-11-26 project review. Duplicate linking and clustering moved to step 3 on 2026-12-02. Step 4 was built before it. Step 3 is built too.
 
 | Step | What | Today |
 | --- | --- | --- |
 | 1 | Change feed, `fetchedAt`, source trust and origin, entity UUID | Built in PR 9, see [change-feed](change-feed.md). |
 | 2 | Latency for urgent posts | Built in PR 10, see `2026-12-02-urgent-enrich-design.md`. |
-| 3 | Copies and events | Designed in `2026-12-04-events-design.md`. Step 1 drops duplicates. |
+| 3 | Copies and events | Built, see [events](events.md). Duplicates keep `duplicate_of`. |
 | 4 | Relevance and sentiment per entity link | Built, see [entities](entities.md). Kharoborathus uses relevance too. |
 | 5 | Listed companies with identifiers | Not started. Needs a data source. |
 | 6 | Discovered links and event mentions in the API and feed | Not started. Event mentions are stored per search query. |
 | 7 | Multi-year history | Not started. Depth target open. |
 
-Step 3 keeps the source count and first report that dropping duplicates loses, and gives novelty, event pages and timelines a group to read. It uses step 4's relevance, so a passing mention never puts a post in an event.
+Step 3 is built as events and duplicates, not as `discovery_related_posts` links. Step 3 keeps the source count and first report that dropping duplicates loses, and gives novelty, event pages and timelines a group to read. It uses step 4's relevance, so a passing mention never puts a post in an event.
 
 ## Design
 
