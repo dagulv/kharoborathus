@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/lib/database"
 	"github.com/jackc/pgx/v5"
@@ -306,8 +307,35 @@ func (s *TagStore) MergeTag(ctx context.Context, from, to string) error {
 		return err
 	}
 
+	// A Join inserting an event of from now waits and then fails on the foreign key, instead of being cascaded away.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM tags WHERE key = $1 FOR UPDATE`, from); err != nil {
+		return fmt.Errorf("err lock tag %s: %w", from, err)
+	}
+
+	rows, err := tx.Query(ctx, `SELECT DISTINCT entity FROM events WHERE action IN ($1, $2)`, from, to)
+	if err != nil {
+		return fmt.Errorf("err list entities with events: %w", err)
+	}
+
+	entities, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("err collect entities with events: %w", err)
+	}
+
+	slices.Sort(entities)
+	actions := slices.Sorted(slices.Values([]string{from, to}))
+
+	// Waits out Joins still adding memberships the move must see. In Discover's lock order.
+	for _, entity := range entities {
+		for _, action := range actions {
+			if err := discovery.LockEvent(ctx, tx, entity, action); err != nil {
+				return err
+			}
+		}
+	}
+
 	// Moved before the delete, which would cascade to them.
-	rows, err := tx.Query(ctx, `UPDATE events SET action = $2, updated_at = now() WHERE action = $1 RETURNING id::text, entity`, from, to)
+	rows, err = tx.Query(ctx, `UPDATE events SET action = $2, updated_at = now() WHERE action = $1 RETURNING id::text, entity`, from, to)
 	if err != nil {
 		return fmt.Errorf("err move events: %w", err)
 	}
@@ -325,16 +353,15 @@ func (s *TagStore) MergeTag(ctx context.Context, from, to string) error {
 		return fmt.Errorf("err collect moved events: %w", err)
 	}
 
-	var eventIDs, entities []string
+	var eventIDs, moved []string
 	for _, e := range events {
 		eventIDs = append(eventIDs, e.id)
-		entities = append(entities, e.entity)
+		moved = append(moved, e.entity)
 	}
 
-	slices.Sort(entities)
+	slices.Sort(moved)
 
-	// Sorted like Discover locks events.
-	for _, entity := range slices.Compact(entities) {
+	for _, entity := range slices.Compact(moved) {
 		if err := foldEvents(ctx, tx, entity, to); err != nil {
 			return err
 		}

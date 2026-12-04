@@ -593,3 +593,83 @@ func TestMergeEntitiesFoldedEventNotUpdated(t *testing.T) {
 		t.Errorf("survivor changes = %+v, want created then updated", changes)
 	}
 }
+
+// mergeTagDuringJoin joins post in an open transaction, starts a tag merge once the join has
+// written, and commits the join once the merge waits on it.
+func (f *eventFixture) mergeTagDuringJoin(post domain.Post, m discovery.ResolvedMention, from, to string) {
+	f.t.Helper()
+	ctx := context.Background()
+
+	tx, err := f.db.Begin(ctx)
+	if err != nil {
+		f.t.Fatalf("err begin join: %v", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := f.store.Join(ctx, tx, post, true, []discovery.ResolvedMention{m}); err != nil {
+		f.t.Fatalf("err join: %v", err)
+	}
+
+	s := NewTagStore(f.db)
+	done := make(chan error, 1)
+	go func() { done <- s.MergeTag(ctx, from, to) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for f.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
+		if time.Now().After(deadline) {
+			f.t.Fatalf("merge never waited on the join")
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		f.t.Fatalf("err commit join: %v", err)
+	}
+
+	if err := <-done; err != nil {
+		f.t.Fatalf("err merge tag: %v", err)
+	}
+}
+
+func TestMergeTagWaitsForJoinMembership(t *testing.T) {
+	f := eventDB(t)
+	kept := f.one(f.join(f.at(0), true, volvoEarnings))
+	folded := f.one(f.join(f.at(2), true, volvoAcquisition))
+	p := f.at(3)
+
+	f.mergeTagDuringJoin(p, volvoAcquisition, "acquisition", "earnings")
+
+	if n := f.count(`SELECT count(*) FROM event_posts WHERE event_id = $1 AND post_id = $2`, kept, p.ID); n != 1 {
+		t.Errorf("concurrent post in kept event %d times, want 1", n)
+	}
+
+	one(t, changesOf(t, f.db, domain.ChangeEventPost, kept+":"+p.ID), "moved event_post")
+
+	if got := changesOf(t, f.db, domain.ChangeEventPost, folded+":"+p.ID); len(got) != 2 || got[1].Op != domain.OpRemoved {
+		t.Errorf("folded event_post changes = %+v, want created then removed", got)
+	}
+}
+
+func TestMergeTagWaitsForJoinEvent(t *testing.T) {
+	f := eventDB(t)
+	f.one(f.join(f.at(0), true, volvoEarnings))
+	p := f.at(0)
+
+	f.mergeTagDuringJoin(p, northAcquisition, "acquisition", "earnings")
+
+	created := f.one(f.events("northvolt"))
+
+	if n := f.count(`SELECT count(*) FROM events WHERE id = $1 AND action = 'earnings'`, created); n != 1 {
+		t.Errorf("concurrent event did not move to earnings")
+	}
+
+	if n := f.count(`SELECT count(*) FROM event_posts WHERE event_id = $1 AND post_id = $2`, created, p.ID); n != 1 {
+		t.Errorf("concurrent post in moved event %d times, want 1", n)
+	}
+
+	changes := changesOf(t, f.db, domain.ChangeEvent, created)
+	if len(changes) != 2 || changes[1].Op != domain.OpUpdated {
+		t.Errorf("concurrent event changes = %+v, want created then updated", changes)
+	}
+}
