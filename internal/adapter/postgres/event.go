@@ -203,3 +203,28 @@ func foldEvent(ctx context.Context, tx pgx.Tx, id, keptID string) error {
 
 	return record(ctx, tx, domain.ChangeEvent, domain.OpUpdated, keptID)
 }
+
+// recordMoved runs after the fold, so an event folded away records only its removal.
+func recordMoved(ctx context.Context, tx pgx.Tx, ids []string) error {
+	rows, err := tx.Query(ctx, `SELECT id::text FROM events WHERE id = ANY($1::uuid[])`, ids)
+	if err != nil {
+		return fmt.Errorf("err list moved events: %w", err)
+	}
+
+	kept, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("err collect moved events: %w", err)
+	}
+
+	for _, id := range ids {
+		if !slices.Contains(kept, id) {
+			continue
+		}
+
+		if err := record(ctx, tx, domain.ChangeEvent, domain.OpUpdated, id); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}

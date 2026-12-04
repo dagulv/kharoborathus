@@ -573,3 +573,23 @@ func TestFoldRepointsQueries(t *testing.T) {
 		t.Errorf("query does not point at the kept event %s", kept)
 	}
 }
+
+func TestMergeEntitiesFoldedEventNotUpdated(t *testing.T) {
+	f := eventDB(t)
+	f.one(f.join(f.at(0), true, volvoAcquisition))
+	folded := f.one(f.join(f.at(3), true, northAcquisition))
+	survivor := f.one(f.join(f.at(20), true, northAcquisition))
+
+	f.mergeEntities("northvolt", "volvo_cars")
+
+	for _, c := range changesOf(t, f.db, domain.ChangeEvent, folded) {
+		if c.Op == domain.OpUpdated || len(c.Data) == 0 || string(c.Data) == "null" {
+			t.Errorf("folded event change = %+v, want no updated and no null data", c)
+		}
+	}
+
+	changes := changesOf(t, f.db, domain.ChangeEvent, survivor)
+	if len(changes) != 2 || changes[1].Op != domain.OpUpdated {
+		t.Errorf("survivor changes = %+v, want created then updated", changes)
+	}
+}

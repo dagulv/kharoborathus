@@ -325,12 +325,9 @@ func (s *TagStore) MergeTag(ctx context.Context, from, to string) error {
 		return fmt.Errorf("err collect moved events: %w", err)
 	}
 
-	var entities []string
+	var eventIDs, entities []string
 	for _, e := range events {
-		if err := record(ctx, tx, domain.ChangeEvent, domain.OpUpdated, e.id); err != nil {
-			return err
-		}
-
+		eventIDs = append(eventIDs, e.id)
 		entities = append(entities, e.entity)
 	}
 
@@ -341,6 +338,10 @@ func (s *TagStore) MergeTag(ctx context.Context, from, to string) error {
 		if err := foldEvents(ctx, tx, entity, to); err != nil {
 			return err
 		}
+	}
+
+	if err := recordMoved(ctx, tx, eventIDs); err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM tags WHERE key = $1`, from); err != nil {

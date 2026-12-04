@@ -829,12 +829,9 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 		return fmt.Errorf("err collect moved events: %w", err)
 	}
 
-	var actions []string
+	var eventIDs, actions []string
 	for _, e := range events {
-		if err := record(ctx, tx, domain.ChangeEvent, domain.OpUpdated, e.id); err != nil {
-			return err
-		}
-
+		eventIDs = append(eventIDs, e.id)
 		actions = append(actions, e.action)
 	}
 
@@ -845,6 +842,10 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 		if err := foldEvents(ctx, tx, to, action); err != nil {
 			return err
 		}
+	}
+
+	if err := recordMoved(ctx, tx, eventIDs); err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM entities WHERE key = $1`, from); err != nil {
