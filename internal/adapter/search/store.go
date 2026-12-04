@@ -11,6 +11,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var relevantLink = RelevantLink(domain.RelevantThreshold)
+
+// RelevantLink is a post_entities condition aliased pe; unscored legacy links count.
+func RelevantLink(threshold int) string {
+	return fmt.Sprintf("(pe.relevance IS NULL OR pe.relevance >= %d)", threshold)
+}
+
 type Store struct {
 	db *database.Database
 }
@@ -69,7 +76,7 @@ func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int) ([]st
 		ORDER BY q.searched_at IS NULL,
 			q.action = 'depth',
 			COALESCE(e.focus, false) DESC,
-			(SELECT count(*) FROM post_entities pe WHERE pe.entity = q.normalized_entity AND `+database.RelevantLink(domain.RelevantThreshold)+` AND pe.created_at > now() - interval '30 days') DESC,
+			(SELECT count(*) FROM post_entities pe WHERE pe.entity = q.normalized_entity AND `+relevantLink+` AND pe.created_at > now() - interval '30 days') DESC,
 			q.created_at DESC
 		LIMIT $2
 		`, windowDays, limit)

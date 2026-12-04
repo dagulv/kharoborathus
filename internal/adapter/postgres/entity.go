@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-var relevantLink = database.RelevantLink(domain.RelevantThreshold)
+var relevantLink = discovery.RelevantLink(domain.RelevantThreshold)
 
 const (
 	maxEntities          = 5

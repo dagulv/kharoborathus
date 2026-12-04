@@ -101,7 +101,7 @@ var postsQuery = `
 		SELECT COALESCE(array_agg(pe.entity ORDER BY pe.entity), '{}') AS keys
 		FROM post_entities pe
 		JOIN entities e ON e.key = pe.entity
-		WHERE pe.post_id = p.id AND e.enabled AND e.status = 'active' AND ` + database.RelevantLink(domain.RelevantThreshold) + `
+		WHERE pe.post_id = p.id AND e.enabled AND e.status = 'active' AND ` + relevantLink + `
 	) ev`
 
 // Lists leave the article out. Only a single post carries it.
