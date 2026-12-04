@@ -28,6 +28,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/core/service/changes"
 	"github.com/dagulv/kharoborathus/internal/core/service/enrich"
 	"github.com/dagulv/kharoborathus/internal/core/service/entities"
+	"github.com/dagulv/kharoborathus/internal/core/service/events"
 	"github.com/dagulv/kharoborathus/internal/core/service/posts"
 	"github.com/dagulv/kharoborathus/internal/core/service/source"
 	"github.com/dagulv/kharoborathus/internal/lib/config"
@@ -210,6 +211,7 @@ func app(ctx context.Context) (err error) {
 	changes.Routes(mux, &changeStore, l.WithGroup("changes"))
 	categories.Routes(mux, &categoryStore, l.WithGroup("categories"))
 	entities.Routes(mux, &entityStore, l.WithGroup("entities"))
+	events.Routes(mux, &eventStore, l.WithGroup("events"))
 
 	// The port is public, so every admin route but login sits behind the session cookie.
 	protected := http.NewServeMux()

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/lib/database"
 	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
+	"github.com/dagulv/kharoborathus/internal/lib/query"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -61,7 +63,13 @@ func eventDB(t *testing.T) *eventFixture {
 func (f *eventFixture) post(postedAt *time.Time, fetchedAt time.Time) domain.Post {
 	f.t.Helper()
 
-	p := domain.Post{SourceID: f.sourceID, DomainID: f.domainID, URL: "https://e.example/" + dbtest.RandomHex(f.t), PostedAt: postedAt, FetchedAt: fetchedAt}
+	return f.postFrom(f.sourceID, postedAt, fetchedAt)
+}
+
+func (f *eventFixture) postFrom(sourceID string, postedAt *time.Time, fetchedAt time.Time) domain.Post {
+	f.t.Helper()
+
+	p := domain.Post{SourceID: sourceID, DomainID: f.domainID, URL: "https://e.example/" + dbtest.RandomHex(f.t), PostedAt: postedAt, FetchedAt: fetchedAt}
 
 	if err := f.db.QueryRow(context.Background(), `
 		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, posted_at, fetched_at)
@@ -671,5 +679,279 @@ func TestMergeTagWaitsForJoinEvent(t *testing.T) {
 	changes := changesOf(t, f.db, domain.ChangeEvent, created)
 	if len(changes) != 2 || changes[1].Op != domain.OpUpdated {
 		t.Errorf("concurrent event changes = %+v, want created then updated", changes)
+	}
+}
+
+func (f *eventFixture) source(enabled bool) string {
+	f.t.Helper()
+
+	var id string
+	if err := f.db.QueryRow(context.Background(), `INSERT INTO sources (domain_id, adapter, url, enabled) VALUES ($1, 'rss', $2, $3) RETURNING id`,
+		f.domainID, "https://e.example/"+dbtest.RandomHex(f.t), enabled).Scan(&id); err != nil {
+		f.t.Fatalf("err insert source: %v", err)
+	}
+
+	return id
+}
+
+// duplicate stores a raw post that repeats the raw post of, creating that one if needed.
+func (f *eventFixture) duplicate(of domain.Post, sourceID string, fetchedAt time.Time) domain.EventDuplicate {
+	f.t.Helper()
+	ctx := context.Background()
+
+	var original string
+	if err := f.db.QueryRow(ctx, `
+		INSERT INTO raw_posts (source_id, url, lang, domain_id, raw_content, content, status, fetched_at)
+		VALUES ($1, $2, 'sv', $3, '', '{}', 'accepted', $4)
+		ON CONFLICT (url) DO UPDATE SET status = raw_posts.status
+		RETURNING id
+		`, of.SourceID, of.URL, f.domainID, of.FetchedAt).Scan(&original); err != nil {
+		f.t.Fatalf("err insert original: %v", err)
+	}
+
+	d := domain.EventDuplicate{PostID: of.ID, URL: "https://e.example/" + dbtest.RandomHex(f.t), SourceID: sourceID, DomainURL: "https://e.example", FetchedAt: fetchedAt}
+	if err := f.db.QueryRow(ctx, `
+		INSERT INTO raw_posts (source_id, url, lang, domain_id, raw_content, content, status, fetched_at, duplicate_of)
+		VALUES ($1, $2, 'sv', $3, '', '{}', 'duplicate', $4, $5)
+		RETURNING id
+		`, d.SourceID, d.URL, f.domainID, d.FetchedAt, original).Scan(&d.ID); err != nil {
+		f.t.Fatalf("err insert duplicate: %v", err)
+	}
+
+	return d
+}
+
+func (f *eventFixture) link(postID, entity string, sentiment *float64) {
+	f.t.Helper()
+
+	if _, err := f.db.Exec(context.Background(), `INSERT INTO post_entities (post_id, entity, relevance, sentiment) VALUES ($1, $2, 80, $3)`, postID, entity, sentiment); err != nil {
+		f.t.Fatalf("err link %s: %v", entity, err)
+	}
+}
+
+func (f *eventFixture) get(id string) domain.EventDetail {
+	f.t.Helper()
+
+	e, err := f.store.GetPublic(context.Background(), id)
+	if err != nil {
+		f.t.Fatalf("err get event %s: %v", id, err)
+	}
+
+	return e
+}
+
+func (f *eventFixture) list(filter domain.EventFilter) []string {
+	f.t.Helper()
+
+	events, err := f.store.ListPublic(context.Background(), filter)
+	if err != nil {
+		f.t.Fatalf("err list events: %v", err)
+	}
+
+	ids := []string{}
+	for _, e := range events {
+		ids = append(ids, e.ID)
+	}
+
+	return ids
+}
+
+func TestEventCounts(t *testing.T) {
+	f := eventDB(t)
+	s2 := f.source(false)
+	s3 := f.source(true)
+
+	p1 := f.at(0)
+	p2 := f.postFrom(s2, new(day(1)), day(1))
+	id := f.one(f.join(p1, true, volvoAcquisition))
+	f.join(p2, false, volvoAcquisition)
+
+	f.duplicate(p1, s3, day(2))
+	f.duplicate(p2, f.sourceID, day(2))
+
+	other := f.at(0)
+	f.duplicate(other, s3, day(2))
+
+	got := f.get(id).Event
+	if got.PostCount != 2 || got.DuplicateCount != 2 || got.SourceCount != 3 || got.TrustedSourceCount != 2 {
+		t.Errorf("counts %+v", got)
+	}
+
+	if got.ID != id || got.Entity != "volvo_cars" || got.Action != "acquisition" || got.EntityID == "" || !got.StartedAt.Equal(day(0)) {
+		t.Errorf("event %+v", got)
+	}
+
+	execAll(t, f.db, `UPDATE sources SET status = 'flagged' WHERE id = '`+s3+`'`)
+
+	events, err := f.store.ListPublic(context.Background(), domain.EventFilter{})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("list %v, %v", events, err)
+	}
+
+	if e := events[0]; e.PostCount != 2 || e.DuplicateCount != 2 || e.SourceCount != 3 || e.TrustedSourceCount != 1 {
+		t.Errorf("list counts after flagging %+v", e)
+	}
+}
+
+func TestEventFirstReport(t *testing.T) {
+	f := eventDB(t)
+	s3 := f.source(true)
+
+	p1 := f.post(new(day(0)), day(1))
+	p2 := f.at(0)
+	id := f.one(f.join(p1, true, volvoAcquisition))
+	f.join(p2, true, volvoAcquisition)
+
+	want := domain.EventReport{URL: p2.URL, SourceID: f.sourceID, DomainURL: "https://e.example", FetchedAt: day(0)}
+	if got := f.firstReport(id); got != want {
+		t.Errorf("first report %+v, want %+v", got, want)
+	}
+
+	d := f.duplicate(p1, s3, day(-1))
+
+	want = domain.EventReport{URL: d.URL, SourceID: s3, DomainURL: "https://e.example", FetchedAt: day(-1), Duplicate: true}
+	if got := f.firstReport(id); got != want {
+		t.Errorf("first report %+v, want %+v", got, want)
+	}
+}
+
+func (f *eventFixture) firstReport(id string) domain.EventReport {
+	f.t.Helper()
+
+	r := f.get(id).FirstReport
+	r.FetchedAt = r.FetchedAt.UTC()
+
+	return r
+}
+
+func TestEventSentiment(t *testing.T) {
+	f := eventDB(t)
+
+	p1, p2 := f.at(0), f.at(1)
+	id := f.one(f.join(p1, true, volvoAcquisition))
+	f.join(p2, true, volvoAcquisition)
+	f.link(p1.ID, "volvo_cars", new(0.5))
+	f.link(p2.ID, "volvo_cars", new(-0.1))
+	f.link(p1.ID, "northvolt", new(1.0))
+	f.duplicate(p1, f.sourceID, day(2))
+
+	got := f.get(id).Sentiment
+	if got == nil || *got < 0.2-1e-6 || *got > 0.2+1e-6 {
+		t.Errorf("sentiment %v, want 0.2", got)
+	}
+
+	p3 := f.at(0)
+	unscored := f.one(f.join(p3, true, volvoEarnings))
+	f.link(p3.ID, "volvo_cars", nil)
+
+	if got := f.get(unscored).Sentiment; got != nil {
+		t.Errorf("unscored sentiment %v, want nil", *got)
+	}
+}
+
+func TestEventEarliestAt(t *testing.T) {
+	f := eventDB(t)
+
+	id := f.one(f.join(f.at(0), true, volvoAcquisition))
+	f.join(f.post(new(day(-3)), day(2)), true, volvoAcquisition)
+	f.join(f.post(new(day(5)), day(1)), true, volvoAcquisition)
+
+	got := f.get(id)
+	if !got.StartedAt.Equal(day(0)) || !got.EarliestAt.Equal(day(-3)) || !got.LatestAt.Equal(day(1)) {
+		t.Errorf("startedAt %v, earliestAt %v, latestAt %v", got.StartedAt, got.EarliestAt, got.LatestAt)
+	}
+}
+
+func TestListEventsFilters(t *testing.T) {
+	f := eventDB(t)
+	execAll(t, f.db, `INSERT INTO entities (key, name, kind, status) VALUES ('ericsson', 'Ericsson', 'company', 'active')`)
+
+	volvoAcq := f.one(f.join(f.at(0), true, volvoAcquisition))
+	volvoEarn := f.one(f.join(f.at(1), true, volvoEarnings))
+	ericssonAcq := f.one(f.join(f.at(2), true, discovery.ResolvedMention{Entity: "ericsson", Action: "acquisition", Relevant: true}))
+	f.one(f.join(f.at(3), true, northAcquisition))
+
+	cases := map[string]struct {
+		filter domain.EventFilter
+		want   []string
+	}{
+		"all":     {domain.EventFilter{}, []string{ericssonAcq, volvoEarn, volvoAcq}},
+		"entity":  {domain.EventFilter{Entity: "volvo_cars"}, []string{volvoEarn, volvoAcq}},
+		"action":  {domain.EventFilter{Action: "acquisition"}, []string{ericssonAcq, volvoAcq}},
+		"both":    {domain.EventFilter{Entity: "volvo_cars", Action: "earnings"}, []string{volvoEarn}},
+		"after":   {domain.EventFilter{After: ericssonAcq}, []string{volvoEarn, volvoAcq}},
+		"limit":   {domain.EventFilter{Filter: query.Filter{Limit: "1"}, After: volvoEarn}, []string{volvoAcq}},
+		"hidden":  {domain.EventFilter{Entity: "northvolt"}, []string{}},
+		"unknown": {domain.EventFilter{Entity: "nope"}, []string{}},
+	}
+
+	for name, c := range cases {
+		if got := f.list(c.filter); !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %v, want %v", name, got, c.want)
+		}
+	}
+
+	for _, after := range []string{"abc", "00000000-0000-0000-0000-000000000000"} {
+		if _, err := f.store.ListPublic(context.Background(), domain.EventFilter{After: after}); !errors.Is(err, domain.ErrInvalidFilter) {
+			t.Errorf("after %q: err %v", after, err)
+		}
+	}
+}
+
+func TestGetEventHidden(t *testing.T) {
+	f := eventDB(t)
+
+	off := f.one(f.join(f.at(0), true, volvoAcquisition))
+	removed := f.one(f.join(f.at(0), true, volvoEarnings))
+	f.get(off)
+
+	execAll(t, f.db,
+		`UPDATE entities SET enabled = false WHERE key = 'volvo_cars'`,
+		`DELETE FROM events WHERE id = '`+removed+`'`,
+	)
+
+	for _, id := range []string{off, removed, "abc"} {
+		if _, err := f.store.GetPublic(context.Background(), id); !errors.Is(err, pgx.ErrNoRows) {
+			t.Errorf("%s: err %v", id, err)
+		}
+	}
+}
+
+func TestGetEventLists(t *testing.T) {
+	f := eventDB(t)
+	s3 := f.source(true)
+
+	p1, p2 := f.at(0), f.at(1)
+	id := f.one(f.join(p1, true, volvoAcquisition))
+	f.join(p2, true, volvoAcquisition)
+	d := f.duplicate(p1, s3, day(2))
+	d.Source = domain.PostSource{Trusted: true, Status: "active", Origin: domain.OriginManual}
+
+	outside := f.at(0)
+	f.duplicate(outside, s3, day(2))
+
+	got := f.get(id)
+
+	if len(got.Posts) != 2 || got.Posts[0].ID != p2.ID || got.Posts[1].ID != p1.ID {
+		t.Fatalf("posts %+v", got.Posts)
+	}
+
+	for _, p := range got.Posts {
+		if p.Content != "" || p.Title != "t" || !slices.Equal(p.Events, []string{id}) {
+			t.Errorf("post %+v", p)
+		}
+	}
+
+	if len(got.Duplicates) == 1 {
+		got.Duplicates[0].FetchedAt = got.Duplicates[0].FetchedAt.UTC()
+	}
+
+	if len(got.Duplicates) != 1 || got.Duplicates[0] != d {
+		t.Errorf("duplicates %+v, want %+v", got.Duplicates, d)
+	}
+
+	empty := f.get(f.one(f.join(f.at(0), true, volvoEarnings)))
+	if empty.Duplicates == nil || len(empty.Duplicates) != 0 {
+		t.Errorf("no duplicates %v", empty.Duplicates)
 	}
 }

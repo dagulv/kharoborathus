@@ -228,3 +228,161 @@ func recordMoved(ctx context.Context, tx pgx.Tx, ids []string) error {
 
 	return nil
 }
+
+// Each post of the event ev, and each duplicate of one. Only posts have a time t.
+const eventReports = `
+	SELECT p.url, p.source_id, p.domain_id, p.fetched_at, false AS duplicate,
+		CASE WHEN p.posted_at IS NULL OR p.posted_at > p.fetched_at THEN p.fetched_at ELSE p.posted_at END AS t
+	FROM event_posts ep
+	JOIN posts p ON p.id = ep.post_id
+	WHERE ep.event_id = ev.id
+	UNION ALL
+	SELECT d.url, d.source_id, d.domain_id, d.fetched_at, true, NULL
+	FROM event_posts ep
+	JOIN posts p ON p.id = ep.post_id
+	JOIN raw_posts o ON o.url = p.url
+	JOIN raw_posts d ON d.duplicate_of = o.id
+	WHERE ep.event_id = ev.id`
+
+// Every public event, to be narrowed with AND.
+const publicEventQuery = `
+	SELECT ev.id, e.id, ev.entity, ev.action, ev.started_at, c.earliest_at, c.latest_at,
+		c.post_count, c.duplicate_count, c.source_count, c.trusted_source_count,
+		fr.url, fr.source_id, fd.base_url, fr.fetched_at, fr.duplicate,
+		(
+			SELECT avg(pe.sentiment) FROM event_posts ep
+			JOIN post_entities pe ON pe.post_id = ep.post_id AND pe.entity = ev.entity
+			WHERE ep.event_id = ev.id
+		)
+	FROM events ev
+	JOIN entities e ON e.key = ev.entity
+	CROSS JOIN LATERAL (
+		SELECT min(r.t) AS earliest_at, max(r.t) AS latest_at,
+			count(*) FILTER (WHERE NOT r.duplicate) AS post_count,
+			count(*) FILTER (WHERE r.duplicate) AS duplicate_count,
+			count(DISTINCT r.source_id) AS source_count,
+			count(DISTINCT r.source_id) FILTER (WHERE s.enabled AND s.status = 'active') AS trusted_source_count
+		FROM (` + eventReports + `) r
+		JOIN sources s ON s.id = r.source_id
+	) c
+	CROSS JOIN LATERAL (
+		SELECT * FROM (` + eventReports + `) r
+		ORDER BY r.fetched_at, r.duplicate, r.url
+		LIMIT 1
+	) fr
+	JOIN domains fd ON fd.id = fr.domain_id
+	WHERE ` + publicEvent
+
+func scanEvent(row pgx.Row) (e domain.Event, err error) {
+	err = row.Scan(&e.ID, &e.EntityID, &e.Entity, &e.Action, &e.StartedAt, &e.EarliestAt, &e.LatestAt,
+		&e.PostCount, &e.DuplicateCount, &e.SourceCount, &e.TrustedSourceCount,
+		&e.FirstReport.URL, &e.FirstReport.SourceID, &e.FirstReport.DomainURL, &e.FirstReport.FetchedAt, &e.FirstReport.Duplicate,
+		&e.Sentiment)
+
+	return
+}
+
+func (s *EventStore) ListPublic(ctx context.Context, f domain.EventFilter) ([]domain.Event, error) {
+	args := []any{f.Entity, f.Action, f.GetLimit()}
+	after := ""
+
+	if f.After != "" {
+		if err := s.checkCursor(ctx, f.After); err != nil {
+			return nil, err
+		}
+
+		args = append(args, f.After)
+		after = `AND (ev.started_at, ev.id) < (SELECT started_at, id FROM events WHERE id = $4)`
+	}
+
+	rows, err := s.db.Query(ctx, publicEventQuery+`
+		AND ($1 = '' OR ev.entity = $1)
+		AND ($2 = '' OR ev.action = $2)
+		`+after+`
+		ORDER BY ev.started_at DESC, ev.id DESC
+		LIMIT $3
+		`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("err query public events: %w", err)
+	}
+
+	events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Event, error) { return scanEvent(row) })
+	if err != nil {
+		return nil, fmt.Errorf("err scan public events: %w", err)
+	}
+
+	return events, nil
+}
+
+// A cursor that names no event would silently return an empty page.
+func (s *EventStore) checkCursor(ctx context.Context, after string) error {
+	var exists bool
+
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE id = $1)`, after).Scan(&exists)
+	if isInvalidText(err) {
+		return fmt.Errorf("after %q is not an event id: %w", after, domain.ErrInvalidFilter)
+	}
+
+	if err != nil {
+		return fmt.Errorf("err check event cursor: %w", err)
+	}
+
+	if !exists {
+		return fmt.Errorf("after %q names no event: %w", after, domain.ErrInvalidFilter)
+	}
+
+	return nil
+}
+
+// One snapshot, so the counts match the lists. A malformed, unknown, removed or hidden id is no rows.
+func (s *EventStore) GetPublic(ctx context.Context, id string) (d domain.EventDetail, err error) {
+	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) (err error) {
+		d.Event, err = scanEvent(tx.QueryRow(ctx, publicEventQuery+` AND ev.id = $1`, id))
+		if isInvalidText(err) {
+			err = pgx.ErrNoRows
+		}
+
+		if err != nil {
+			return fmt.Errorf("err get event: %w", err)
+		}
+
+		rows, err := tx.Query(ctx, listPostsQuery+` WHERE `+eventFilter(1)+` ORDER BY `+feedOrder, id)
+		if err != nil {
+			return fmt.Errorf("err query event posts: %w", err)
+		}
+
+		d.Posts, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Post, error) { return scanPost(row) })
+		if err != nil {
+			return fmt.Errorf("err scan event posts: %w", err)
+		}
+
+		rows, err = tx.Query(ctx, `
+			SELECT d.id, p.id, d.url, d.source_id, dd.base_url, d.fetched_at, source_trust(d.source_id)
+			FROM event_posts ep
+			JOIN posts p ON p.id = ep.post_id
+			JOIN raw_posts o ON o.url = p.url
+			JOIN raw_posts d ON d.duplicate_of = o.id
+			JOIN domains dd ON dd.id = d.domain_id
+			WHERE ep.event_id = $1
+			ORDER BY d.fetched_at, d.id
+			`, id)
+		if err != nil {
+			return fmt.Errorf("err query event duplicates: %w", err)
+		}
+
+		d.Duplicates, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (dup domain.EventDuplicate, err error) {
+			err = row.Scan(&dup.ID, &dup.PostID, &dup.URL, &dup.SourceID, &dup.DomainURL, &dup.FetchedAt, &dup.Source)
+			return
+		})
+		if err != nil {
+			return fmt.Errorf("err scan event duplicates: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return d, fmt.Errorf("err get public event %s: %w", id, err)
+	}
+
+	return d, nil
+}
