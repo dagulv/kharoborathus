@@ -159,6 +159,74 @@ func TestSavePostRecordsWaitingDuplicates(t *testing.T) {
 	one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "after overwrite")
 }
 
+// Enrich saves o's post while o's duplicate is marked, so each transaction misses the other's write
+// unless one waits for the other.
+func TestSavePostRecordsConcurrentDuplicate(t *testing.T) {
+	db, raws, base := rawPostDB(t)
+	ctx := context.Background()
+	s := NewPostStore(db)
+
+	o := create(t, raws, base, "https://a.example/o", 1)
+	d := create(t, raws, base, "https://a.example/d", 1)
+
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+
+	post, _, err := s.SavePost(ctx, tx, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: o.URL, Lang: "sv", Title: "t", ShortContent: "s", Content: "c"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- raws.SaveStatus(ctx, d.ID, domain.StatusDuplicate, nil, &o.ID) }()
+
+	waiting := func() bool {
+		var n int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+
+		return n > 0
+	}
+
+	// SaveStatus either waits on the open save or, unserialized, finishes first.
+	var saveErr error
+	finished := false
+	deadline := time.Now().Add(5 * time.Second)
+
+	for !finished && !waiting() {
+		if time.Now().After(deadline) {
+			t.Fatal("SaveStatus neither finished nor waited")
+		}
+
+		select {
+		case saveErr = <-done:
+			finished = true
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if !finished {
+		saveErr = <-done
+	}
+
+	if saveErr != nil {
+		t.Fatal(saveErr)
+	}
+
+	c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "duplicate")
+	if c.Op != domain.OpCreated || dataOf(t, c)["postId"] != post.ID {
+		t.Errorf("op %s, postId %v, want %s %s", c.Op, dataOf(t, c)["postId"], domain.OpCreated, post.ID)
+	}
+}
+
 func TestTrusted(t *testing.T) {
 	db, _, base := rawPostDB(t)
 	ctx := context.Background()

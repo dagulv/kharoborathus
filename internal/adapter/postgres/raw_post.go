@@ -280,6 +280,11 @@ func (s *RawPostStore) SaveStatus(ctx context.Context, id, status string, urgenc
 	}
 
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// Waits for SavePost of the original to commit, so either this or that records the duplicate.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM raw_posts WHERE id = $1 FOR SHARE`, *duplicateOf); err != nil {
+			return fmt.Errorf("err lock original: %w", err)
+		}
+
 		if _, err := tx.Exec(ctx, `UPDATE raw_posts SET status = $2, urgency = $3, duplicate_of = $4 WHERE id = $1`, id, status, urgency, *duplicateOf); err != nil {
 			return fmt.Errorf("err update status: %w", err)
 		}

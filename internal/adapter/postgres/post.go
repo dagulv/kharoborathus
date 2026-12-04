@@ -70,6 +70,12 @@ func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, cont
 		return p, true, nil
 	}
 
+	// SaveStatus holds the original's raw row while it marks a duplicate, so the duplicate is either
+	// visible here or recorded there.
+	if _, err = tx.Exec(ctx, `SELECT 1 FROM raw_posts WHERE url = $1 FOR UPDATE`, p.URL); err != nil {
+		return p, false, fmt.Errorf("err lock raw post %s: %w", p.URL, err)
+	}
+
 	// Duplicates waiting on this post's raw post reach the feed now.
 	rows, err := tx.Query(ctx, `
 		SELECT d.id FROM raw_posts d
