@@ -17,6 +17,11 @@
 	// svelte-ignore state_referenced_locally
 	let opened = $state(stopped);
 
+	const duplicateOf = $derived.by(() => {
+		const id = (step?.output as { duplicateOf?: unknown } | null | undefined)?.duplicateOf;
+		return name === 'duplicate_check' && typeof id === 'string' && id ? id : undefined;
+	});
+
 	const types = $derived([...new Set(step?.calls.map((c) => c.type) ?? [])]);
 
 	const dot = $derived.by(() => {
@@ -100,6 +105,13 @@
 
 			{#if opened}
 				<div class="border-t px-3 pt-1 pb-3">
+					{#if duplicateOf}
+						<p class="mt-2 text-xs">
+							Duplicate of
+							<a class="text-primary hover:underline" href="/posts/{duplicateOf}">{duplicateOf}</a>
+						</p>
+					{/if}
+
 					{#if !isEmpty(step.input) || !isEmpty(step.output)}
 						<div class="mt-2 grid gap-2 xl:grid-cols-2">
 							{@render io('→ Input', step.input)}
