@@ -20,7 +20,7 @@ type Entity struct {
 	Focus     bool                `json:"focus"`
 	Terms     map[string][]string `json:"terms"` // lang to terms
 	Tags      []string            `json:"tags"`
-	Strength  int                 `json:"strength"` // Posts linked in the last 30 days, from any source
+	Strength  int                 `json:"strength"` // Posts relevantly linked in the last 30 days, from any source
 	CreatedAt time.Time           `json:"createdAt"`
 }
 
@@ -32,7 +32,7 @@ type PublicEntity struct {
 	Kind     string              `json:"kind"`
 	Terms    map[string][]string `json:"terms"` // lang to terms
 	Tags     []string            `json:"tags"`
-	Strength int                 `json:"strength"` // Posts linked in the last 30 days, from any source
+	Strength int                 `json:"strength"` // Posts relevantly linked in the last 30 days, from any source
 }
 
 // An entity a post was linked to.
