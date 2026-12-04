@@ -1199,3 +1199,65 @@ func TestBackfillEventsResolvesMergedActions(t *testing.T) {
 		t.Errorf("second run memberships %d, want 0", n)
 	}
 }
+
+func (f *eventFixture) backfillPairs() []string {
+	f.t.Helper()
+	ctx := context.Background()
+
+	conn, err := f.db.Acquire(ctx)
+	if err != nil {
+		f.t.Fatalf("err acquire: %v", err)
+	}
+	defer conn.Release()
+
+	pairs, err := backfillPairs(ctx, conn.Conn())
+	if err != nil {
+		f.t.Fatalf("err select backfill pairs: %v", err)
+	}
+
+	out := []string{}
+	for _, p := range pairs {
+		out = append(out, p.post.ID+" "+p.mention.Entity)
+	}
+
+	return sorted(out)
+}
+
+func TestBackfillEventsSelectsJoinable(t *testing.T) {
+	f := eventDB(t)
+	execAll(t, f.db, `INSERT INTO entities (key, name, kind, status, enabled) VALUES ('ericsson', 'Ericsson', 'company', 'active', false)`)
+	untrusted := f.source(false)
+
+	f.one(f.join(f.at(0), true, volvoAcquisition))
+
+	trusted := f.at(50)
+	f.mention(trusted, "volvo_cars", "acquisition", new(80))
+
+	nearEvent := f.postFrom(untrusted, new(day(7)), day(7))
+	f.mention(nearEvent, "volvo_cars", "acquisition", nil)
+
+	nearTrusted := f.postFrom(untrusted, new(day(57)), day(57))
+	f.mention(nearTrusted, "volvo_cars", "acquisition", new(80))
+
+	// Replayed before the trusted post opens its event.
+	beforeTrusted := f.postFrom(untrusted, new(day(45)), day(45))
+	f.mention(beforeTrusted, "volvo_cars", "acquisition", new(80))
+
+	alone := f.postFrom(untrusted, new(day(-20)), day(-20))
+	f.mention(alone, "volvo_cars", "acquisition", new(80))
+
+	irrelevant := f.at(50)
+	f.mention(irrelevant, "volvo_cars", "acquisition", new(domain.RelevantThreshold-1))
+
+	disabled := f.at(50)
+	f.mention(disabled, "ericsson", "acquisition", new(80))
+
+	want := sorted([]string{trusted.ID + " volvo_cars", nearEvent.ID + " volvo_cars", nearTrusted.ID + " volvo_cars"})
+	if got := f.backfillPairs(); !slices.Equal(got, want) {
+		t.Errorf("pairs %v, want %v", got, want)
+	}
+
+	if n := f.backfill(); n != 3 {
+		t.Errorf("memberships %d, want 3", n)
+	}
+}

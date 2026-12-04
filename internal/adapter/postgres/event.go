@@ -113,44 +113,9 @@ func (s *EventStore) Backfill(ctx context.Context) (int, error) {
 	}
 	defer conn.Close(ctx)
 
-	// Tag merges leave a query's action as it was, so it resolves through the merged tag's alias
-	// as Discover does. An action that is neither a tag nor an alias can start no event.
-	rows, err := conn.Query(ctx, `
-		SELECT DISTINCT p.id::text, p.source_id::text, p.posted_at, p.fetched_at, q.normalized_entity, tg.key, pe.relevance,
-			CASE WHEN p.posted_at IS NULL OR p.posted_at > p.fetched_at THEN p.fetched_at ELSE p.posted_at END AS t
-		FROM discovery_search_query_posts qp
-		JOIN discovery_search_queries q ON q.id = qp.query_id
-		JOIN posts p ON p.id = qp.post_id
-		JOIN post_entities pe ON pe.post_id = p.id AND pe.entity = q.normalized_entity
-		JOIN tags tg ON tg.key = COALESCE((SELECT a.key FROM tag_aliases a WHERE a.alias = q.action), q.action)
-		WHERE q.action <> $1
-			AND NOT EXISTS (
-				SELECT 1 FROM event_posts ep
-				JOIN events ev ON ev.id = ep.event_id
-				WHERE ep.post_id = p.id AND ev.entity = q.normalized_entity AND ev.action = tg.key
-			)
-		ORDER BY t, p.id::text, q.normalized_entity, tg.key
-		`, discovery.DepthAction)
+	pairs, err := backfillPairs(ctx, conn)
 	if err != nil {
-		return 0, fmt.Errorf("err query stored mentions: %w", err)
-	}
-
-	type pair struct {
-		post    domain.Post
-		mention discovery.ResolvedMention
-	}
-
-	pairs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (p pair, err error) {
-		var relevance *int
-
-		// t is selected only because DISTINCT needs what it orders by.
-		err = row.Scan(&p.post.ID, &p.post.SourceID, &p.post.PostedAt, &p.post.FetchedAt, &p.mention.Entity, &p.mention.Action, &relevance, nil)
-		p.mention.Relevant = domain.Relevant(relevance)
-
-		return
-	})
-	if err != nil {
-		return 0, fmt.Errorf("err scan stored mentions: %w", err)
+		return 0, err
 	}
 
 	n := 0
@@ -184,6 +149,69 @@ func (s *EventStore) Backfill(ctx context.Context) (int, error) {
 	}
 
 	return n, nil
+}
+
+type backfillPair struct {
+	post    domain.Post
+	mention discovery.ResolvedMention
+}
+
+// backfillPairs selects only the pairs Join could take, so a restart does not replay every
+// unjoinable pair. An untrusted post needs an event in its window, or a trusted pair replayed
+// before it that can open one.
+func backfillPairs(ctx context.Context, conn *pgx.Conn) ([]backfillPair, error) {
+	// Tag merges leave a query's action as it was, so it resolves through the merged tag's alias
+	// as Discover does. An action that is neither a tag nor an alias can start no event.
+	rows, err := conn.Query(ctx, `
+		WITH candidates AS (
+			SELECT DISTINCT p.id, p.source_id, p.posted_at, p.fetched_at, q.normalized_entity AS entity, tg.key AS action,
+				CASE WHEN p.posted_at IS NULL OR p.posted_at > p.fetched_at THEN p.fetched_at ELSE p.posted_at END AS t,
+				s.enabled AND s.status = 'active' AS trusted
+			FROM discovery_search_query_posts qp
+			JOIN discovery_search_queries q ON q.id = qp.query_id
+			JOIN posts p ON p.id = qp.post_id
+			JOIN sources s ON s.id = p.source_id
+			JOIN entities e ON e.key = q.normalized_entity AND e.enabled
+			JOIN post_entities pe ON pe.post_id = p.id AND pe.entity = q.normalized_entity
+			JOIN tags tg ON tg.key = COALESCE((SELECT a.key FROM tag_aliases a WHERE a.alias = q.action), q.action)
+			WHERE q.action <> $1 AND `+relevantLink+`
+				AND NOT EXISTS (
+					SELECT 1 FROM event_posts ep
+					JOIN events ev ON ev.id = ep.event_id
+					WHERE ep.post_id = p.id AND ev.entity = q.normalized_entity AND ev.action = tg.key
+				)
+		)
+		SELECT c.id::text, c.source_id::text, c.posted_at, c.fetched_at, c.entity, c.action
+		FROM candidates c
+		WHERE c.trusted
+			OR EXISTS (
+				SELECT 1 FROM events ev
+				WHERE ev.entity = c.entity AND ev.action = c.action
+					AND ev.started_at BETWEEN c.t - $2::float8 * interval '1 second' AND c.t + $2::float8 * interval '1 second'
+			)
+			OR EXISTS (
+				SELECT 1 FROM candidates o
+				WHERE o.trusted AND o.entity = c.entity AND o.action = c.action
+					AND (o.t, o.id::text) < (c.t, c.id::text)
+					AND o.t >= c.t - $2::float8 * interval '1 second'
+			)
+		ORDER BY c.t, c.id::text, c.entity, c.action
+		`, discovery.DepthAction, domain.EventWindow.Seconds())
+	if err != nil {
+		return nil, fmt.Errorf("err query stored mentions: %w", err)
+	}
+
+	pairs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (p backfillPair, err error) {
+		err = row.Scan(&p.post.ID, &p.post.SourceID, &p.post.PostedAt, &p.post.FetchedAt, &p.mention.Entity, &p.mention.Action)
+		p.mention.Relevant = true
+
+		return
+	})
+	if err != nil {
+		return nil, fmt.Errorf("err scan stored mentions: %w", err)
+	}
+
+	return pairs, nil
 }
 
 // lockedConn takes key on a connection out of the pool, so closing it releases the lock even when
