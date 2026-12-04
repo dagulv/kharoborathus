@@ -344,6 +344,243 @@ func TestLinkEntitiesSameEntityTwice(t *testing.T) {
 	}
 }
 
+type linkScore struct {
+	relevance *int16
+	sentiment *float32
+}
+
+// Reads the link's stored scores in the column types, so REAL rounding does not hide behind float64.
+func (f *entityFixture) score(p domain.Post, key string) linkScore {
+	f.t.Helper()
+
+	var s linkScore
+
+	if err := f.db.QueryRow(context.Background(), `SELECT relevance, sentiment FROM post_entities WHERE post_id = $1 AND entity = $2`, p.ID, key).Scan(&s.relevance, &s.sentiment); err != nil {
+		f.t.Fatalf("err read scores of %s: %v", key, err)
+	}
+
+	return s
+}
+
+func (f *entityFixture) wantScore(p domain.Post, key string, relevance int16, sentiment float32) {
+	f.t.Helper()
+
+	s := f.score(p, key)
+
+	if s.relevance == nil || *s.relevance != relevance || s.sentiment == nil || *s.sentiment != sentiment {
+		f.t.Errorf("%s scores = %v, %v, want %d, %v", key, deref(s.relevance), deref(s.sentiment), relevance, sentiment)
+	}
+}
+
+func deref[T any](p *T) any {
+	if p == nil {
+		return nil
+	}
+
+	return *p
+}
+
+func TestLinkScores(t *testing.T) {
+	f := entityDB(t)
+	p := f.post(0, "en")
+
+	linked := f.link(p, "Northvolt bygger fabrik.", ExtractedEntity{Key: "northvolt", Name: "Northvolt", Term: "Northvolt", Kind: "company", Relevance: new(80), Sentiment: new(-0.4)})
+
+	f.wantScore(p, "northvolt", 80, -0.4)
+
+	if len(linked) != 1 || linked[0].Relevance == nil || *linked[0].Relevance != 80 {
+		t.Errorf("linked %+v, want relevance 80", linked)
+	}
+}
+
+func TestLinkScoresClamped(t *testing.T) {
+	f := entityDB(t)
+	f.seedVolvo()
+	p := f.post(0, "en")
+
+	linked := f.link(p, "Northvolt and Volvo Cars.",
+		ExtractedEntity{Key: "northvolt", Name: "Northvolt", Term: "Northvolt", Kind: "company", Relevance: new(140), Sentiment: new(-3.0)},
+		ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(-20), Sentiment: new(2.5)},
+	)
+
+	f.wantScore(p, "northvolt", 100, -1)
+	f.wantScore(p, "volvo_cars", 0, 1)
+
+	if len(linked) != 2 || linked[0].Relevance == nil || *linked[0].Relevance != 100 || linked[1].Relevance == nil || *linked[1].Relevance != 0 {
+		t.Errorf("linked %+v, want relevance 100 and 0", linked)
+	}
+}
+
+func TestLinkScoresMissing(t *testing.T) {
+	f := entityDB(t)
+	p := f.post(0, "en")
+
+	linked := f.link(p, "Northvolt bygger fabrik.", ExtractedEntity{Key: "northvolt", Name: "Northvolt", Term: "Northvolt", Kind: "company"})
+
+	if s := f.score(p, "northvolt"); s.relevance != nil || s.sentiment != nil {
+		t.Errorf("scores = %v, %v, want NULL", deref(s.relevance), deref(s.sentiment))
+	}
+
+	if len(linked) != 1 || linked[0].Relevance != nil {
+		t.Errorf("linked %+v, want one link with nil relevance", linked)
+	}
+}
+
+func TestLinkScoresHighestCandidateWins(t *testing.T) {
+	f := entityDB(t)
+	f.seedVolvo()
+	p := f.post(0, "en")
+
+	linked := f.link(p, "Volvo Cars, alltså Volvo Car Corporation.",
+		ExtractedEntity{Key: "volvo_car_corporation", Name: "Volvo Car Corporation", Term: "Volvo Car Corporation", Kind: "company", Relevance: new(30), Sentiment: new(0.7)},
+		ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(80), Sentiment: new(-0.5)},
+	)
+
+	f.wantScore(p, "volvo_cars", 80, -0.5)
+
+	if len(linked) != 1 || linked[0].Relevance == nil || *linked[0].Relevance != 80 {
+		t.Errorf("linked %+v, want one link at relevance 80", linked)
+	}
+
+	// Order must not matter.
+	q := f.post(0, "en")
+	f.link(q, "Volvo Cars, alltså Volvo Car Corporation.",
+		ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(80), Sentiment: new(-0.5)},
+		ExtractedEntity{Key: "volvo_car_corporation", Name: "Volvo Car Corporation", Term: "Volvo Car Corporation", Kind: "company", Relevance: new(30), Sentiment: new(0.7)},
+	)
+
+	f.wantScore(q, "volvo_cars", 80, -0.5)
+}
+
+func TestLinkCreatesOnlyRelevant(t *testing.T) {
+	f := entityDB(t)
+	article := "Northvolt bygger fabrik."
+
+	low := f.link(f.post(0, "en"), article, ExtractedEntity{Key: "northvolt", Name: "Northvolt", Term: "Northvolt", Kind: "company", Relevance: new(40)})
+
+	if len(low) != 0 || f.count(`SELECT count(*) FROM entities WHERE key = 'northvolt'`) != 0 || f.count(`SELECT count(*) FROM post_entities`) != 0 {
+		t.Errorf("relevance 40 linked %+v, entities %d, links %d, want nothing created", low, f.count(`SELECT count(*) FROM entities`), f.count(`SELECT count(*) FROM post_entities`))
+	}
+
+	below := f.link(f.post(0, "en"), article, ExtractedEntity{Key: "northvolt", Name: "Northvolt", Term: "Northvolt", Kind: "company", Relevance: new(domain.RelevantThreshold - 1)})
+	if len(below) != 0 {
+		t.Errorf("relevance %d linked %+v, want nothing", domain.RelevantThreshold-1, below)
+	}
+
+	// The winning candidate decides, and its name and kind are used.
+	p := f.post(0, "en")
+	f.link(p, article,
+		ExtractedEntity{Key: "northvolt", Name: "Low Name", Term: "Northvolt", Kind: "concept", Relevance: new(40)},
+		ExtractedEntity{Key: "northvolt", Name: "Northvolt AB", Term: "Northvolt", Kind: "company", Relevance: new(60)},
+	)
+
+	var name, kind string
+
+	if err := f.db.QueryRow(context.Background(), `SELECT name, kind FROM entities WHERE key = 'northvolt'`).Scan(&name, &kind); err != nil {
+		t.Fatalf("err read created entity: %v", err)
+	}
+
+	if name != "Northvolt AB" || kind != "company" {
+		t.Errorf("created %q, %q, want the 60 candidate's Northvolt AB, company", name, kind)
+	}
+
+	if s := f.score(p, "northvolt"); s.relevance == nil || *s.relevance != 60 {
+		t.Errorf("link relevance = %v, want 60", deref(s.relevance))
+	}
+}
+
+func TestLinkCreatesAtThreshold(t *testing.T) {
+	f := entityDB(t)
+
+	linked := f.link(f.post(0, "en"), "Northvolt bygger fabrik.", ExtractedEntity{Key: "northvolt", Name: "Northvolt", Term: "Northvolt", Kind: "company", Relevance: new(domain.RelevantThreshold)})
+
+	if len(linked) != 1 {
+		t.Errorf("relevance %d linked %+v, want created", domain.RelevantThreshold, linked)
+	}
+}
+
+func TestLinkCreatesWithoutRelevance(t *testing.T) {
+	f := entityDB(t)
+
+	linked := f.link(f.post(0, "en"), "Northvolt bygger fabrik.", ExtractedEntity{Key: "northvolt", Name: "Northvolt", Term: "Northvolt", Kind: "company"})
+
+	if len(linked) != 1 {
+		t.Errorf("nil relevance linked %+v, want created", linked)
+	}
+}
+
+func TestLinkLowRelevanceStillLinksExisting(t *testing.T) {
+	f := entityDB(t)
+	f.seedVolvo()
+	p := f.post(0, "en")
+
+	linked := f.link(p, "Volvo Cars nämns.", ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(10), Sentiment: new(0.1)})
+
+	f.wantScore(p, "volvo_cars", 10, 0.1)
+
+	if len(linked) != 1 || linked[0].Relevance == nil || *linked[0].Relevance != 10 {
+		t.Errorf("linked %+v, want the existing entity at relevance 10", linked)
+	}
+}
+
+func TestLinkScoresNeverRewritten(t *testing.T) {
+	f := entityDB(t)
+	f.seedVolvo()
+	p := f.post(0, "en")
+
+	f.link(p, "Volvo Cars ökar.", ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(80), Sentiment: new(-0.4)})
+	f.link(p, "Volvo Cars ökar.", ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(20), Sentiment: new(0.9)})
+
+	f.wantScore(p, "volvo_cars", 80, -0.4)
+}
+
+func TestLinkCapFive(t *testing.T) {
+	f := entityDB(t)
+	names := []string{"Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"}
+	extracted := make([]ExtractedEntity, 0, len(names))
+
+	for _, n := range names {
+		extracted = append(extracted, ExtractedEntity{Key: strings.ToLower(n), Name: n, Term: n, Kind: "company", Relevance: new(90)})
+	}
+
+	p := f.post(0, "en")
+	linked := f.link(p, strings.Join(names, " "), extracted...)
+
+	if want := []string{"alpha", "bravo", "charlie", "delta", "echo"}; !slices.Equal(linkedKeys(linked), want) {
+		t.Errorf("linked %v, want the first five %v", linkedKeys(linked), want)
+	}
+
+	if n := f.count(`SELECT count(*) FROM post_entities WHERE post_id = $1`, p.ID); n != 5 {
+		t.Errorf("links %d, want 5", n)
+	}
+
+	if n := f.count(`SELECT count(*) FROM entities WHERE key = 'foxtrot'`); n != 0 {
+		t.Errorf("sixth entity was created")
+	}
+}
+
+func TestMergeCarriesScores(t *testing.T) {
+	f := entityDB(t)
+
+	f.exec(
+		`INSERT INTO entities (key, name, kind, status) VALUES ('volvo_car_corp', 'Volvo Car Corp', 'company', 'active'), ('volvo_cars', 'Volvo Cars', 'company', 'active')`,
+	)
+
+	moved, both := f.post(0, "en"), f.post(1, "en")
+
+	f.exec(
+		fmt.Sprintf(`INSERT INTO post_entities (post_id, entity, relevance, sentiment) VALUES ('%s', 'volvo_car_corp', 70, 0.25)`, moved.ID),
+		fmt.Sprintf(`INSERT INTO post_entities (post_id, entity, relevance, sentiment) VALUES ('%s', 'volvo_car_corp', 20, -0.75), ('%s', 'volvo_cars', 90, 0.5)`, both.ID, both.ID),
+	)
+
+	if err := f.s.MergeEntities(context.Background(), "volvo_car_corp", "volvo_cars"); err != nil {
+		t.Fatal(err)
+	}
+
+	f.wantScore(moved, "volvo_cars", 70, 0.25)
+	f.wantScore(both, "volvo_cars", 90, 0.5)
+}
+
 func TestLinkEntitiesPromotes(t *testing.T) {
 	f := entityDB(t)
 	f.exec(

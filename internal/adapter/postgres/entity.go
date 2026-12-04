@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	maxEntities          = 8
+	maxEntities          = 5
 	maxEntityPromptKeys  = 300
 	maxEntityName        = 200
 	maxWholeWordTermRune = 3
@@ -28,6 +28,9 @@ type ExtractedEntity struct {
 	Term string   `json:"term"`
 	Kind string   `json:"kind"`
 	Tags []string `json:"tags"`
+	// No omitempty, so the tool schema requires them.
+	Relevance *int     `json:"relevance"`
+	Sentiment *float64 `json:"sentiment"`
 }
 
 type EntityStore struct {
@@ -90,6 +93,17 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 			e.Name = string([]rune(e.Name)[:maxEntityName])
 		}
 
+		// Copied, so clamping never writes through to the caller's entity.
+		if e.Relevance != nil {
+			r := min(max(*e.Relevance, 0), 100)
+			e.Relevance = &r
+		}
+
+		if e.Sentiment != nil {
+			s := min(max(*e.Sentiment, -1), 1)
+			e.Sentiment = &s
+		}
+
 		// Reads only which key the entity is filed under. Its state is read once that key is locked.
 		var target string
 
@@ -104,7 +118,18 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 			return nil, fmt.Errorf("err resolve entity %s: %w", e.Key, err)
 		}
 
-		candidates = append(candidates, entityCandidate{ExtractedEntity: e, target: target})
+		c := entityCandidate{ExtractedEntity: e, target: target}
+
+		// One candidate per target, keeping the first one's place.
+		i := slices.IndexFunc(candidates, func(w entityCandidate) bool { return w.target == target })
+		if i < 0 {
+			candidates = append(candidates, c)
+			continue
+		}
+
+		if outranks(e.Relevance, candidates[i].Relevance) {
+			candidates[i] = c
+		}
 	}
 
 	// Locked in key order, so two posts naming the same entities cannot deadlock.
@@ -130,7 +155,7 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 			return nil, err
 		}
 
-		if !ok || slices.Contains(linked, c.target) {
+		if !ok {
 			continue
 		}
 
@@ -157,9 +182,10 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 		if err := tx.QueryRow(ctx, `
 			SELECT e.status, e.focus,
 				array_prepend(lower(e.name), ARRAY(SELECT DISTINCT lower(t.term) FROM entity_terms t WHERE t.key = e.key AND lower(t.term) <> lower(e.name) ORDER BY 1)),
-				ARRAY(SELECT a.alias FROM entity_aliases a WHERE a.key = e.key ORDER BY a.alias)
+				ARRAY(SELECT a.alias FROM entity_aliases a WHERE a.key = e.key ORDER BY a.alias),
+				(SELECT pe.relevance FROM post_entities pe WHERE pe.post_id = $2 AND pe.entity = e.key)
 			FROM entities e WHERE e.key = $1
-			`, key).Scan(&e.Status, &e.Focus, &e.Names, &e.Aliases); err != nil {
+			`, key, post.ID).Scan(&e.Status, &e.Focus, &e.Names, &e.Aliases, &e.Relevance); err != nil {
 			return nil, fmt.Errorf("err get linked entity %s: %w", key, err)
 		}
 
@@ -194,9 +220,22 @@ func promoteEntity(ctx context.Context, tx pgx.Tx, key string) error {
 	return record(ctx, tx, domain.ChangeEntity, domain.OpUpdated, id)
 }
 
+// A nil relevance ranks above any score, like an unscored link.
+func outranks(a, b *int) bool {
+	if b == nil {
+		return false
+	}
+
+	return a == nil || *a > *b
+}
+
+func relevant(relevance *int) bool {
+	return relevance == nil || *relevance >= domain.RelevantThreshold
+}
+
 // Reports whether the post was linked, and the entity's status before promotion.
 func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Post, trusted bool, c entityCandidate) (bool, string, error) {
-	if trusted {
+	if trusted && relevant(c.Relevance) {
 		// RETURNING yields a row only when this post creates it, so tags are set only then.
 		// A merge that committed while this waited for the lock left the target as an alias. It stays one.
 		var created string
@@ -252,7 +291,7 @@ func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Pos
 
 	var linkedPost string
 
-	err = tx.QueryRow(ctx, `INSERT INTO post_entities (post_id, entity) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING post_id::text`, post.ID, c.target).Scan(&linkedPost)
+	err = tx.QueryRow(ctx, `INSERT INTO post_entities (post_id, entity, relevance, sentiment) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING post_id::text`, post.ID, c.target, c.Relevance, c.Sentiment).Scan(&linkedPost)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, "", fmt.Errorf("err link entity %s: %w", c.target, err)
 	}
@@ -681,8 +720,8 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 	}
 
 	rows, err := tx.Query(ctx, `
-		INSERT INTO post_entities (post_id, entity, created_at)
-		SELECT post_id, $2, created_at FROM post_entities WHERE entity = $1
+		INSERT INTO post_entities (post_id, entity, created_at, relevance, sentiment)
+		SELECT post_id, $2, created_at, relevance, sentiment FROM post_entities WHERE entity = $1
 		ON CONFLICT DO NOTHING
 		RETURNING post_id
 		`, from, to)

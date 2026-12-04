@@ -6,6 +6,9 @@ import (
 	"github.com/dagulv/kharoborathus/internal/lib/query"
 )
 
+// A link at or above it, or unscored, counts as relevant.
+const RelevantThreshold = 50
+
 var EntityKinds = []string{"company", "organization", "technology", "product", "strategy", "concept"}
 
 type Entity struct {
@@ -34,12 +37,13 @@ type PublicEntity struct {
 
 // An entity a post was linked to.
 type LinkedEntity struct {
-	Key     string   `json:"key"`
-	Status  string   `json:"status"`
-	Focus   bool     `json:"focus"`
-	Names   []string `json:"names"`   // Lowercased name and terms
-	Aliases []string `json:"aliases"` // Alias keys
-	Term    string   `json:"term"`    // The extracted term that grounded it in this post
+	Key       string   `json:"key"`
+	Status    string   `json:"status"`
+	Focus     bool     `json:"focus"`
+	Names     []string `json:"names"`     // Lowercased name and terms
+	Aliases   []string `json:"aliases"`   // Alias keys
+	Term      string   `json:"term"`      // The extracted term that grounded it in this post
+	Relevance *int     `json:"relevance"` // The link's relevance, nil when unscored
 }
 
 type EntityFilter struct {
