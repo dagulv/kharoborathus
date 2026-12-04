@@ -43,8 +43,8 @@ func TestPeakCatchUp(t *testing.T) {
 	urgent := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 	calm := f.rawPost(t, true, "https://own.example/2", domain.StatusAccepted, 0)
 	age(t, f)
-	f.score(t, urgent.ID, ptr(0.9), "10 minutes")
-	f.score(t, calm.ID, ptr(0.5), "10 minutes")
+	f.score(t, urgent.ID, new(0.9), "10 minutes")
+	f.score(t, calm.ID, new(0.5), "10 minutes")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

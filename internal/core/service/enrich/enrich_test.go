@@ -672,15 +672,13 @@ func (f fixture) score(t *testing.T, id string, urgency *float64, fetchedAgo str
 	}
 }
 
-func ptr(v float64) *float64 { return &v }
-
 func TestEnrichUrgentAtPeak(t *testing.T) {
 	f := setup(t)
 	f.llm.schedule = closed
 	rec := newCapture()
 	f.s.Calls = slog.New(rec)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
-	f.score(t, raw.ID, ptr(0.9), "10 minutes")
+	f.score(t, raw.ID, new(0.9), "10 minutes")
 
 	if err := enrich(f, raw.ID); err != nil {
 		t.Fatal(err)
@@ -710,7 +708,7 @@ func TestEnrichUrgentAtPeak(t *testing.T) {
 }
 
 func TestEnrichNotUrgentAtPeak(t *testing.T) {
-	cases := map[string]*float64{"low": ptr(0.5), "unscored": nil}
+	cases := map[string]*float64{"low": new(0.5), "unscored": nil}
 
 	for name, urgency := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -738,7 +736,7 @@ func TestEnrichUrgentTooOld(t *testing.T) {
 	f := setup(t)
 	f.llm.schedule = closed
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
-	f.score(t, raw.ID, ptr(0.9), "7 hours")
+	f.score(t, raw.ID, new(0.9), "7 hours")
 
 	if err := enrich(f, raw.ID); err != nil {
 		t.Fatal(err)
@@ -759,7 +757,7 @@ func TestEnrichCapReached(t *testing.T) {
 	rec := newCapture()
 	f.s.Calls = slog.New(rec)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
-	f.score(t, raw.ID, ptr(0.9), "10 minutes")
+	f.score(t, raw.ID, new(0.9), "10 minutes")
 
 	if _, err := f.db.Exec(context.Background(), `
 		INSERT INTO raw_posts (source_id, url, lang, domain_id, raw_content, content, status, rushed_at)
@@ -791,16 +789,18 @@ func TestEnrichJevFailsAtPeak(t *testing.T) {
 	f.llm.schedule = closed
 	f.jev.err = errors.New("jev 500")
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
-	f.score(t, raw.ID, ptr(0.9), "10 minutes")
+	f.score(t, raw.ID, new(0.9), "10 minutes")
 
-	enrich(f, raw.ID)
+	if err := enrich(f, raw.ID); err == nil {
+		t.Error("enrich returned no error after jev failed")
+	}
 
 	if f.llm.calls != 0 {
 		t.Errorf("deepseek called %d times after jev failed", f.llm.calls)
 	}
 
-	if f.raw(t, raw.ID).RushedAt != nil {
-		t.Error("slot taken before jev succeeded")
+	if got := f.raw(t, raw.ID); got.RushedAt != nil || got.Status != domain.StatusFailed {
+		t.Errorf("rushedAt %v, status %q, want no slot and failed", got.RushedAt, got.Status)
 	}
 }
 
@@ -851,7 +851,7 @@ func TestEnrichOpenSchedule(t *testing.T) {
 	rec := newCapture()
 	f.s.Calls = slog.New(rec)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
-	f.score(t, raw.ID, ptr(0.9), "10 minutes")
+	f.score(t, raw.ID, new(0.9), "10 minutes")
 
 	if err := enrich(f, raw.ID); err != nil {
 		t.Fatal(err)
