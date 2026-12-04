@@ -241,13 +241,9 @@ func outranks(a, b *int) bool {
 	return a == nil || *a > *b
 }
 
-func relevant(relevance *int) bool {
-	return relevance == nil || *relevance >= domain.RelevantThreshold
-}
-
 // Reports whether the post was linked, and the entity's status before promotion.
 func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Post, trusted bool, c entityCandidate) (bool, string, error) {
-	if trusted && relevant(c.Relevance) {
+	if trusted && domain.Relevant(c.Relevance) {
 		// RETURNING yields a row only when this post creates it, so tags are set only then.
 		// A merge that committed while this waited for the lock left the target as an alias. It stays one.
 		var created string
