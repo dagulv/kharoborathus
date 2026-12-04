@@ -1,0 +1,391 @@
+package postgres
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/lib/database"
+	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
+	"github.com/jackc/pgx/v5"
+)
+
+var (
+	volvoAcquisition = discovery.ResolvedMention{Entity: "volvo_cars", Action: "acquisition", Relevant: true}
+	volvoEarnings    = discovery.ResolvedMention{Entity: "volvo_cars", Action: "earnings", Relevant: true}
+)
+
+var eventDay0 = time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+
+func day(n int) time.Time {
+	return eventDay0.AddDate(0, 0, n)
+}
+
+type eventFixture struct {
+	t        *testing.T
+	db       *database.Database
+	store    EventStore
+	domainID string
+	sourceID string
+}
+
+func eventDB(t *testing.T) *eventFixture {
+	t.Helper()
+
+	f := &eventFixture{t: t, db: dbtest.New(t)}
+	f.store = NewEventStore(f.db)
+
+	execAll(t, f.db,
+		`INSERT INTO tags (key) VALUES ('acquisition'), ('earnings')`,
+		`INSERT INTO entities (key, name, kind, status) VALUES ('volvo_cars', 'Volvo Cars', 'company', 'active'), ('northvolt', 'Northvolt', 'company', 'proposed')`,
+	)
+
+	ctx := context.Background()
+
+	if err := f.db.QueryRow(ctx, `INSERT INTO domains (base_url) VALUES ('https://e.example') RETURNING id`).Scan(&f.domainID); err != nil {
+		t.Fatalf("err insert domain: %v", err)
+	}
+
+	if err := f.db.QueryRow(ctx, `INSERT INTO sources (domain_id, adapter, url, enabled) VALUES ($1, 'rss', 'https://e.example/feed', true) RETURNING id`, f.domainID).Scan(&f.sourceID); err != nil {
+		t.Fatalf("err insert source: %v", err)
+	}
+
+	return f
+}
+
+func (f *eventFixture) post(postedAt *time.Time, fetchedAt time.Time) domain.Post {
+	f.t.Helper()
+
+	p := domain.Post{SourceID: f.sourceID, DomainID: f.domainID, URL: "https://e.example/" + dbtest.RandomHex(f.t), PostedAt: postedAt, FetchedAt: fetchedAt}
+
+	if err := f.db.QueryRow(context.Background(), `
+		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, posted_at, fetched_at)
+		VALUES ($1, $2, 'sv', $3, 't', 's', 'c', $4, $5)
+		RETURNING id
+		`, p.SourceID, p.URL, p.DomainID, p.PostedAt, p.FetchedAt).Scan(&p.ID); err != nil {
+		f.t.Fatalf("err insert post: %v", err)
+	}
+
+	return p
+}
+
+// at is a post published and fetched at day n.
+func (f *eventFixture) at(n int) domain.Post {
+	posted := day(n)
+	return f.post(&posted, posted)
+}
+
+func (f *eventFixture) join(post domain.Post, trusted bool, mentions ...discovery.ResolvedMention) (ids []string) {
+	f.t.Helper()
+
+	if err := pgx.BeginFunc(context.Background(), f.db, func(tx pgx.Tx) (err error) {
+		ids, err = f.store.Join(context.Background(), tx, post, trusted, mentions)
+		return err
+	}); err != nil {
+		f.t.Fatalf("err join: %v", err)
+	}
+
+	return ids
+}
+
+func (f *eventFixture) startedAt(id string) time.Time {
+	f.t.Helper()
+
+	var at time.Time
+	if err := f.db.QueryRow(context.Background(), `SELECT started_at FROM events WHERE id = $1`, id).Scan(&at); err != nil {
+		f.t.Fatalf("err get event %s: %v", id, err)
+	}
+
+	return at
+}
+
+func (f *eventFixture) count(q string, args ...any) (n int) {
+	f.t.Helper()
+
+	if err := f.db.QueryRow(context.Background(), q, args...).Scan(&n); err != nil {
+		f.t.Fatalf("err count %q: %v", q, err)
+	}
+
+	return n
+}
+
+// eventChanges lists the committed event and event_post changes as "kind op", oldest first.
+func (f *eventFixture) eventChanges() []string {
+	f.t.Helper()
+
+	rows, err := f.db.Query(context.Background(), `
+		SELECT kind || ' ' || op FROM changes
+		WHERE kind IN ('event', 'event_post') AND pos IS NOT NULL
+		ORDER BY pos
+		`)
+	if err != nil {
+		f.t.Fatalf("err query changes: %v", err)
+	}
+
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		f.t.Fatalf("err scan changes: %v", err)
+	}
+
+	return out
+}
+
+func (f *eventFixture) one(ids []string) string {
+	f.t.Helper()
+
+	if len(ids) != 1 {
+		f.t.Fatalf("ids = %v, want one", ids)
+	}
+
+	return ids[0]
+}
+
+func TestJoinCreatesEvent(t *testing.T) {
+	f := eventDB(t)
+	p := f.at(0)
+
+	id := f.one(f.join(p, true, volvoAcquisition))
+
+	if got := f.startedAt(id); !got.Equal(day(0)) {
+		t.Errorf("started_at = %v, want %v", got, day(0))
+	}
+
+	if n := f.count(`SELECT count(*) FROM events WHERE id = $1 AND entity = 'volvo_cars' AND action = 'acquisition'`, id); n != 1 {
+		t.Errorf("event rows %d", n)
+	}
+
+	if n := f.count(`SELECT count(*) FROM event_posts WHERE event_id = $1 AND post_id = $2`, id, p.ID); n != 1 {
+		t.Errorf("event_posts rows %d", n)
+	}
+
+	if got, want := f.eventChanges(), []string{"event created", "event_post created"}; !slices.Equal(got, want) {
+		t.Errorf("changes = %v, want %v", got, want)
+	}
+
+	one(t, changesOf(t, f.db, domain.ChangeEvent, id), "event")
+	one(t, changesOf(t, f.db, domain.ChangeEventPost, id+":"+p.ID), "event_post")
+
+	proposed := f.at(0)
+	f.one(f.join(proposed, true, discovery.ResolvedMention{Entity: "northvolt", Action: "acquisition", Relevant: true}))
+
+	if n := f.count(`SELECT count(*) FROM events WHERE entity = 'northvolt'`); n != 1 {
+		t.Errorf("proposed entity events %d", n)
+	}
+}
+
+func TestJoinPostTime(t *testing.T) {
+	f := eventDB(t)
+
+	dated := time.Date(2023, 3, 1, 9, 0, 0, 0, time.UTC)
+	undatedFetch := time.Date(2024, 5, 1, 9, 0, 0, 0, time.UTC)
+	lateFetch := time.Date(2025, 7, 1, 9, 0, 0, 0, time.UTC)
+	future := lateFetch.Add(48 * time.Hour)
+
+	cases := map[string]struct {
+		post domain.Post
+		want time.Time
+	}{
+		"posted_at":            {f.post(&dated, dated.AddDate(0, 0, 1)), dated},
+		"undated":              {f.post(nil, undatedFetch), undatedFetch},
+		"posted after fetched": {f.post(&future, lateFetch), lateFetch},
+	}
+
+	for name, c := range cases {
+		id := f.one(f.join(c.post, true, volvoAcquisition))
+
+		if got := f.startedAt(id); !got.Equal(c.want) {
+			t.Errorf("%s: started_at = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+func TestJoinWindow(t *testing.T) {
+	f := eventDB(t)
+	first := f.one(f.join(f.at(0), true, volvoAcquisition))
+
+	if got := f.one(f.join(f.at(6), true, volvoAcquisition)); got != first {
+		t.Errorf("day 6 joined %s, want %s", got, first)
+	}
+
+	if got := f.one(f.join(f.at(-6), true, volvoAcquisition)); got != first {
+		t.Errorf("day -6 joined %s, want %s", got, first)
+	}
+
+	if got := f.startedAt(first); !got.Equal(day(0)) {
+		t.Errorf("started_at = %v, want %v", got, day(0))
+	}
+
+	second := f.one(f.join(f.at(8), true, volvoAcquisition))
+	if second == first {
+		t.Fatalf("day 8 joined the day 0 event")
+	}
+
+	if got := f.startedAt(second); !got.Equal(day(8)) {
+		t.Errorf("second started_at = %v, want %v", got, day(8))
+	}
+
+	if n := f.count(`SELECT count(*) FROM events`); n != 2 {
+		t.Errorf("events %d", n)
+	}
+}
+
+func TestJoinClosest(t *testing.T) {
+	f := eventDB(t)
+	early := f.one(f.join(f.at(0), true, volvoAcquisition))
+	late := f.one(f.join(f.at(10), true, volvoAcquisition))
+
+	if early == late {
+		t.Fatalf("day 10 joined the day 0 event")
+	}
+
+	if got := f.one(f.join(f.at(6), true, volvoAcquisition)); got != late {
+		t.Errorf("day 6 joined %s, want the day 10 event %s", got, late)
+	}
+
+	if got := f.one(f.join(f.at(5), true, volvoAcquisition)); got != early {
+		t.Errorf("day 5 joined %s, want the day 0 event %s", got, early)
+	}
+}
+
+func TestJoinUntrusted(t *testing.T) {
+	f := eventDB(t)
+
+	if ids := f.join(f.at(0), false, volvoAcquisition); len(ids) != 0 {
+		t.Fatalf("untrusted with no event joined %v", ids)
+	}
+
+	if n := f.count(`SELECT count(*) FROM events`); n != 0 {
+		t.Fatalf("events %d", n)
+	}
+
+	id := f.one(f.join(f.at(0), true, volvoAcquisition))
+	p := f.at(1)
+
+	if got := f.one(f.join(p, false, volvoAcquisition)); got != id {
+		t.Errorf("untrusted joined %s, want %s", got, id)
+	}
+
+	if n := f.count(`SELECT count(*) FROM events`); n != 1 {
+		t.Errorf("events %d", n)
+	}
+}
+
+func TestJoinIrrelevant(t *testing.T) {
+	f := eventDB(t)
+	irrelevant := volvoAcquisition
+	irrelevant.Relevant = false
+
+	if ids := f.join(f.at(0), true, irrelevant); len(ids) != 0 {
+		t.Fatalf("irrelevant joined %v", ids)
+	}
+
+	f.one(f.join(f.at(0), true, volvoAcquisition))
+
+	if ids := f.join(f.at(1), true, irrelevant); len(ids) != 0 {
+		t.Errorf("irrelevant joined %v", ids)
+	}
+
+	if n := f.count(`SELECT count(*) FROM event_posts`); n != 1 {
+		t.Errorf("event_posts %d", n)
+	}
+}
+
+func TestJoinTwoActions(t *testing.T) {
+	f := eventDB(t)
+	p := f.at(0)
+
+	ids := f.join(p, true, volvoAcquisition, volvoEarnings)
+	if len(ids) != 2 || ids[0] == ids[1] {
+		t.Fatalf("ids = %v, want two events", ids)
+	}
+
+	if n := f.count(`SELECT count(*) FROM event_posts WHERE post_id = $1`, p.ID); n != 2 {
+		t.Errorf("event_posts %d", n)
+	}
+}
+
+func TestJoinDisabledEntity(t *testing.T) {
+	f := eventDB(t)
+	f.one(f.join(f.at(0), true, volvoAcquisition))
+	execAll(t, f.db, `UPDATE entities SET enabled = false WHERE key = 'volvo_cars'`)
+
+	if ids := f.join(f.at(1), true, volvoAcquisition); len(ids) != 0 {
+		t.Errorf("joined %v", ids)
+	}
+
+	if ids := f.join(f.at(20), true, volvoAcquisition); len(ids) != 0 {
+		t.Errorf("created %v", ids)
+	}
+
+	if n := f.count(`SELECT count(*) FROM event_posts`); n != 1 {
+		t.Errorf("event_posts %d", n)
+	}
+
+	if n := f.count(`SELECT count(*) FROM events`); n != 1 {
+		t.Errorf("events %d", n)
+	}
+}
+
+func TestJoinTwice(t *testing.T) {
+	f := eventDB(t)
+	p := f.at(0)
+
+	first := f.join(p, true, volvoAcquisition, volvoEarnings)
+	before := f.eventChanges()
+
+	if again := f.join(p, true, volvoAcquisition, volvoEarnings); !slices.Equal(again, first) {
+		t.Errorf("ids = %v, want %v", again, first)
+	}
+
+	if got := f.eventChanges(); !slices.Equal(got, before) {
+		t.Errorf("changes = %v, want %v", got, before)
+	}
+}
+
+func TestJoinSetsQueryEvent(t *testing.T) {
+	f := eventDB(t)
+	ctx := context.Background()
+	p := f.at(0)
+
+	var otherEvent string
+	if err := f.db.QueryRow(ctx, `INSERT INTO events (entity, action, started_at) VALUES ('volvo_cars', 'acquisition', '2020-01-01') RETURNING id`).Scan(&otherEvent); err != nil {
+		t.Fatalf("err insert event: %v", err)
+	}
+
+	queries := map[string]string{}
+
+	for name, q := range map[string]string{
+		"event":  `INSERT INTO discovery_search_queries (normalized_entity, action, query) VALUES ('volvo_cars', 'acquisition', 'Volvo Cars köper') RETURNING id`,
+		"depth":  `INSERT INTO discovery_search_queries (normalized_entity, action, query) VALUES ('volvo_cars', 'depth', 'Volvo Cars') RETURNING id`,
+		"linked": `INSERT INTO discovery_search_queries (normalized_entity, action, query, event_id) VALUES ('volvo_cars', 'acquisition', 'Volvo Cars förvärvar', '` + otherEvent + `') RETURNING id`,
+	} {
+		var id string
+		if err := f.db.QueryRow(ctx, q).Scan(&id); err != nil {
+			t.Fatalf("err insert %s query: %v", name, err)
+		}
+
+		if _, err := f.db.Exec(ctx, `INSERT INTO discovery_search_query_posts (query_id, post_id) VALUES ($1, $2)`, id, p.ID); err != nil {
+			t.Fatalf("err link %s query: %v", name, err)
+		}
+
+		queries[name] = id
+	}
+
+	id := f.one(f.join(p, true, volvoAcquisition))
+
+	want := map[string]*string{"event": &id, "depth": nil, "linked": &otherEvent}
+
+	for name, w := range want {
+		var got *string
+		if err := f.db.QueryRow(ctx, `SELECT event_id::text FROM discovery_search_queries WHERE id = $1`, queries[name]).Scan(&got); err != nil {
+			t.Fatalf("err get %s query: %v", name, err)
+		}
+
+		if (got == nil) != (w == nil) || (got != nil && *got != *w) {
+			t.Errorf("%s query event_id = %v, want %v", name, deref(got), deref(w))
+		}
+	}
+}

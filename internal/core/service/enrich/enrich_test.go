@@ -70,7 +70,7 @@ const article = "Volvo Cars köper Northvolt. [Läs mer](https://news.example/a)
 var goodAnswer = answer{
 	Summary:  "Volvo Cars köper Northvolt.",
 	Tags:     []postgres.Proposal{{Key: "New Factory", Term: "ny fabrik"}, {Key: "acquisition", Term: "förvärv"}},
-	Events:   []discovery.Keyword{{Entity: "Volvo Cars", Action: "takeover", Query: "Volvo Cars köper Northvolt"}},
+	Events:   []discovery.Mention{{Entity: "Volvo Cars", Action: "takeover", Query: "Volvo Cars köper Northvolt"}},
 	Entities: []postgres.ExtractedEntity{{Key: "Volvo Cars", Name: "Volvo Cars", Term: "volvo cars", Kind: "company"}},
 }
 
@@ -105,6 +105,7 @@ func setup(t *testing.T) fixture {
 	tags := postgres.NewTagStore(db)
 	categories := postgres.NewCategoryStore(db)
 	entities := postgres.NewEntityStore(db)
+	events := postgres.NewEventStore(db)
 
 	f := fixture{
 		db:       db,
@@ -114,7 +115,7 @@ func setup(t *testing.T) fixture {
 		links:    make(chan string, 10),
 		rawPosts: &rawPosts,
 	}
-	f.s = &Service{DB: db, RawPosts: &rawPosts, Posts: &posts, Tags: &tags, Categories: &categories, Entities: &entities, LLM: f.llm, Classifier: f.jev, SearchIDs: f.ids, DiscoveredIDs: f.links, Calls: slog.New(slog.DiscardHandler)}
+	f.s = &Service{DB: db, RawPosts: &rawPosts, Posts: &posts, Tags: &tags, Categories: &categories, Entities: &entities, Events: &events, LLM: f.llm, Classifier: f.jev, SearchIDs: f.ids, DiscoveredIDs: f.links, Calls: slog.New(slog.DiscardHandler)}
 
 	return f
 }
@@ -215,6 +216,30 @@ func TestEnrich(t *testing.T) {
 
 	if len(f.ids) != 1 || len(f.links) != 1 {
 		t.Errorf("enqueued %d query ids, %d links", len(f.ids), len(f.links))
+	}
+}
+
+func TestEnrichJoinsEvents(t *testing.T) {
+	f := setup(t)
+	f.activeVolvo(t)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var n int
+	if err := f.db.QueryRow(context.Background(), `
+		SELECT count(*) FROM event_posts ep
+		JOIN posts p ON p.id = ep.post_id
+		JOIN events ev ON ev.id = ep.event_id
+		WHERE p.url = $1 AND ev.entity = 'volvo_cars' AND ev.action = 'acquisition'
+		`, raw.URL).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+
+	if n != 1 {
+		t.Errorf("event memberships %d, want 1", n)
 	}
 }
 

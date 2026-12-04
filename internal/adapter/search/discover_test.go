@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 const volvoArticle = "Volvo Cars köper Northvolt. Saab köper Kockums. [l](https://news.example/a)"
 
-var volvoTakeover = Keyword{Entity: "Volvo Cars", Action: "takeover", Query: "Volvo Cars köper Northvolt"}
+var volvoTakeover = Mention{Entity: "Volvo Cars", Action: "takeover", Query: "Volvo Cars köper Northvolt"}
 
 var (
 	volvoLinked = linkedEntity("volvo_cars", domain.StatusActive, "volvo cars")
@@ -52,11 +53,11 @@ func discoverDB(t *testing.T) *database.Database {
 	return db
 }
 
-func discover(t *testing.T, db *database.Database, post domain.Post, linked []domain.LinkedEntity, events ...Keyword) []string {
+func discover(t *testing.T, db *database.Database, post domain.Post, linked []domain.LinkedEntity, events ...Mention) []string {
 	return discoverAll(t, db, post, linked, events...).Queries
 }
 
-func discoverAll(t *testing.T, db *database.Database, post domain.Post, linked []domain.LinkedEntity, events ...Keyword) (f Found) {
+func discoverAll(t *testing.T, db *database.Database, post domain.Post, linked []domain.LinkedEntity, events ...Mention) (f Found) {
 	t.Helper()
 
 	if err := pgx.BeginFunc(context.Background(), db, func(tx pgx.Tx) (err error) {
@@ -101,7 +102,7 @@ func TestDiscoverSameEvent(t *testing.T) {
 	first := discover(t, db, seedPost(t, db, seed{Trusted: true, Content: volvoArticle}), []domain.LinkedEntity{volvoLinked}, volvoTakeover)
 	post := seedPost(t, db, seed{Trusted: true, Content: volvoArticle})
 
-	if ids := discover(t, db, post, []domain.LinkedEntity{volvoLinked}, Keyword{Entity: "Volvo Cars", Action: "acquisition", Query: "Volvo Cars förvärvar Northvolt"}); len(ids) != 0 {
+	if ids := discover(t, db, post, []domain.LinkedEntity{volvoLinked}, Mention{Entity: "Volvo Cars", Action: "acquisition", Query: "Volvo Cars förvärvar Northvolt"}); len(ids) != 0 {
 		t.Fatalf("got ids %v", ids)
 	}
 
@@ -119,7 +120,7 @@ func TestDiscoverOldEvent(t *testing.T) {
 	discover(t, db, seedPost(t, db, seed{Trusted: true, Content: volvoArticle}), []domain.LinkedEntity{volvoLinked}, volvoTakeover)
 	exec(t, db, `UPDATE discovery_search_queries SET created_at = now() - interval '8 days'`)
 
-	ids := discover(t, db, seedPost(t, db, seed{Trusted: true, Content: volvoArticle}), []domain.LinkedEntity{volvoLinked}, Keyword{Entity: "Volvo Cars", Action: "acquisition", Query: "Volvo Cars förvärvar Northvolt"})
+	ids := discover(t, db, seedPost(t, db, seed{Trusted: true, Content: volvoArticle}), []domain.LinkedEntity{volvoLinked}, Mention{Entity: "Volvo Cars", Action: "acquisition", Query: "Volvo Cars förvärvar Northvolt"})
 	if len(ids) != 1 {
 		t.Fatalf("got ids %v", ids)
 	}
@@ -148,7 +149,7 @@ func TestDiscoverSameEventTwice(t *testing.T) {
 	db := discoverDB(t)
 	post := seedPost(t, db, seed{Trusted: true, Content: volvoArticle})
 
-	ids := discover(t, db, post, []domain.LinkedEntity{volvoLinked}, volvoTakeover, Keyword{Entity: "Volvo Cars", Action: "acquisition", Query: "Volvo Cars förvärvar Northvolt"})
+	ids := discover(t, db, post, []domain.LinkedEntity{volvoLinked}, volvoTakeover, Mention{Entity: "Volvo Cars", Action: "acquisition", Query: "Volvo Cars förvärvar Northvolt"})
 	if len(ids) != 1 {
 		t.Fatalf("got ids %v", ids)
 	}
@@ -167,7 +168,7 @@ func TestDiscoverUntrusted(t *testing.T) {
 	first := discover(t, db, seedPost(t, db, seed{Trusted: true, Content: volvoArticle}), []domain.LinkedEntity{volvoLinked}, volvoTakeover)
 	post := seedPost(t, db, seed{Content: volvoArticle})
 
-	if ids := discover(t, db, post, []domain.LinkedEntity{volvoLinked, saabLinked}, volvoTakeover, Keyword{Entity: "Saab", Action: "acquisition", Query: "Saab köper Kockums"}); len(ids) != 0 {
+	if ids := discover(t, db, post, []domain.LinkedEntity{volvoLinked, saabLinked}, volvoTakeover, Mention{Entity: "Saab", Action: "acquisition", Query: "Saab köper Kockums"}); len(ids) != 0 {
 		t.Fatalf("got ids %v", ids)
 	}
 
@@ -188,7 +189,7 @@ func TestDiscoverNotQuality(t *testing.T) {
 	db := discoverDB(t)
 	post := seedPost(t, db, seed{Trusted: true, Content: volvoArticle})
 
-	if ids := discover(t, db, post, []domain.LinkedEntity{volvoLinked}, Keyword{Entity: "Volvo Cars", Action: "new_factory", Query: "Volvo Cars fabrik"}); len(ids) != 0 {
+	if ids := discover(t, db, post, []domain.LinkedEntity{volvoLinked}, Mention{Entity: "Volvo Cars", Action: "new_factory", Query: "Volvo Cars fabrik"}); len(ids) != 0 {
 		t.Fatalf("got ids %v", ids)
 	}
 
@@ -222,6 +223,27 @@ func TestDiscoverReportsUnmatchedEvent(t *testing.T) {
 	f = discoverAll(t, db, post, []domain.LinkedEntity{volvoLinked}, volvoTakeover)
 	if len(f.Unmatched) != 0 {
 		t.Errorf("unmatched %v", f.Unmatched)
+	}
+}
+
+func TestDiscoverReturnsMentions(t *testing.T) {
+	db := discoverDB(t)
+	linked := []domain.LinkedEntity{
+		{Key: "volvo_cars", Status: domain.StatusActive, Names: []string{"volvo cars"}, Relevance: new(70)},
+		{Key: "saab", Status: domain.StatusActive, Names: []string{"saab"}, Relevance: new(30)},
+	}
+	saab := Mention{Entity: "Saab", Action: "acquisition", Query: "Saab köper Kockums"}
+	want := []ResolvedMention{
+		{Entity: "saab", Action: "acquisition", Relevant: false},
+		{Entity: "volvo_cars", Action: "acquisition", Relevant: true},
+	}
+
+	for name, trusted := range map[string]bool{"trusted": true, "untrusted": false} {
+		post := seedPost(t, db, seed{Trusted: trusted, Content: volvoArticle})
+
+		if f := discoverAll(t, db, post, linked, volvoTakeover, saab); !slices.Equal(f.Mentions, want) {
+			t.Errorf("%s: mentions = %v, want %v", name, f.Mentions, want)
+		}
 	}
 }
 
@@ -282,7 +304,7 @@ func TestDiscoverEventByAliasAndTerm(t *testing.T) {
 		exec(t, db, `DELETE FROM discovery_search_queries`)
 		post := seedPost(t, db, seed{Trusted: true, Content: entity + " köper Northvolt."})
 
-		if ids := discover(t, db, post, linked, Keyword{Entity: entity, Action: "acquisition", Query: entity + " köper Northvolt"}); len(ids) != 1 {
+		if ids := discover(t, db, post, linked, Mention{Entity: entity, Action: "acquisition", Query: entity + " köper Northvolt"}); len(ids) != 1 {
 			t.Fatalf("%s: got ids %v", name, ids)
 		}
 
@@ -314,7 +336,7 @@ func TestDiscoverConcurrent(t *testing.T) {
 	}
 	defer txA.Rollback(ctx)
 
-	foundA, err := Discover(ctx, txA, seedPost(t, db, seed{Trusted: true, Content: volvoArticle}), []Keyword{volvoTakeover}, []domain.LinkedEntity{volvoLinked})
+	foundA, err := Discover(ctx, txA, seedPost(t, db, seed{Trusted: true, Content: volvoArticle}), []Mention{volvoTakeover}, []domain.LinkedEntity{volvoLinked})
 	if err != nil || len(foundA.Queries) != 1 {
 		t.Fatalf("a: ids %v, %v", foundA.Queries, err)
 	}
@@ -331,7 +353,7 @@ func TestDiscoverConcurrent(t *testing.T) {
 	go func() {
 		var r result
 		r.err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
-			f, err := Discover(ctx, tx, post, []Keyword{{Entity: "Volvo Cars", Action: "acquisition", Query: "Volvo Cars förvärvar Northvolt"}}, []domain.LinkedEntity{volvoLinked})
+			f, err := Discover(ctx, tx, post, []Mention{{Entity: "Volvo Cars", Action: "acquisition", Query: "Volvo Cars förvärvar Northvolt"}}, []domain.LinkedEntity{volvoLinked})
 			r.ids = f.Queries
 			return err
 		})

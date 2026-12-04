@@ -134,6 +134,7 @@ func app(ctx context.Context) (err error) {
 	categoryStore := postgres.NewCategoryStore(db)
 	changeStore := postgres.NewChangeStore(db)
 	entityStore := postgres.NewEntityStore(db)
+	eventStore := postgres.NewEventStore(db)
 	sessionStore := postgres.NewSessionStore(db)
 	userStore := postgres.NewUserStore(db)
 	statsStore := postgres.NewStatsStore(db)
@@ -196,6 +197,7 @@ func app(ctx context.Context) (err error) {
 		Tags:          &tagStore,
 		Categories:    &categoryStore,
 		Entities:      &entityStore,
+		Events:        &eventStore,
 		LLM:           llm,
 		Classifier:    classifier,
 		SearchIDs:     searchIDs,

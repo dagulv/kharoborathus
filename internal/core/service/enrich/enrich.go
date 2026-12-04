@@ -34,6 +34,7 @@ type Service struct {
 	Tags       *postgres.TagStore
 	Categories *postgres.CategoryStore
 	Entities   *postgres.EntityStore
+	Events     *postgres.EventStore
 	LLM        port.LLM
 	// Nil when Jev is not configured. Posts then get proposed keys only.
 	Classifier port.Classifier
@@ -49,7 +50,7 @@ type Service struct {
 type answer struct {
 	Summary  string                     `json:"summary"`
 	Tags     []postgres.Proposal        `json:"tags"`
-	Events   []discovery.Keyword        `json:"events"`
+	Events   []discovery.Mention        `json:"events"`
 	Entities []postgres.ExtractedEntity `json:"entities"`
 }
 
@@ -279,8 +280,13 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 			return err
 		}
 
-		found, err = discovery.Discover(ctx, tx, post, a.Events, linked)
+		if found, err = discovery.Discover(ctx, tx, post, a.Events, linked); err != nil {
+			return err
+		}
+
 		inserted = post
+
+		_, err = s.Events.Join(ctx, tx, post, trusted, found.Mentions)
 
 		return err
 	})
@@ -293,7 +299,7 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 	}
 
 	for _, e := range found.Unmatched {
-		l.Info("dropped event without a linked entity", "entity", e.Entity, "action", e.Action)
+		l.Info("dropped mention without a linked entity", "entity", e.Entity, "action", e.Action)
 	}
 
 	return inserted, found, rushed, nil

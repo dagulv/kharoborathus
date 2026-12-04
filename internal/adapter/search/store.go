@@ -255,7 +255,7 @@ func actionKeys(ctx context.Context, tx pgx.Tx) (quality map[string]bool, aliase
 }
 
 // Held until commit, so a concurrent post sees this event's query before deciding to insert its own.
-func lockEvent(ctx context.Context, tx pgx.Tx, entity, action string) error {
+func LockEvent(ctx context.Context, tx pgx.Tx, entity, action string) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1 || '/' || $2))`, entity, action); err != nil {
 		return fmt.Errorf("err lock event: %w", err)
 	}
@@ -305,7 +305,7 @@ func insertQuery(ctx context.Context, tx pgx.Tx, entity, action, query string) (
 
 // Depth text repeats weekly, so no conflict clause.
 func QueueDepth(ctx context.Context, tx pgx.Tx, entity, postID, query string) (id string, created bool, err error) {
-	if err := lockEvent(ctx, tx, entity, DepthAction); err != nil {
+	if err := LockEvent(ctx, tx, entity, DepthAction); err != nil {
 		return "", false, err
 	}
 
