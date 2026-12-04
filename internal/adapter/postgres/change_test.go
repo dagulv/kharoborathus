@@ -149,7 +149,7 @@ func changesOf(t *testing.T, db *database.Database, kind, ref string) []domain.C
 	t.Helper()
 
 	rows, err := db.Query(context.Background(), `
-		SELECT pos::text, kind, op, created_at, data
+		SELECT pos::text AS id, kind, op, created_at, data
 		FROM changes
 		WHERE kind = $1 AND ref = $2 AND pos IS NOT NULL
 		ORDER BY pos
@@ -697,6 +697,29 @@ func TestListChanges(t *testing.T) {
 
 	if len(rest) != 0 {
 		t.Errorf("after third = %+v, want none", rest)
+	}
+}
+
+func TestListChangesPastNine(t *testing.T) {
+	f := changeDB(t)
+	ctx := context.Background()
+	store := NewChangeStore(f.db)
+	before := f.clock()
+
+	f.exec(`INSERT INTO changes (kind, op, ref) SELECT 'tag', 'created', 'order_' || g FROM generate_series(1, 12) g`)
+
+	changes, err := store.ListChanges(ctx, before, 5)
+	if err != nil {
+		t.Fatalf("err list changes: %v", err)
+	}
+
+	got := make([]int64, 0, len(changes))
+	for _, c := range changes {
+		got = append(got, posOf(t, c))
+	}
+
+	if want := []int64{before + 1, before + 2, before + 3, before + 4, before + 5}; !slices.Equal(got, want) {
+		t.Errorf("positions = %v, want %v, numeric order", got, want)
 	}
 }
 

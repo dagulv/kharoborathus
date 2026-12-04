@@ -22,8 +22,9 @@ func NewChangeStore(db *database.Database) ChangeStore {
 
 // Pending changes have a NULL pos and never match.
 func (s *ChangeStore) ListChanges(ctx context.Context, after int64, limit int) ([]domain.Change, error) {
+	// Unaliased, pos::text would take the name pos and ORDER BY would sort it as text.
 	rows, err := s.db.Query(ctx, `
-		SELECT pos::text, kind, op, created_at, data
+		SELECT pos::text AS id, kind, op, created_at, data
 		FROM changes
 		WHERE pos > $1
 		ORDER BY pos
