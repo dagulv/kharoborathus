@@ -1227,6 +1227,128 @@ func (f *entityFixture) linkAt(p domain.Post, key, ago string) {
 	f.exec(fmt.Sprintf(`INSERT INTO post_entities (post_id, entity, created_at) VALUES ('%s', '%s', now() - interval '%s')`, p.ID, key, ago))
 }
 
+// A nil relevance stores NULL, like a link from before scoring.
+func (f *entityFixture) linkRelevance(p domain.Post, key string, relevance any, ago string) {
+	f.t.Helper()
+
+	if _, err := f.db.Exec(context.Background(), `INSERT INTO post_entities (post_id, entity, relevance, created_at) VALUES ($1, $2, $3, now() - $4::interval)`, p.ID, key, relevance, ago); err != nil {
+		f.t.Fatalf("err link %s: %v", key, err)
+	}
+}
+
+func TestStrengthCountsRelevant(t *testing.T) {
+	f := entityDB(t)
+	ctx := context.Background()
+
+	f.exec(`INSERT INTO entities (key, name, kind, status) VALUES ('mixed', 'Mixed', 'company', 'active')`)
+
+	f.linkRelevance(f.post(0, "sv"), "mixed", 90, "0 days")
+	f.linkRelevance(f.post(1, "sv"), "mixed", nil, "0 days")
+	f.linkRelevance(f.post(2, "sv"), "mixed", 20, "0 days")
+
+	public, err := f.s.ListPublic(ctx, domain.EntityFilter{})
+	if err != nil || len(public) != 1 || public[0].Strength != 2 {
+		t.Errorf("public %+v, %v, want strength 2", public, err)
+	}
+
+	admin, err := f.s.ListAdminEntities(ctx, domain.AdminEntityFilter{Page: 1})
+	if err != nil || len(admin.Entities) != 1 || admin.Entities[0].Strength != 2 {
+		t.Errorf("admin %+v, %v, want strength 2", admin, err)
+	}
+}
+
+func TestPromoteCountsRelevant(t *testing.T) {
+	cases := map[string]struct {
+		relevance *int
+		want      string
+	}{
+		"below threshold": {new(20), domain.StatusProposed},
+		"relevant":        {new(60), domain.StatusActive},
+		"unscored":        {nil, domain.StatusActive},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := entityDB(t)
+			f.exec(
+				`INSERT INTO entities (key, name, kind) VALUES ('sodium_ion', 'Sodium-ion battery', 'technology')`,
+				`INSERT INTO entity_terms (key, lang, term) VALUES ('sodium_ion', 'en', 'sodium-ion')`,
+			)
+
+			e := ExtractedEntity{Key: "sodium_ion", Name: "Sodium-ion battery", Term: "sodium-ion", Kind: "technology", Relevance: c.relevance}
+
+			var linked []domain.LinkedEntity
+			for site := range 3 {
+				linked = f.link(f.post(site, "en"), "Sodium-ion is coming.", e)
+			}
+
+			if len(linked) != 1 || linked[0].Status != c.want {
+				t.Errorf("third trusted post on two domains: %+v, want %s", linked, c.want)
+			}
+
+			if n := f.count(`SELECT count(*) FROM entities WHERE key = 'sodium_ion' AND status = $1`, c.want); n != 1 {
+				t.Errorf("stored status is not %s", c.want)
+			}
+		})
+	}
+}
+
+func TestSupportCountsRelevant(t *testing.T) {
+	f := entityDB(t)
+	f.seedVolvo()
+
+	f.linkRelevance(f.post(0, "en"), "volvo_cars", 20, "0 days")
+	f.linkRelevance(f.post(1, "en"), "volvo_cars", nil, "0 days")
+	f.linkRelevance(f.post(2, "en"), "volvo_cars", 80, "0 days")
+
+	e, err := f.s.GetAdminEntity(context.Background(), "volvo_cars")
+	if err != nil || e.Support != 2 {
+		t.Errorf("support %d, %v, want 2", e.Support, err)
+	}
+}
+
+func TestFocusDepthUsesRelevantPost(t *testing.T) {
+	f := entityDB(t)
+	yes := true
+
+	f.exec(
+		`INSERT INTO entities (key, name, kind) VALUES ('volvo_cars', 'Volvo Cars', 'company')`,
+		`INSERT INTO entity_terms (key, lang, term) VALUES ('volvo_cars', 'sv', 'Volvo Svenska')`,
+	)
+
+	older, newer := f.post(0, "sv"), f.post(1, "en")
+	f.linkRelevance(older, "volvo_cars", 80, "2 days")
+	f.linkRelevance(newer, "volvo_cars", 10, "1 day")
+
+	id, err := f.s.PatchEntity(context.Background(), "volvo_cars", domain.EntityPatch{Focus: &yes})
+	if err != nil || id == "" {
+		t.Fatalf("focus on: %q, %v", id, err)
+	}
+
+	if n := f.count(`
+		SELECT count(*) FROM discovery_search_queries q JOIN discovery_search_query_posts qp ON qp.query_id = q.id
+		WHERE q.id = $1 AND q.query = 'Volvo Svenska' AND qp.post_id = $2
+		`, id, older.ID); n != 1 {
+		t.Errorf("depth query not from the newest relevant post: %d", n)
+	}
+}
+
+func TestPromptKeysOrderRelevant(t *testing.T) {
+	f := entityDB(t)
+
+	// a_noisy has more links, so only counting relevant ones ranks b_relevant first.
+	f.exec(`INSERT INTO entities (key, name, kind, status) VALUES ('a_noisy', 'A', 'concept', 'active'), ('b_relevant', 'B', 'concept', 'active')`)
+
+	f.linkRelevance(f.post(0, "sv"), "a_noisy", 10, "0 days")
+	f.linkRelevance(f.post(1, "sv"), "a_noisy", 10, "0 days")
+	f.linkRelevance(f.post(2, "sv"), "b_relevant", 80, "0 days")
+
+	keys, err := f.s.PromptKeys(context.Background())
+	if want := []string{"b_relevant", "a_noisy"}; err != nil || !slices.Equal(keys, want) {
+		t.Errorf("got %v, %v, want %v", keys, err, want)
+	}
+}
+
 func TestPatchEntityFocus(t *testing.T) {
 	f := entityDB(t)
 	ctx := context.Background()

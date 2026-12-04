@@ -69,7 +69,7 @@ func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int) ([]st
 		ORDER BY q.searched_at IS NULL,
 			q.action = 'depth',
 			COALESCE(e.focus, false) DESC,
-			(SELECT count(*) FROM post_entities pe WHERE pe.entity = q.normalized_entity AND pe.created_at > now() - interval '30 days') DESC,
+			(SELECT count(*) FROM post_entities pe WHERE pe.entity = q.normalized_entity AND `+database.RelevantLink(domain.RelevantThreshold)+` AND pe.created_at > now() - interval '30 days') DESC,
 			q.created_at DESC
 		LIMIT $2
 		`, windowDays, limit)

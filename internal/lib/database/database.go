@@ -11,6 +11,11 @@ import (
 
 var EscapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
+// RelevantLink is a post_entities condition aliased pe; unscored legacy links count.
+func RelevantLink(threshold int) string {
+	return fmt.Sprintf("(pe.relevance IS NULL OR pe.relevance >= %d)", threshold)
+}
+
 type Database struct {
 	*pgxpool.Pool
 }

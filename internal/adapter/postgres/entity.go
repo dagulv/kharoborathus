@@ -15,6 +15,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var relevantLink = database.RelevantLink(domain.RelevantThreshold)
+
 const (
 	maxEntities          = 5
 	maxEntityPromptKeys  = 300
@@ -48,7 +50,7 @@ func (s *EntityStore) PromptKeys(ctx context.Context) ([]string, error) {
 		SELECT e.key FROM entities e
 		WHERE e.enabled
 		ORDER BY e.focus DESC, e.status <> 'active',
-			(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND pe.created_at > now() - interval '30 days') DESC,
+			(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND `+relevantLink+` AND pe.created_at > now() - interval '30 days') DESC,
 			e.key
 		LIMIT $1
 		`, maxEntityPromptKeys)
@@ -204,7 +206,7 @@ func promoteEntity(ctx context.Context, tx pgx.Tx, key string) error {
 			SELECT 1 FROM post_entities pe
 			JOIN posts p ON p.id = pe.post_id
 			JOIN sources s ON s.id = p.source_id
-			WHERE pe.entity = $1 AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
+			WHERE pe.entity = $1 AND `+relevantLink+` AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
 			HAVING count(*) >= 3 AND count(DISTINCT p.domain_id) >= 2
 		)
 		RETURNING id::text
@@ -359,12 +361,12 @@ const (
 			SELECT jsonb_object_agg(g.lang, g.terms)
 			FROM (SELECT t.lang, array_agg(t.term ORDER BY t.term) AS terms FROM entity_terms t WHERE t.key = e.key GROUP BY t.lang) g
 		), '{}')`
-
-	entityStrengthColumn = `
-		(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND pe.created_at > now() - interval '30 days') AS strength`
 )
 
-const publicEntityQuery = `
+var entityStrengthColumn = `
+	(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND ` + relevantLink + ` AND pe.created_at > now() - interval '30 days') AS strength`
+
+var publicEntityQuery = `
 	SELECT e.id::text, e.key, e.name, e.kind,` + entityTermsColumn + `,
 		COALESCE((
 			SELECT array_agg(t.key ORDER BY t.key)
@@ -427,11 +429,11 @@ func (s *EntityStore) GetPublic(ctx context.Context, key string) (domain.PublicE
 	return e, nil
 }
 
-const (
-	adminEntityColumns = `e.key, e.name, e.kind, e.status, e.enabled, e.focus,` + entityTermsColumn + `,
-		COALESCE((SELECT array_agg(et.tag ORDER BY et.tag) FROM entity_tags et WHERE et.entity = e.key), '{}'),` + entityStrengthColumn + `,
-		e.created_at`
+var adminEntityColumns = `e.key, e.name, e.kind, e.status, e.enabled, e.focus,` + entityTermsColumn + `,
+	COALESCE((SELECT array_agg(et.tag ORDER BY et.tag) FROM entity_tags et WHERE et.entity = e.key), '{}'),` + entityStrengthColumn + `,
+	e.created_at`
 
+const (
 	adminEntityWhere = `
 		($1 = '' OR e.kind = $1)
 		AND ($2 = '' OR e.status = $2)
@@ -482,7 +484,7 @@ func (s *EntityStore) GetAdminEntity(ctx context.Context, key string) (domain.Ad
 				SELECT count(*) FROM post_entities pe
 				JOIN posts p ON p.id = pe.post_id
 				JOIN sources s ON s.id = p.source_id
-				WHERE pe.entity = e.key AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
+				WHERE pe.entity = e.key AND `+relevantLink+` AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
 			)
 		FROM entities e
 		WHERE e.key = $1
@@ -611,7 +613,7 @@ func queueFocusDepth(ctx context.Context, tx pgx.Tx, key string) (string, error)
 		FROM post_entities pe
 		JOIN posts p ON p.id = pe.post_id
 		JOIN entities e ON e.key = pe.entity
-		WHERE pe.entity = $1 AND e.enabled
+		WHERE pe.entity = $1 AND e.enabled AND `+relevantLink+`
 		ORDER BY pe.created_at DESC, pe.post_id
 		LIMIT 1
 		`, key).Scan(&postID, &text)

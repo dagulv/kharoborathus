@@ -434,6 +434,49 @@ func TestListUnfinishedPriority(t *testing.T) {
 	}
 }
 
+func TestCatchUpOrderRelevant(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+
+	exec(t, db, `INSERT INTO entities (key, name, kind) VALUES ('relevant', 'R', 'company'), ('noisy', 'N', 'company')`)
+
+	// The noisy query is created last, so the created_at tiebreak alone would rank it first.
+	links := []struct {
+		entity    string
+		relevance int
+		n         int
+	}{
+		{"relevant", 80, 1},
+		{"noisy", 10, 2},
+	}
+
+	ids := map[string]string{}
+	for _, l := range links {
+		post := seedPost(t, db, seed{Trusted: true})
+
+		for range l.n {
+			linked := seedPost(t, db, seed{Trusted: true})
+			exec(t, db, `INSERT INTO post_entities (post_id, entity, relevance) VALUES ($1, $2, $3)`, linked.ID, l.entity, l.relevance)
+		}
+
+		var id string
+		if err := db.QueryRow(ctx, `
+			INSERT INTO discovery_search_queries (normalized_entity, action, query) VALUES ($1, 'acquisition', $2) RETURNING id
+			`, l.entity, l.entity+" acquisition").Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+
+		exec(t, db, `INSERT INTO discovery_search_query_posts (query_id, post_id) VALUES ($1, $2)`, id, post.ID)
+		ids[l.entity] = id
+	}
+
+	store := NewStore(db)
+	got, err := store.ListUnfinished(ctx, dedupeWindow, 10)
+	if want := []string{ids["relevant"], ids["noisy"]}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("got %v, %v, want the entity with one link at 80 before the one with two links at 10: %v", got, err, want)
+	}
+}
+
 func TestSearchHeldBackLogged(t *testing.T) {
 	cases := map[string]*fakeStore{
 		"pending results": {item: testItem(), pending: 200},
