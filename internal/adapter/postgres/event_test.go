@@ -898,6 +898,65 @@ func TestListEventsFilters(t *testing.T) {
 	}
 }
 
+func TestListEventsPagesTies(t *testing.T) {
+	f := eventDB(t)
+	execAll(t, f.db, `INSERT INTO entities (key, name, kind, status) VALUES ('ericsson', 'Ericsson', 'company', 'active')`)
+
+	want := []string{
+		f.one(f.join(f.at(0), true, volvoAcquisition)),
+		f.one(f.join(f.at(0), true, volvoEarnings)),
+		f.one(f.join(f.at(0), true, discovery.ResolvedMention{Entity: "ericsson", Action: "acquisition", Relevant: true})),
+	}
+	slices.Sort(want)
+	slices.Reverse(want)
+
+	got := []string{}
+	after := ""
+
+	for range want {
+		page := f.list(domain.EventFilter{Filter: query.Filter{Limit: "1"}, After: after})
+		if len(page) != 1 {
+			t.Fatalf("page after %q = %v, want one event", after, page)
+		}
+
+		got = append(got, page[0])
+		after = page[0]
+	}
+
+	if !slices.Equal(got, want) {
+		t.Errorf("pages %v, want %v", got, want)
+	}
+
+	if rest := f.list(domain.EventFilter{After: after}); len(rest) != 0 {
+		t.Errorf("after the last page %v, want none", rest)
+	}
+}
+
+// Many events of few entities, so reading the newest page off the index beats sorting them all.
+func TestListEventsUsesStartedIndex(t *testing.T) {
+	f := eventDB(t)
+	ctx := context.Background()
+
+	execAll(t, f.db,
+		`INSERT INTO events (entity, action, started_at) SELECT 'volvo_cars', 'acquisition', now() - g * interval '1 hour' FROM generate_series(1, 5000) g`,
+		`ANALYZE`,
+	)
+
+	rows, err := f.db.Query(ctx, `EXPLAIN `+listPublicQuery(""), "", "", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.ContainsFunc(plan, func(l string) bool { return strings.Contains(l, "events_started_idx") }) {
+		t.Errorf("plan does not use events_started_idx:\n%s", strings.Join(plan, "\n"))
+	}
+}
+
 func TestGetEventHidden(t *testing.T) {
 	f := eventDB(t)
 

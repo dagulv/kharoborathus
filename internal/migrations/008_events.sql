@@ -12,6 +12,7 @@ CREATE TABLE events (
 );
 
 CREATE INDEX events_entity_action_idx ON events (entity, action, started_at);
+CREATE INDEX events_started_idx ON events (started_at, id);
 
 CREATE TABLE event_posts (
   event_id UUID NOT NULL REFERENCES events (id) ON DELETE CASCADE,
@@ -23,6 +24,7 @@ CREATE TABLE event_posts (
 CREATE INDEX event_posts_post_idx ON event_posts (post_id);
 
 ALTER TABLE discovery_search_queries ADD COLUMN event_id UUID REFERENCES events (id) ON DELETE SET NULL;
+CREATE INDEX discovery_search_queries_event_idx ON discovery_search_queries (event_id) WHERE event_id IS NOT NULL;
 
 CREATE FUNCTION event_change(id UUID) RETURNS JSONB LANGUAGE sql STABLE SET timezone = 'UTC' AS $$
   SELECT jsonb_build_object(

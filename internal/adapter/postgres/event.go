@@ -331,23 +331,39 @@ func recordMoved(ctx context.Context, tx pgx.Tx, ids []string) error {
 	return nil
 }
 
-// Each post of the event ev, and each duplicate of one. Only posts have a time t.
-const eventReports = `
-	SELECT p.url, p.source_id, p.domain_id, p.fetched_at, false AS duplicate,
-		CASE WHEN p.posted_at IS NULL OR p.posted_at > p.fetched_at THEN p.fetched_at ELSE p.posted_at END AS t
-	FROM event_posts ep
-	JOIN posts p ON p.id = ep.post_id
-	WHERE ep.event_id = ev.id
-	UNION ALL
-	SELECT d.url, d.source_id, d.domain_id, d.fetched_at, true, NULL
-	FROM event_posts ep
-	JOIN posts p ON p.id = ep.post_id
-	JOIN raw_posts o ON o.url = p.url
-	JOIN raw_posts d ON d.duplicate_of = o.id
-	WHERE ep.event_id = ev.id`
-
-// Every public event, to be narrowed with AND.
-const publicEventQuery = `
+// page narrows the public events ev before any report is read. reports is referenced twice, so
+// Postgres computes it once.
+func publicEventQuery(page string) string {
+	return `
+	WITH page AS (
+		SELECT ev.id, ev.entity, ev.action, ev.started_at FROM events ev
+		WHERE ` + publicEvent + page + `
+	), reports AS (
+		SELECT ep.event_id, p.url, p.source_id, p.domain_id, p.fetched_at, false AS duplicate,
+			CASE WHEN p.posted_at IS NULL OR p.posted_at > p.fetched_at THEN p.fetched_at ELSE p.posted_at END AS t
+		FROM page ev
+		JOIN event_posts ep ON ep.event_id = ev.id
+		JOIN posts p ON p.id = ep.post_id
+		UNION ALL
+		SELECT ep.event_id, d.url, d.source_id, d.domain_id, d.fetched_at, true, NULL
+		FROM page ev
+		JOIN event_posts ep ON ep.event_id = ev.id
+		JOIN posts p ON p.id = ep.post_id
+		JOIN raw_posts o ON o.url = p.url
+		JOIN raw_posts d ON d.duplicate_of = o.id
+	), counts AS (
+		SELECT r.event_id, min(r.t) AS earliest_at, max(r.t) AS latest_at,
+			count(*) FILTER (WHERE NOT r.duplicate) AS post_count,
+			count(*) FILTER (WHERE r.duplicate) AS duplicate_count,
+			count(DISTINCT r.source_id) AS source_count,
+			count(DISTINCT r.source_id) FILTER (WHERE s.enabled AND s.status = 'active') AS trusted_source_count
+		FROM reports r
+		JOIN sources s ON s.id = r.source_id
+		GROUP BY r.event_id
+	), firsts AS (
+		SELECT DISTINCT ON (r.event_id) * FROM reports r
+		ORDER BY r.event_id, r.fetched_at, r.duplicate, r.url
+	)
 	SELECT ev.id, e.id, ev.entity, ev.action, ev.started_at, c.earliest_at, c.latest_at,
 		c.post_count, c.duplicate_count, c.source_count, c.trusted_source_count,
 		fr.url, fr.source_id, fd.base_url, fr.fetched_at, fr.duplicate,
@@ -356,24 +372,24 @@ const publicEventQuery = `
 			JOIN post_entities pe ON pe.post_id = ep.post_id AND pe.entity = ev.entity
 			WHERE ep.event_id = ev.id
 		)
-	FROM events ev
+	FROM page ev
 	JOIN entities e ON e.key = ev.entity
-	CROSS JOIN LATERAL (
-		SELECT min(r.t) AS earliest_at, max(r.t) AS latest_at,
-			count(*) FILTER (WHERE NOT r.duplicate) AS post_count,
-			count(*) FILTER (WHERE r.duplicate) AS duplicate_count,
-			count(DISTINCT r.source_id) AS source_count,
-			count(DISTINCT r.source_id) FILTER (WHERE s.enabled AND s.status = 'active') AS trusted_source_count
-		FROM (` + eventReports + `) r
-		JOIN sources s ON s.id = r.source_id
-	) c
-	CROSS JOIN LATERAL (
-		SELECT * FROM (` + eventReports + `) r
-		ORDER BY r.fetched_at, r.duplicate, r.url
-		LIMIT 1
-	) fr
-	JOIN domains fd ON fd.id = fr.domain_id
-	WHERE ` + publicEvent
+	JOIN counts c ON c.event_id = ev.id
+	JOIN firsts fr ON fr.event_id = ev.id
+	JOIN domains fd ON fd.id = fr.domain_id`
+}
+
+// listPublicQuery takes $1 entity, $2 action, $3 limit and, after a cursor, $4 the cursor's id.
+func listPublicQuery(after string) string {
+	return publicEventQuery(`
+		AND ($1 = '' OR ev.entity = $1)
+		AND ($2 = '' OR ev.action = $2)
+		`+after+`
+		ORDER BY ev.started_at DESC, ev.id DESC
+		LIMIT $3
+		`) + `
+	ORDER BY ev.started_at DESC, ev.id DESC`
+}
 
 func scanEvent(row pgx.Row) (e domain.Event, err error) {
 	err = row.Scan(&e.ID, &e.EntityID, &e.Entity, &e.Action, &e.StartedAt, &e.EarliestAt, &e.LatestAt,
@@ -397,13 +413,7 @@ func (s *EventStore) ListPublic(ctx context.Context, f domain.EventFilter) ([]do
 		after = `AND (ev.started_at, ev.id) < (SELECT started_at, id FROM events WHERE id = $4)`
 	}
 
-	rows, err := s.db.Query(ctx, publicEventQuery+`
-		AND ($1 = '' OR ev.entity = $1)
-		AND ($2 = '' OR ev.action = $2)
-		`+after+`
-		ORDER BY ev.started_at DESC, ev.id DESC
-		LIMIT $3
-		`, args...)
+	rows, err := s.db.Query(ctx, listPublicQuery(after), args...)
 	if err != nil {
 		return nil, fmt.Errorf("err query public events: %w", err)
 	}
@@ -439,7 +449,7 @@ func (s *EventStore) checkCursor(ctx context.Context, after string) error {
 // One snapshot, so the counts match the lists. A malformed, unknown, removed or hidden id is no rows.
 func (s *EventStore) GetPublic(ctx context.Context, id string) (d domain.EventDetail, err error) {
 	err = pgx.BeginTxFunc(ctx, s.db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) (err error) {
-		d.Event, err = scanEvent(tx.QueryRow(ctx, publicEventQuery+` AND ev.id = $1`, id))
+		d.Event, err = scanEvent(tx.QueryRow(ctx, publicEventQuery(` AND ev.id = $1`), id))
 		if isInvalidText(err) {
 			err = pgx.ErrNoRows
 		}
