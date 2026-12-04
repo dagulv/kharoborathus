@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
@@ -99,4 +100,106 @@ func (s *EventStore) Join(ctx context.Context, tx pgx.Tx, post domain.Post, trus
 
 	// Two mentions can resolve to one entity and action, and sorted they sit side by side.
 	return slices.Compact(ids), nil
+}
+
+// foldEvents restores the window rule after a merge. Each event is checked against the last kept
+// one, not its neighbour, so a chain of events 6 days apart does not fold into one.
+func foldEvents(ctx context.Context, tx pgx.Tx, entity, action string) error {
+	if err := discovery.LockEvent(ctx, tx, entity, action); err != nil {
+		return err
+	}
+
+	rows, err := tx.Query(ctx, `SELECT id::text, started_at FROM events WHERE entity = $1 AND action = $2 ORDER BY started_at, id`, entity, action)
+	if err != nil {
+		return fmt.Errorf("err list events %s/%s: %w", entity, action, err)
+	}
+
+	type event struct {
+		id        string
+		startedAt time.Time
+	}
+
+	events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (e event, err error) {
+		err = row.Scan(&e.id, &e.startedAt)
+		return
+	})
+	if err != nil {
+		return fmt.Errorf("err scan events %s/%s: %w", entity, action, err)
+	}
+
+	if len(events) == 0 {
+		return nil
+	}
+
+	kept := events[0]
+
+	for _, e := range events[1:] {
+		if e.startedAt.Sub(kept.startedAt) > domain.EventWindow {
+			kept = e
+			continue
+		}
+
+		if err := foldEvent(ctx, tx, e.id, kept.id); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func foldEvent(ctx context.Context, tx pgx.Tx, id, keptID string) error {
+	if err := recordRemoved(ctx, tx, domain.ChangeEvent, id, map[string]any{"mergedInto": keptID}); err != nil {
+		return err
+	}
+
+	rows, err := tx.Query(ctx, `
+		INSERT INTO event_posts (event_id, post_id, created_at)
+		SELECT $2, post_id, created_at FROM event_posts WHERE event_id = $1
+		ON CONFLICT DO NOTHING
+		RETURNING post_id::text
+		`, id, keptID)
+	if err != nil {
+		return fmt.Errorf("err move posts of event %s: %w", id, err)
+	}
+
+	moved, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("err collect moved posts of event %s: %w", id, err)
+	}
+
+	for _, postID := range moved {
+		if err := record(ctx, tx, domain.ChangeEventPost, domain.OpCreated, keptID+":"+postID); err != nil {
+			return err
+		}
+	}
+
+	rows, err = tx.Query(ctx, `SELECT post_id::text FROM event_posts WHERE event_id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("err list posts of event %s: %w", id, err)
+	}
+
+	old, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("err collect posts of event %s: %w", id, err)
+	}
+
+	for _, postID := range old {
+		if err := recordRemoved(ctx, tx, domain.ChangeEventPost, id+":"+postID, nil); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE discovery_search_queries SET event_id = $2 WHERE event_id = $1`, id, keptID); err != nil {
+		return fmt.Errorf("err repoint queries of event %s: %w", id, err)
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM events WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("err delete event %s: %w", id, err)
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE events SET updated_at = now() WHERE id = $1`, keptID); err != nil {
+		return fmt.Errorf("err touch event %s: %w", keptID, err)
+	}
+
+	return record(ctx, tx, domain.ChangeEvent, domain.OpUpdated, keptID)
 }

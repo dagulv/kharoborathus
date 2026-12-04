@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 var (
 	volvoAcquisition = discovery.ResolvedMention{Entity: "volvo_cars", Action: "acquisition", Relevant: true}
 	volvoEarnings    = discovery.ResolvedMention{Entity: "volvo_cars", Action: "earnings", Relevant: true}
+	northAcquisition = discovery.ResolvedMention{Entity: "northvolt", Action: "acquisition", Relevant: true}
 )
 
 var eventDay0 = time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
@@ -131,6 +133,31 @@ func (f *eventFixture) eventChanges() []string {
 	}
 
 	return out
+}
+
+func (f *eventFixture) mergeEntities(from, to string) {
+	f.t.Helper()
+
+	s := NewEntityStore(f.db)
+	if err := s.MergeEntities(context.Background(), from, to); err != nil {
+		f.t.Fatalf("err merge entities: %v", err)
+	}
+}
+
+func (f *eventFixture) events(entity string) []string {
+	f.t.Helper()
+
+	rows, err := f.db.Query(context.Background(), `SELECT id::text FROM events WHERE entity = $1 ORDER BY started_at`, entity)
+	if err != nil {
+		f.t.Fatalf("err query events: %v", err)
+	}
+
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		f.t.Fatalf("err scan events: %v", err)
+	}
+
+	return ids
 }
 
 func (f *eventFixture) one(ids []string) string {
@@ -409,5 +436,140 @@ func TestJoinSetsQueryEvent(t *testing.T) {
 		if (got == nil) != (w == nil) || (got != nil && *got != *w) {
 			t.Errorf("%s query event_id = %v, want %v", name, deref(got), deref(w))
 		}
+	}
+}
+
+func TestMergeEntitiesMovesEvents(t *testing.T) {
+	f := eventDB(t)
+	id := f.one(f.join(f.at(0), true, northAcquisition))
+
+	f.mergeEntities("northvolt", "volvo_cars")
+
+	if got := f.events("volvo_cars"); !slices.Equal(got, []string{id}) {
+		t.Fatalf("volvo_cars events = %v, want [%s]", got, id)
+	}
+
+	changes := changesOf(t, f.db, domain.ChangeEvent, id)
+	if len(changes) != 2 || changes[1].Op != domain.OpUpdated {
+		t.Fatalf("event changes = %+v, want created then updated", changes)
+	}
+
+	if got := dataOf(t, changes[1])["entityKey"]; got != "volvo_cars" {
+		t.Errorf("updated entityKey = %v, want volvo_cars", got)
+	}
+}
+
+func TestMergeEntitiesFoldsEvents(t *testing.T) {
+	f := eventDB(t)
+	kept := f.one(f.join(f.at(0), true, volvoAcquisition))
+	both := f.at(3)
+	folded := f.one(f.join(both, true, northAcquisition))
+	f.one(f.join(both, true, volvoAcquisition))
+
+	before := len(f.eventChanges())
+	f.mergeEntities("northvolt", "volvo_cars")
+
+	if got := f.events("volvo_cars"); !slices.Equal(got, []string{kept}) {
+		t.Fatalf("volvo_cars events = %v, want [%s]", got, kept)
+	}
+
+	if got := f.startedAt(kept); !got.Equal(day(0)) {
+		t.Errorf("started_at = %v, want %v", got, day(0))
+	}
+
+	if n := f.count(`SELECT count(*) FROM event_posts WHERE event_id = $1`, kept); n != 2 {
+		t.Errorf("kept event posts %d, want 2", n)
+	}
+
+	removed := changesOf(t, f.db, domain.ChangeEvent, folded)
+	if last := removed[len(removed)-1]; last.Op != domain.OpRemoved || dataOf(t, last)["mergedInto"] != kept {
+		t.Errorf("last folded event change = %+v, want removed into %s", last, kept)
+	}
+
+	one(t, changesOf(t, f.db, domain.ChangeEventPost, kept+":"+both.ID), "kept event_post")
+
+	if got := changesOf(t, f.db, domain.ChangeEventPost, folded+":"+both.ID); len(got) != 2 || got[1].Op != domain.OpRemoved {
+		t.Errorf("folded event_post changes = %+v, want created then removed", got)
+	}
+
+	merge := f.eventChanges()[before:]
+	removedAt := slices.Index(merge, "event removed")
+	postAt := slices.IndexFunc(merge, func(c string) bool { return strings.HasPrefix(c, "event_post ") })
+
+	if removedAt < 0 || postAt < 0 || removedAt > postAt {
+		t.Fatalf("merge changes = %v, want event removed before any event_post change", merge)
+	}
+
+	if merge[len(merge)-1] != "event updated" {
+		t.Errorf("merge changes = %v, want event updated last", merge)
+	}
+}
+
+func TestFoldChain(t *testing.T) {
+	f := eventDB(t)
+	first := f.one(f.join(f.at(0), true, volvoAcquisition))
+	last := f.one(f.join(f.at(12), true, volvoAcquisition))
+	f.one(f.join(f.at(6), true, northAcquisition))
+
+	f.mergeEntities("northvolt", "volvo_cars")
+
+	if got := f.events("volvo_cars"); !slices.Equal(got, []string{first, last}) {
+		t.Errorf("volvo_cars events = %v, want [%s %s]", got, first, last)
+	}
+
+	if n := f.count(`SELECT count(*) FROM event_posts WHERE event_id = $1`, first); n != 2 {
+		t.Errorf("day 0 event posts %d, want 2", n)
+	}
+}
+
+func TestMergeTagFoldsEvents(t *testing.T) {
+	f := eventDB(t)
+	early := f.at(0)
+	kept := f.one(f.join(early, true, volvoAcquisition))
+	late := f.at(2)
+	folded := f.one(f.join(late, true, volvoEarnings))
+
+	s := NewTagStore(f.db)
+	if err := s.MergeTag(context.Background(), "acquisition", "earnings"); err != nil {
+		t.Fatalf("err merge tag: %v", err)
+	}
+
+	if got := f.events("volvo_cars"); !slices.Equal(got, []string{kept}) {
+		t.Fatalf("volvo_cars events = %v, want [%s]", got, kept)
+	}
+
+	if n := f.count(`SELECT count(*) FROM events WHERE id = $1 AND action = 'earnings'`, kept); n != 1 {
+		t.Errorf("kept event action not earnings")
+	}
+
+	for _, p := range []domain.Post{early, late} {
+		if n := f.count(`SELECT count(*) FROM event_posts WHERE event_id = $1 AND post_id = $2`, kept, p.ID); n != 1 {
+			t.Errorf("post %s in kept event %d times", p.ID, n)
+		}
+	}
+
+	one(t, changesOf(t, f.db, domain.ChangeEventPost, kept+":"+late.ID), "moved event_post")
+
+	if got := changesOf(t, f.db, domain.ChangeEventPost, folded+":"+late.ID); len(got) != 2 || got[1].Op != domain.OpRemoved {
+		t.Errorf("folded event_post changes = %+v, want created then removed", got)
+	}
+}
+
+func TestFoldRepointsQueries(t *testing.T) {
+	f := eventDB(t)
+	kept := f.one(f.join(f.at(0), true, volvoAcquisition))
+	folded := f.one(f.join(f.at(3), true, northAcquisition))
+
+	var query string
+	if err := f.db.QueryRow(context.Background(), `
+		INSERT INTO discovery_search_queries (normalized_entity, action, query, event_id) VALUES ('northvolt', 'acquisition', 'Northvolt köps', $1) RETURNING id
+		`, folded).Scan(&query); err != nil {
+		t.Fatalf("err insert query: %v", err)
+	}
+
+	f.mergeEntities("northvolt", "volvo_cars")
+
+	if n := f.count(`SELECT count(*) FROM discovery_search_queries WHERE id = $1 AND event_id = $2`, query, kept); n != 1 {
+		t.Errorf("query does not point at the kept event %s", kept)
 	}
 }

@@ -810,6 +810,43 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 		}
 	}
 
+	// Moved before the delete, which would cascade to them.
+	rows, err = tx.Query(ctx, `UPDATE events SET entity = $2, updated_at = now() WHERE entity = $1 RETURNING id::text, action`, from, to)
+	if err != nil {
+		return fmt.Errorf("err move events: %w", err)
+	}
+
+	type movedEvent struct {
+		id     string
+		action string
+	}
+
+	events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (e movedEvent, err error) {
+		err = row.Scan(&e.id, &e.action)
+		return
+	})
+	if err != nil {
+		return fmt.Errorf("err collect moved events: %w", err)
+	}
+
+	var actions []string
+	for _, e := range events {
+		if err := record(ctx, tx, domain.ChangeEvent, domain.OpUpdated, e.id); err != nil {
+			return err
+		}
+
+		actions = append(actions, e.action)
+	}
+
+	slices.Sort(actions)
+
+	// Sorted like Discover locks events.
+	for _, action := range slices.Compact(actions) {
+		if err := foldEvents(ctx, tx, to, action); err != nil {
+			return err
+		}
+	}
+
 	if _, err := tx.Exec(ctx, `DELETE FROM entities WHERE key = $1`, from); err != nil {
 		return fmt.Errorf("err delete entity: %w", err)
 	}

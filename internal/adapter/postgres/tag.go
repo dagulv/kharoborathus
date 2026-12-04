@@ -306,6 +306,43 @@ func (s *TagStore) MergeTag(ctx context.Context, from, to string) error {
 		return err
 	}
 
+	// Moved before the delete, which would cascade to them.
+	rows, err := tx.Query(ctx, `UPDATE events SET action = $2, updated_at = now() WHERE action = $1 RETURNING id::text, entity`, from, to)
+	if err != nil {
+		return fmt.Errorf("err move events: %w", err)
+	}
+
+	type movedEvent struct {
+		id     string
+		entity string
+	}
+
+	events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (e movedEvent, err error) {
+		err = row.Scan(&e.id, &e.entity)
+		return
+	})
+	if err != nil {
+		return fmt.Errorf("err collect moved events: %w", err)
+	}
+
+	var entities []string
+	for _, e := range events {
+		if err := record(ctx, tx, domain.ChangeEvent, domain.OpUpdated, e.id); err != nil {
+			return err
+		}
+
+		entities = append(entities, e.entity)
+	}
+
+	slices.Sort(entities)
+
+	// Sorted like Discover locks events.
+	for _, entity := range slices.Compact(entities) {
+		if err := foldEvents(ctx, tx, entity, to); err != nil {
+			return err
+		}
+	}
+
 	if _, err := tx.Exec(ctx, `DELETE FROM tags WHERE key = $1`, from); err != nil {
 		return fmt.Errorf("err delete tag: %w", err)
 	}
