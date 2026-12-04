@@ -86,7 +86,7 @@ func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, cont
 	}
 
 	for _, id := range duplicates {
-		if err = record(ctx, tx, domain.ChangeDuplicate, domain.OpCreated, id); err != nil {
+		if err = recordDuplicate(ctx, tx, id); err != nil {
 			return p, false, fmt.Errorf("err record duplicate of %s: %w", p.URL, err)
 		}
 	}

@@ -1093,6 +1093,9 @@ func TestSaveStatusRepoints(t *testing.T) {
 	d1 := create(t, s, base, "https://a.example/d1", 1)
 	d2 := create(t, s, base, "https://a.example/d2", 1)
 
+	// o was a post before a resync made it a duplicate.
+	addPost(t, db, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID}, o.URL, []string{}, "0")
+
 	for _, d := range []domain.RawPost{d1, d2} {
 		if err := s.SaveStatus(ctx, d.ID, domain.StatusDuplicate, nil, &o.ID); err != nil {
 			t.Fatal(err)
@@ -1111,8 +1114,12 @@ func TestSaveStatusRepoints(t *testing.T) {
 			t.Errorf("%s duplicateOf %v, %v, want %s", d.URL, got.DuplicateOf, err, x.ID)
 		}
 
-		c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), d.URL)
-		if c.Op != domain.OpUpdated || dataOf(t, c)["postId"] != postID {
+		changes := changesOf(t, db, domain.ChangeDuplicate, d.ID)
+		if len(changes) != 2 || changes[0].Op != domain.OpCreated {
+			t.Fatalf("%s changes %+v, want created then %s", d.URL, changes, domain.OpUpdated)
+		}
+
+		if c := changes[1]; c.Op != domain.OpUpdated || dataOf(t, c)["postId"] != postID {
 			t.Errorf("%s op %s, postId %v, want %s %s", d.URL, c.Op, dataOf(t, c)["postId"], domain.OpUpdated, postID)
 		}
 	}
@@ -1144,5 +1151,65 @@ func TestReclaimClearsDuplicateOf(t *testing.T) {
 
 	if got, err = s.GetRawPost(ctx, d.ID); err != nil || got.DuplicateOf != nil {
 		t.Errorf("stored duplicateOf %v, %v", got.DuplicateOf, err)
+	}
+}
+
+func TestSaveStatusResaveRecordsUpdated(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	o := create(t, s, base, "https://a.example/o", 1)
+	d := create(t, s, base, "https://a.example/d", 1)
+	addPost(t, db, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID}, o.URL, []string{}, "0")
+
+	for range 2 {
+		if err := s.SaveStatus(ctx, d.ID, domain.StatusDuplicate, nil, &o.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	changes := changesOf(t, db, domain.ChangeDuplicate, d.ID)
+	if len(changes) != 2 || changes[0].Op != domain.OpCreated || changes[1].Op != domain.OpUpdated {
+		t.Errorf("changes %+v, want created then updated", changes)
+	}
+}
+
+func TestSaveStatusRepointRecordsCreated(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	x := create(t, s, base, "https://a.example/x", 1)
+	o := create(t, s, base, "https://a.example/o", 1)
+	d := create(t, s, base, "https://a.example/d", 1)
+
+	if err := s.SaveStatus(ctx, d.ID, domain.StatusDuplicate, nil, &o.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	postID := addPost(t, db, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID}, x.URL, []string{}, "0")
+
+	if err := s.SaveStatus(ctx, o.ID, domain.StatusDuplicate, nil, &x.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "d")
+	if c.Op != domain.OpCreated || dataOf(t, c)["postId"] != postID {
+		t.Errorf("op %s, postId %v, want %s %s", c.Op, dataOf(t, c)["postId"], domain.OpCreated, postID)
+	}
+}
+
+func TestFindDuplicateSkipsLegacyDuplicates(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	legacy := create(t, s, base, "https://a.example/legacy", 0b1111)
+	p := create(t, s, base, "https://a.example/p", 0b1111)
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'duplicate' WHERE id = $1`, legacy.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if id, found, err := s.FindDuplicate(ctx, p); err != nil || found {
+		t.Errorf("matched an unresolved duplicate: %s, %v, %v", id, found, err)
 	}
 }

@@ -158,6 +158,28 @@ func record(ctx context.Context, tx pgx.Tx, kind, op, ref string) error {
 	return nil
 }
 
+// recordDuplicate skips a duplicate whose original is not a post yet, since saving that post records
+// it. Its first change is created, whichever original it had then.
+func recordDuplicate(ctx context.Context, tx pgx.Tx, id string) error {
+	var ready, seen bool
+	if err := tx.QueryRow(ctx, `
+		SELECT duplicate_change($1::uuid) IS NOT NULL, EXISTS (SELECT 1 FROM changes WHERE kind = $2 AND ref = $1::uuid::text)
+		`, id, domain.ChangeDuplicate).Scan(&ready, &seen); err != nil {
+		return fmt.Errorf("err snapshot duplicate %s: %w", id, err)
+	}
+
+	if !ready {
+		return nil
+	}
+
+	op := domain.OpCreated
+	if seen {
+		op = domain.OpUpdated
+	}
+
+	return record(ctx, tx, domain.ChangeDuplicate, op, id)
+}
+
 // recordRemoved snapshots the row now, so call it before the delete.
 func recordRemoved(ctx context.Context, tx pgx.Tx, kind, ref string, extra map[string]any) error {
 	if _, err := tx.Exec(ctx, `

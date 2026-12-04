@@ -168,8 +168,8 @@ func (s *RawPostStore) Reclaim(ctx context.Context, id string) (p domain.RawPost
 }
 
 // Only earlier rows count, so of two near-identical posts exactly one is the duplicate. A match
-// that is a duplicate gives its original. p's own duplicates are skipped, since a resync moves
-// p's created_at past theirs.
+// that is a duplicate gives its original, and one with no original is skipped. p's own duplicates
+// are skipped, since a resync moves p's created_at past theirs.
 func (s *RawPostStore) FindDuplicate(ctx context.Context, p domain.RawPost) (originalID string, found bool, err error) {
 	if p.Simhash == nil {
 		return "", false, nil
@@ -181,6 +181,7 @@ func (s *RawPostStore) FindDuplicate(ctx context.Context, p domain.RawPost) (ori
 			AND created_at > $1 - make_interval(days => $4)
 			AND bit_count((simhash # $3::bigint)::bit(64)) <= $5
 			AND duplicate_of IS DISTINCT FROM $2
+			AND (status <> 'duplicate' OR duplicate_of IS NOT NULL)
 		ORDER BY created_at, id
 		LIMIT 1
 		`, p.CreatedAt, p.ID, *p.Simhash, duplicateWindowDays, maxDuplicateDistance).Scan(&originalID)
@@ -230,32 +231,18 @@ func (s *RawPostStore) SaveStatus(ctx context.Context, id, status string, urgenc
 		}
 
 		for _, m := range moved {
-			if err := recordDuplicate(ctx, tx, domain.OpUpdated, m); err != nil {
+			if err := recordDuplicate(ctx, tx, m); err != nil {
 				return err
 			}
 		}
 
-		return recordDuplicate(ctx, tx, domain.OpCreated, id)
+		return recordDuplicate(ctx, tx, id)
 	})
 	if err != nil {
 		return fmt.Errorf("err save raw post status %s: %w", id, err)
 	}
 
 	return nil
-}
-
-// recordDuplicate skips a duplicate whose original is not a post yet. Saving that post records it.
-func recordDuplicate(ctx context.Context, tx pgx.Tx, op, id string) error {
-	var ready bool
-	if err := tx.QueryRow(ctx, `SELECT duplicate_change($1) IS NOT NULL`, id).Scan(&ready); err != nil {
-		return fmt.Errorf("err snapshot duplicate %s: %w", id, err)
-	}
-
-	if !ready {
-		return nil
-	}
-
-	return record(ctx, tx, domain.ChangeDuplicate, op, id)
 }
 
 // ClaimPeakSlot gives the post a slot of the current UTC day while fewer than limit are taken.
