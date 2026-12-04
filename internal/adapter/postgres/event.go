@@ -111,22 +111,23 @@ func (s *EventStore) Backfill(ctx context.Context) (int, error) {
 	}
 	defer conn.Close(ctx)
 
-	// Tag merges leave a query's action as it was, so one that is no tag key can start no event.
+	// Tag merges leave a query's action as it was, so it resolves through the merged tag's alias
+	// as Discover does. An action that is neither a tag nor an alias can start no event.
 	rows, err := conn.Query(ctx, `
-		SELECT DISTINCT p.id::text, p.source_id::text, p.posted_at, p.fetched_at, q.normalized_entity, q.action, pe.relevance,
+		SELECT DISTINCT p.id::text, p.source_id::text, p.posted_at, p.fetched_at, q.normalized_entity, tg.key, pe.relevance,
 			CASE WHEN p.posted_at IS NULL OR p.posted_at > p.fetched_at THEN p.fetched_at ELSE p.posted_at END AS t
 		FROM discovery_search_query_posts qp
 		JOIN discovery_search_queries q ON q.id = qp.query_id
 		JOIN posts p ON p.id = qp.post_id
 		JOIN post_entities pe ON pe.post_id = p.id AND pe.entity = q.normalized_entity
-		JOIN tags tg ON tg.key = q.action
+		JOIN tags tg ON tg.key = COALESCE((SELECT a.key FROM tag_aliases a WHERE a.alias = q.action), q.action)
 		WHERE q.action <> $1
 			AND NOT EXISTS (
 				SELECT 1 FROM event_posts ep
 				JOIN events ev ON ev.id = ep.event_id
-				WHERE ep.post_id = p.id AND ev.entity = q.normalized_entity AND ev.action = q.action
+				WHERE ep.post_id = p.id AND ev.entity = q.normalized_entity AND ev.action = tg.key
 			)
-		ORDER BY t, p.id::text, q.normalized_entity, q.action
+		ORDER BY t, p.id::text, q.normalized_entity, tg.key
 		`, discovery.DepthAction)
 	if err != nil {
 		return 0, fmt.Errorf("err query stored mentions: %w", err)

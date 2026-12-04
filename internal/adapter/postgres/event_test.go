@@ -1098,3 +1098,36 @@ func TestBackfillEventsTwice(t *testing.T) {
 		t.Errorf("changes = %v, want %v", got, before)
 	}
 }
+
+func TestBackfillEventsResolvesMergedActions(t *testing.T) {
+	f := eventDB(t)
+
+	execAll(t, f.db, `INSERT INTO tag_aliases (alias, key) VALUES ('buyout', 'acquisition')`)
+
+	merged := f.at(0)
+	f.mention(merged, "volvo_cars", "buyout", new(80))
+	f.mention(f.at(0), "volvo_cars", "unknown_action", new(80))
+
+	if n := f.backfill(); n != 1 {
+		t.Errorf("memberships %d, want 1", n)
+	}
+
+	var action string
+	if err := f.db.QueryRow(context.Background(), `
+		SELECT ev.action FROM events ev JOIN event_posts ep ON ep.event_id = ev.id WHERE ep.post_id = $1
+		`, merged.ID).Scan(&action); err != nil {
+		t.Fatalf("err get event of merged post: %v", err)
+	}
+
+	if action != "acquisition" {
+		t.Errorf("event action %s, want acquisition", action)
+	}
+
+	if n := f.count(`SELECT count(*) FROM events`); n != 1 {
+		t.Errorf("events %d, want 1", n)
+	}
+
+	if n := f.backfill(); n != 0 {
+		t.Errorf("second run memberships %d, want 0", n)
+	}
+}
