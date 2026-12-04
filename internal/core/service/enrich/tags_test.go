@@ -19,6 +19,7 @@ type fakeClassifier struct {
 	requests []map[string]port.NoulQuestion
 	state    map[string]string
 	l        *slog.Logger
+	onNoul   func()
 }
 
 // Scores by tag key, found in the question text.
@@ -26,6 +27,10 @@ func (f *fakeClassifier) Noul(_ context.Context, l *slog.Logger, state any, ques
 	f.l = l
 	f.requests = append(f.requests, questions)
 	f.state = state.(map[string]string)
+
+	if f.onNoul != nil {
+		f.onNoul()
+	}
 
 	if f.err != nil {
 		return nil, f.err

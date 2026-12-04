@@ -87,6 +87,38 @@ func (s Schedule) Tick(ctx context.Context, interval time.Duration) <-chan time.
 	return out
 }
 
+func (s Schedule) TickClosed(ctx context.Context, interval time.Duration) <-chan time.Time {
+	out := make(chan time.Time)
+
+	go func() {
+		defer close(out)
+
+		for {
+			now := time.Now()
+
+			if s.Active(now) {
+				if !sleep(ctx, min(interval, time.Minute)) {
+					return
+				}
+
+				continue
+			}
+
+			select {
+			case out <- now:
+			case <-ctx.Done():
+				return
+			}
+
+			if !sleep(ctx, interval) {
+				return
+			}
+		}
+	}()
+
+	return out
+}
+
 func (s Schedule) opens(t time.Time) time.Time {
 	t = t.In(s.loc())
 

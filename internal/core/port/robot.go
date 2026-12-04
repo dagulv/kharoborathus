@@ -40,4 +40,6 @@ type Request struct {
 	Prompt      string
 	Model       string
 	Temperature *float64
+	// Only enrich sets it, holding a granted peak slot.
+	Peak bool
 }

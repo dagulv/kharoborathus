@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
@@ -33,6 +34,46 @@ func TestCatchUp(t *testing.T) {
 		if _, ok := f.post(t, r.URL); !ok {
 			t.Errorf("%s not enriched", r.URL)
 		}
+	}
+}
+
+func TestPeakCatchUp(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	urgent := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	calm := f.rawPost(t, true, "https://own.example/2", domain.StatusAccepted, 0)
+	age(t, f)
+	f.score(t, urgent.ID, new(0.9), "10 minutes")
+	f.score(t, calm.ID, new(0.5), "10 minutes")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+
+	go func() { done <- f.s.Run(ctx, make(chan string), slog.New(slog.DiscardHandler)) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for time.Now().Before(deadline) {
+		if _, ok := f.post(t, urgent.URL); ok {
+			break
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cancel()
+	<-done
+
+	if _, ok := f.post(t, urgent.URL); !ok {
+		t.Error("urgent post not enriched at peak")
+	}
+
+	if _, ok := f.post(t, calm.URL); ok {
+		t.Error("non-urgent post enriched at peak")
+	}
+
+	if f.llm.calls != 1 {
+		t.Errorf("llm calls %d, want 1", f.llm.calls)
 	}
 }
 

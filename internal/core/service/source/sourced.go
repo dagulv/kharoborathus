@@ -180,7 +180,7 @@ func (s *Service) saveContent(ctx context.Context, _ *slog.Logger, p domain.RawP
 
 // A dropped id is found again by enrich's catch-up job, so a full queue is not a failure.
 func (s *Service) saveStatus(ctx context.Context, l *slog.Logger, p domain.RawPost) error {
-	if err := s.RawPostStore.SetStatus(ctx, p.ID, p.Status); err != nil || p.Status != domain.StatusAccepted {
+	if err := s.RawPostStore.SaveStatus(ctx, p.ID, p.Status, p.Urgency); err != nil || p.Status != domain.StatusAccepted {
 		return err
 	}
 

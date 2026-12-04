@@ -29,6 +29,7 @@ Grow beyond hand-picked sources without losing quality. Scale slowly and prefer 
 | [Rollout](rollout.md) | in progress | The six phases and which of them run today. |
 | [Post linking](post-linking.md) | designed | Relations between posts. Nothing writes them yet. Duplicates are dropped in step 1. |
 | [Classifier gate](classifier-gate.md) | designed | A shadow gate that flags drifting sources. Not built. |
+| [Roadmap](roadmap.md) | idea | The add-on build order, what story clustering means, and later features ranked against comparable news products. |
 
 ## Flow
 

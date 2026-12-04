@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -44,6 +45,16 @@ func (s *Service) Run(ctx context.Context, ids <-chan string, l *slog.Logger) er
 		return ctx.Err()
 	})
 
+	g.Go(func() error {
+		for range s.LLM.Schedule().TickClosed(ctx, time.Minute) {
+			if err := s.peakCatchUp(ctx, l); err != nil && ctx.Err() == nil {
+				l.Error("enrich peak catch up", "err", err)
+			}
+		}
+
+		return ctx.Err()
+	})
+
 	return g.Wait()
 }
 
@@ -52,6 +63,22 @@ func (s *Service) catchUp(ctx context.Context, l *slog.Logger) error {
 	ids, err := s.RawPosts.ListUnenriched(ctx, catchUpBatch, catchUpGap, maxRetries)
 	if err != nil {
 		return err
+	}
+
+	for _, id := range ids {
+		if err := s.Enrich(ctx, l, id); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// Urgent posts the live path skipped, for example while the cap was reached.
+func (s *Service) peakCatchUp(ctx context.Context, l *slog.Logger) error {
+	ids, err := s.RawPosts.ListUrgent(ctx, catchUpBatch, catchUpGap, urgencyMaxAge, urgencyThreshold, maxRetries, peakCap)
+	if err != nil {
+		return fmt.Errorf("err list urgent: %w", err)
 	}
 
 	for _, id := range ids {

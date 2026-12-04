@@ -31,6 +31,8 @@ type RawPost struct {
 	RetryCount int        `json:"retryCount"`
 	CreatedAt  time.Time  `json:"createdAt"`
 	FetchedAt  *time.Time `json:"fetchedAt"` // First time content arrived, NULL until then
+	Urgency    *float64   `json:"urgency"`   // Jev's score, NULL when the check did not run
+	RushedAt   *time.Time `json:"rushedAt"`  // When enrich claimed a peak slot, NULL if never
 	Title      string     `json:"title"`
 	Authors    []string   `json:"authors"`
 	PostedAt   *time.Time `json:"postedAt"`
