@@ -36,6 +36,8 @@ type RawPost struct {
 	Title      string     `json:"title"`
 	Authors    []string   `json:"authors"`
 	PostedAt   *time.Time `json:"postedAt"`
+	// The original of a duplicate, nil otherwise. A duplicate from before the pointer existed may have none.
+	DuplicateOf *string `json:"duplicateOf"`
 	// The discovery_posts row this url came from, empty for sourced posts.
 	DiscoveryPostID string `json:"discoveryPostId"`
 	// The url after redirects, set by the fetch step and never stored.

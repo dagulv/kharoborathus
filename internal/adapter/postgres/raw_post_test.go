@@ -60,7 +60,7 @@ func create(t *testing.T, s RawPostStore, p domain.RawPost, url string, hash int
 	return out
 }
 
-func TestHasDuplicate(t *testing.T) {
+func TestFindDuplicate(t *testing.T) {
 	db, s, base := rawPostDB(t)
 	ctx := context.Background()
 
@@ -69,8 +69,8 @@ func TestHasDuplicate(t *testing.T) {
 	far := create(t, s, base, "https://a.example/3", 0b11110000)
 
 	cases := map[string]struct {
-		post domain.RawPost
-		want bool
+		post  domain.RawPost
+		found bool
 	}{
 		"first of its kind":    {first, false},
 		"within three bits":    {near, true},
@@ -79,8 +79,13 @@ func TestHasDuplicate(t *testing.T) {
 	}
 
 	for name, c := range cases {
-		if got, err := s.HasDuplicate(ctx, c.post); err != nil || got != c.want {
-			t.Errorf("%s: got %v, %v", name, got, err)
+		id, found, err := s.FindDuplicate(ctx, c.post)
+		if err != nil || found != c.found {
+			t.Errorf("%s: found %v, %v", name, found, err)
+		}
+
+		if found && id != first.ID {
+			t.Errorf("%s: original %s, want %s", name, id, first.ID)
 		}
 	}
 
@@ -88,12 +93,12 @@ func TestHasDuplicate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got, err := s.HasDuplicate(ctx, near); err != nil || got {
-		t.Errorf("outside window: got %v, %v", got, err)
+	if id, found, err := s.FindDuplicate(ctx, near); err != nil || found {
+		t.Errorf("outside window: %s, %v, %v", id, found, err)
 	}
 }
 
-func TestHasDuplicateSameInstant(t *testing.T) {
+func TestFindDuplicateSameInstant(t *testing.T) {
 	db, s, base := rawPostDB(t)
 	ctx := context.Background()
 
@@ -107,11 +112,77 @@ func TestHasDuplicateSameInstant(t *testing.T) {
 
 	a.CreatedAt, b.CreatedAt = at, at
 
-	gotA, errA := s.HasDuplicate(ctx, a)
-	gotB, errB := s.HasDuplicate(ctx, b)
+	idA, gotA, errA := s.FindDuplicate(ctx, a)
+	idB, gotB, errB := s.FindDuplicate(ctx, b)
 
 	if errA != nil || errB != nil || gotA == gotB {
-		t.Errorf("exactly one must be the duplicate: a %v, b %v, %v %v", gotA, gotB, errA, errB)
+		t.Fatalf("exactly one must be the duplicate: a %v, b %v, %v %v", gotA, gotB, errA, errB)
+	}
+
+	if gotA && idA != b.ID || gotB && idB != a.ID {
+		t.Errorf("a points at %q, b at %q, want the other", idA, idB)
+	}
+}
+
+func TestFindDuplicateEarliest(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	older := create(t, s, base, "https://a.example/older", 0b1111)
+	newer := create(t, s, base, "https://a.example/newer", 0b1111)
+	p := create(t, s, base, "https://a.example/p", 0b1111)
+
+	// Inserted newest first, so the earliest is not the first row stored.
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET created_at = now() - CASE id WHEN $1::uuid THEN interval '2 hours' WHEN $2::uuid THEN interval '3 hours' END WHERE id IN ($1, $2)`, newer.ID, older.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if id, found, err := s.FindDuplicate(ctx, p); err != nil || !found || id != older.ID {
+		t.Errorf("got %s, %v, %v, want the earlier %s", id, found, err, older.ID)
+	}
+}
+
+func TestFindDuplicateResolvesChain(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	o := create(t, s, base, "https://a.example/o", 0b1111_0000_0000)
+	d := create(t, s, base, "https://a.example/d", 0b1111)
+	p := create(t, s, base, "https://a.example/p", 0b1111)
+
+	// d is within three bits of p, o is not, so only the pointer leads to o.
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'duplicate', duplicate_of = $2 WHERE id = $1`, d.ID, o.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if id, found, err := s.FindDuplicate(ctx, p); err != nil || !found || id != o.ID {
+		t.Errorf("got %s, %v, %v, want the match's original %s", id, found, err, o.ID)
+	}
+}
+
+func TestFindDuplicateSkipsOwnDuplicates(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	o := create(t, s, base, "https://a.example/o", 0b1111)
+	d := create(t, s, base, "https://a.example/d", 0b1111)
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'duplicate', duplicate_of = $2, created_at = now() - interval '1 hour' WHERE id = $1`, d.ID, o.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A resync moves o's created_at past d's.
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET created_at = now() WHERE id = $1`, o.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	o, err := s.GetRawPost(ctx, o.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if id, found, err := s.FindDuplicate(ctx, o); err != nil || found {
+		t.Errorf("o found its own duplicate: %s, %v, %v", id, found, err)
 	}
 }
 
@@ -498,7 +569,7 @@ func TestClaimRawPostAfterReclaim(t *testing.T) {
 	}
 }
 
-func TestHasDuplicateByContentTime(t *testing.T) {
+func TestFindDuplicateByContentTime(t *testing.T) {
 	_, s, base := rawPostDB(t)
 	ctx := context.Background()
 	hash := int64(0b1111)
@@ -522,12 +593,12 @@ func TestHasDuplicateByContentTime(t *testing.T) {
 		}
 	}
 
-	if dup, err := s.HasDuplicate(ctx, b); err != nil || dup {
+	if _, dup, err := s.FindDuplicate(ctx, b); err != nil || dup {
 		t.Errorf("b: %v, %v", dup, err)
 	}
 
-	if dup, err := s.HasDuplicate(ctx, a); err != nil || !dup {
-		t.Errorf("a must be the duplicate: %v, %v", dup, err)
+	if id, dup, err := s.FindDuplicate(ctx, a); err != nil || !dup || id != b.ID {
+		t.Errorf("a must be the duplicate of b %s: %s, %v, %v", b.ID, id, dup, err)
 	}
 }
 
@@ -601,7 +672,7 @@ func TestSaveStatusUrgency(t *testing.T) {
 		t.Errorf("new post urgency %v, rushedAt %v", p.Urgency, p.RushedAt)
 	}
 
-	if err := s.SaveStatus(ctx, p.ID, domain.StatusAccepted, new(0.9)); err != nil {
+	if err := s.SaveStatus(ctx, p.ID, domain.StatusAccepted, new(0.9), nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -610,7 +681,7 @@ func TestSaveStatusUrgency(t *testing.T) {
 		t.Fatalf("status %q, urgency %v, %v", got.Status, got.Urgency, err)
 	}
 
-	if err := s.SaveStatus(ctx, p.ID, domain.StatusRejected, nil); err != nil {
+	if err := s.SaveStatus(ctx, p.ID, domain.StatusRejected, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -978,4 +1049,100 @@ func sorted(ids []string) []string {
 	slices.Sort(out)
 
 	return out
+}
+
+func TestSaveStatusDuplicate(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	o := create(t, s, base, "https://a.example/o", 1)
+	waiting := create(t, s, base, "https://a.example/waiting", 1)
+
+	if err := s.SaveStatus(ctx, waiting.ID, domain.StatusDuplicate, nil, &o.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.GetRawPost(ctx, waiting.ID)
+	if err != nil || got.Status != domain.StatusDuplicate || got.DuplicateOf == nil || *got.DuplicateOf != o.ID {
+		t.Fatalf("status %q, duplicateOf %v, %v", got.Status, got.DuplicateOf, err)
+	}
+
+	if changes := changesOf(t, db, domain.ChangeDuplicate, waiting.ID); len(changes) != 0 {
+		t.Errorf("original without a post recorded %+v", changes)
+	}
+
+	postID := addPost(t, db, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID}, o.URL, []string{}, "0")
+	d := create(t, s, base, "https://a.example/d", 1)
+
+	if err := s.SaveStatus(ctx, d.ID, domain.StatusDuplicate, nil, &o.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "duplicate")
+	if c.Op != domain.OpCreated || dataOf(t, c)["postId"] != postID {
+		t.Errorf("op %s, postId %v, want %s %s", c.Op, dataOf(t, c)["postId"], domain.OpCreated, postID)
+	}
+}
+
+func TestSaveStatusRepoints(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	x := create(t, s, base, "https://a.example/x", 1)
+	o := create(t, s, base, "https://a.example/o", 1)
+	d1 := create(t, s, base, "https://a.example/d1", 1)
+	d2 := create(t, s, base, "https://a.example/d2", 1)
+
+	for _, d := range []domain.RawPost{d1, d2} {
+		if err := s.SaveStatus(ctx, d.ID, domain.StatusDuplicate, nil, &o.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	postID := addPost(t, db, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID}, x.URL, []string{}, "0")
+
+	if err := s.SaveStatus(ctx, o.ID, domain.StatusDuplicate, nil, &x.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, d := range []domain.RawPost{d1, d2} {
+		got, err := s.GetRawPost(ctx, d.ID)
+		if err != nil || got.DuplicateOf == nil || *got.DuplicateOf != x.ID {
+			t.Errorf("%s duplicateOf %v, %v, want %s", d.URL, got.DuplicateOf, err, x.ID)
+		}
+
+		c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), d.URL)
+		if c.Op != domain.OpUpdated || dataOf(t, c)["postId"] != postID {
+			t.Errorf("%s op %s, postId %v, want %s %s", d.URL, c.Op, dataOf(t, c)["postId"], domain.OpUpdated, postID)
+		}
+	}
+
+	if c := one(t, changesOf(t, db, domain.ChangeDuplicate, o.ID), "o"); c.Op != domain.OpCreated {
+		t.Errorf("o op %s, want %s", c.Op, domain.OpCreated)
+	}
+}
+
+func TestReclaimClearsDuplicateOf(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	o := create(t, s, base, "https://a.example/o", 1)
+	d := create(t, s, base, "https://a.example/d", 1)
+
+	if err := s.SaveStatus(ctx, d.ID, domain.StatusDuplicate, nil, &o.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET created_at = now() - interval '1 day' WHERE id = $1`, d.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok, err := s.Reclaim(ctx, d.ID)
+	if err != nil || !ok || got.DuplicateOf != nil {
+		t.Fatalf("reclaim ok %v, duplicateOf %v, %v", ok, got.DuplicateOf, err)
+	}
+
+	if got, err = s.GetRawPost(ctx, d.ID); err != nil || got.DuplicateOf != nil {
+		t.Errorf("stored duplicateOf %v, %v", got.DuplicateOf, err)
+	}
 }

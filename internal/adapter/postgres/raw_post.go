@@ -34,7 +34,8 @@ const rawPostColumns = `
 	discovery_post_id,
 	fetched_at,
 	urgency,
-	rushed_at`
+	rushed_at,
+	duplicate_of`
 
 // The content column, which carries what the fetch and extraction found until the post is created.
 type rawContent struct {
@@ -147,7 +148,7 @@ func (s *RawPostStore) Reclaim(ctx context.Context, id string) (p domain.RawPost
 			FOR UPDATE
 		), reset AS (
 			UPDATE raw_posts r
-			SET status = 'pending', raw_content = NULL, content = NULL, simhash = NULL, retry_count = 0, created_at = now(), urgency = NULL, rushed_at = NULL
+			SET status = 'pending', raw_content = NULL, content = NULL, simhash = NULL, retry_count = 0, created_at = now(), urgency = NULL, rushed_at = NULL, duplicate_of = NULL
 			FROM old WHERE r.id = old.id
 		)
 		SELECT `+rawPostColumns+` FROM old
@@ -161,29 +162,37 @@ func (s *RawPostStore) Reclaim(ctx context.Context, id string) (p domain.RawPost
 	}
 
 	p.Status = domain.StatusPending
-	p.Urgency, p.RushedAt = nil, nil
+	p.Urgency, p.RushedAt, p.DuplicateOf = nil, nil, nil
 
 	return p, true, nil
 }
 
-// Only earlier rows count, so of two near-identical posts exactly one is the duplicate.
-func (s *RawPostStore) HasDuplicate(ctx context.Context, p domain.RawPost) (exists bool, err error) {
+// Only earlier rows count, so of two near-identical posts exactly one is the duplicate. A match
+// that is a duplicate gives its original. p's own duplicates are skipped, since a resync moves
+// p's created_at past theirs.
+func (s *RawPostStore) FindDuplicate(ctx context.Context, p domain.RawPost) (originalID string, found bool, err error) {
 	if p.Simhash == nil {
-		return false, nil
+		return "", false, nil
 	}
 
-	if err = s.db.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM raw_posts
-			WHERE (created_at, id) < ($1, $2)
-				AND created_at > $1 - make_interval(days => $4)
-				AND bit_count((simhash # $3::bigint)::bit(64)) <= $5
-		)
-		`, p.CreatedAt, p.ID, *p.Simhash, duplicateWindowDays, maxDuplicateDistance).Scan(&exists); err != nil {
-		return false, fmt.Errorf("err check duplicate %s: %w", p.URL, err)
+	err = s.db.QueryRow(ctx, `
+		SELECT COALESCE(duplicate_of, id) FROM raw_posts
+		WHERE (created_at, id) < ($1, $2)
+			AND created_at > $1 - make_interval(days => $4)
+			AND bit_count((simhash # $3::bigint)::bit(64)) <= $5
+			AND duplicate_of IS DISTINCT FROM $2
+		ORDER BY created_at, id
+		LIMIT 1
+		`, p.CreatedAt, p.ID, *p.Simhash, duplicateWindowDays, maxDuplicateDistance).Scan(&originalID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
 	}
 
-	return exists, nil
+	if err != nil {
+		return "", false, fmt.Errorf("err find duplicate %s: %w", p.URL, err)
+	}
+
+	return originalID, true, nil
 }
 
 func (s *RawPostStore) SetStatus(ctx context.Context, id, status string) error {
@@ -194,13 +203,59 @@ func (s *RawPostStore) SetStatus(ctx context.Context, id, status string) error {
 	return nil
 }
 
-// SaveStatus writes the status and the urgency score together. A nil urgency stores NULL.
-func (s *RawPostStore) SaveStatus(ctx context.Context, id, status string, urgency *float64) error {
-	if _, err := s.db.Exec(ctx, `UPDATE raw_posts SET status = $2, urgency = $3 WHERE id = $1`, id, status, urgency); err != nil {
-		return fmt.Errorf("err save raw post status: %w", err)
+// SaveStatus writes the status, the urgency score and the duplicate's original together. A nil
+// urgency or duplicateOf stores NULL. A new original takes over the duplicates of id.
+func (s *RawPostStore) SaveStatus(ctx context.Context, id, status string, urgency *float64, duplicateOf *string) error {
+	if duplicateOf == nil {
+		if _, err := s.db.Exec(ctx, `UPDATE raw_posts SET status = $2, urgency = $3, duplicate_of = NULL WHERE id = $1`, id, status, urgency); err != nil {
+			return fmt.Errorf("err save raw post status: %w", err)
+		}
+
+		return nil
+	}
+
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE raw_posts SET status = $2, urgency = $3, duplicate_of = $4 WHERE id = $1`, id, status, urgency, *duplicateOf); err != nil {
+			return fmt.Errorf("err update status: %w", err)
+		}
+
+		rows, err := tx.Query(ctx, `UPDATE raw_posts SET duplicate_of = $2 WHERE duplicate_of = $1 RETURNING id`, id, *duplicateOf)
+		if err != nil {
+			return fmt.Errorf("err repoint duplicates: %w", err)
+		}
+
+		moved, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return fmt.Errorf("err scan repointed duplicates: %w", err)
+		}
+
+		for _, m := range moved {
+			if err := recordDuplicate(ctx, tx, domain.OpUpdated, m); err != nil {
+				return err
+			}
+		}
+
+		return recordDuplicate(ctx, tx, domain.OpCreated, id)
+	})
+	if err != nil {
+		return fmt.Errorf("err save raw post status %s: %w", id, err)
 	}
 
 	return nil
+}
+
+// recordDuplicate skips a duplicate whose original is not a post yet. Saving that post records it.
+func recordDuplicate(ctx context.Context, tx pgx.Tx, op, id string) error {
+	var ready bool
+	if err := tx.QueryRow(ctx, `SELECT duplicate_change($1) IS NOT NULL`, id).Scan(&ready); err != nil {
+		return fmt.Errorf("err snapshot duplicate %s: %w", id, err)
+	}
+
+	if !ready {
+		return nil
+	}
+
+	return record(ctx, tx, domain.ChangeDuplicate, op, id)
 }
 
 // ClaimPeakSlot gives the post a slot of the current UTC day while fewer than limit are taken.
@@ -348,6 +403,7 @@ func scanRawPost(row pgx.Row, p domain.RawPost) (domain.RawPost, error) {
 		&p.FetchedAt,
 		&p.Urgency,
 		&p.RushedAt,
+		&p.DuplicateOf,
 	); err != nil {
 		return p, err
 	}

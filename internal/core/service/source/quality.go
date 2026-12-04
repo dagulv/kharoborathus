@@ -47,12 +47,17 @@ func judge(ctx context.Context, c port.Classifier, calls *slog.Logger, title, ma
 
 // A failed check leaves the post pending for retryPending. An error never rejects a post.
 func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
-	duplicate, err := s.RawPostStore.HasDuplicate(ctx, p)
+	originalID, duplicate, err := s.RawPostStore.FindDuplicate(ctx, p)
 	if err != nil {
 		return p, err
 	}
 
-	dupIn, dupOut := map[string]any{"simhash": p.Simhash}, map[string]any{"duplicate": duplicate}
+	p.DuplicateOf = nil
+	if duplicate {
+		p.DuplicateOf = &originalID
+	}
+
+	dupIn, dupOut := map[string]any{"simhash": p.Simhash}, map[string]any{"duplicate": duplicate, "duplicateOf": p.DuplicateOf}
 
 	if duplicate {
 		s.step(ctx, p.ID, domain.StepDuplicateCheck, domain.OutcomeStopped, "near duplicate of an earlier post", dupIn, dupOut)

@@ -400,11 +400,25 @@ func TestQualityStepsDuplicate(t *testing.T) {
 	rec := newCapture()
 	s.Calls = slog.New(rec)
 
-	insertAndCheck(t, s, base, "https://a.example/1")
+	first, _ := insertAndCheck(t, s, base, "https://a.example/1")
 	p, _ := insertAndCheck(t, s, base, "https://a.example/copy")
 
 	if p.Status != domain.StatusDuplicate || rec.stepLine(p.ID) != "duplicate_check:stopped" {
 		t.Errorf("status %q, steps %q", p.Status, rec.stepLine(p.ID))
+	}
+
+	out, _ := rec.last(p.ID).attrs["response"].(map[string]any)
+	if got, _ := out["duplicateOf"].(*string); got == nil || *got != first.ID {
+		t.Errorf("duplicate_check output %v, want duplicateOf %s", out, first.ID)
+	}
+
+	if err := s.saveStatus(context.Background(), slog.New(slog.DiscardHandler), p); err != nil {
+		t.Fatal(err)
+	}
+
+	stored, err := s.RawPostStore.GetRawPost(context.Background(), p.ID)
+	if err != nil || stored.DuplicateOf == nil || *stored.DuplicateOf != first.ID {
+		t.Errorf("stored duplicateOf %v, %v, want %s", stored.DuplicateOf, err, first.ID)
 	}
 }
 

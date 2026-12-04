@@ -65,6 +65,32 @@ func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, cont
 		return p, false, fmt.Errorf("err record post %s: %w", p.URL, err)
 	}
 
+	if !inserted {
+		return p, true, nil
+	}
+
+	// Duplicates waiting on this post's raw post reach the feed now.
+	rows, err := tx.Query(ctx, `
+		SELECT d.id FROM raw_posts d
+		JOIN raw_posts o ON o.id = d.duplicate_of
+		WHERE o.url = $1
+		ORDER BY d.created_at, d.id
+		`, p.URL)
+	if err != nil {
+		return p, false, fmt.Errorf("err query duplicates of %s: %w", p.URL, err)
+	}
+
+	duplicates, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return p, false, fmt.Errorf("err scan duplicates of %s: %w", p.URL, err)
+	}
+
+	for _, id := range duplicates {
+		if err = record(ctx, tx, domain.ChangeDuplicate, domain.OpCreated, id); err != nil {
+			return p, false, fmt.Errorf("err record duplicate of %s: %w", p.URL, err)
+		}
+	}
+
 	return p, true, nil
 }
 

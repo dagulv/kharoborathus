@@ -118,6 +118,47 @@ func TestSavePostRecords(t *testing.T) {
 	}
 }
 
+func TestSavePostRecordsWaitingDuplicates(t *testing.T) {
+	db, raws, base := rawPostDB(t)
+	ctx := context.Background()
+	s := NewPostStore(db)
+
+	o := create(t, raws, base, "https://a.example/o", 1)
+	d := create(t, raws, base, "https://a.example/d", 1)
+
+	if err := raws.SaveStatus(ctx, d.ID, domain.StatusDuplicate, nil, &o.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: o.URL, Lang: "sv", Title: "t", ShortContent: "s", Content: "c"}
+
+	save := func(contentAt time.Time) domain.Post {
+		t.Helper()
+
+		var out domain.Post
+
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
+			out, _, err = s.SavePost(ctx, tx, p, contentAt)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		return out
+	}
+
+	post := save(time.Now().Add(-time.Hour))
+
+	c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "after insert")
+	if c.Op != domain.OpCreated || dataOf(t, c)["postId"] != post.ID {
+		t.Errorf("op %s, postId %v, want %s %s", c.Op, dataOf(t, c)["postId"], domain.OpCreated, post.ID)
+	}
+
+	save(time.Now().Add(time.Minute))
+
+	one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "after overwrite")
+}
+
 func TestTrusted(t *testing.T) {
 	db, _, base := rawPostDB(t)
 	ctx := context.Background()
