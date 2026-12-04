@@ -366,6 +366,73 @@ func TestListPostsEntity(t *testing.T) {
 	}
 }
 
+func TestListPostsMinRelevance(t *testing.T) {
+	db, s, volvo, _ := postsDB(t)
+
+	execAll(t, db, `INSERT INTO entities (key, name, kind, status) VALUES ('volvo_cars', 'Volvo Cars', 'company', 'active')`)
+
+	high := addPost(t, db, volvo, "https://a.example/high", []string{}, "30 minutes")
+	legacy := addPost(t, db, volvo, "https://a.example/legacy", []string{}, "20 minutes")
+	low := addPost(t, db, volvo, "https://a.example/low", []string{}, "10 minutes")
+
+	execAll(t, db,
+		fmt.Sprintf(`INSERT INTO post_entities (post_id, entity, relevance) VALUES
+			('%s', 'volvo_cars', 90), ('%s', 'volvo_cars', NULL), ('%s', 'volvo_cars', 20)`, high, legacy, low),
+	)
+
+	cases := map[string]struct {
+		minRelevance int
+		want         []string
+	}{
+		"default threshold": {domain.RelevantThreshold, []string{legacy, high}},
+		"zero lists all":    {0, []string{low, legacy, high}},
+		"above all scores":  {95, []string{legacy}},
+		"at a score":        {90, []string{legacy, high}},
+		"just above score":  {91, []string{legacy}},
+	}
+
+	for name, c := range cases {
+		f := domain.PostFilter{Entities: []string{"volvo_cars"}, MinRelevance: c.minRelevance}
+		if ids, _ := listIDs(t, s, f); !slices.Equal(ids, c.want) {
+			t.Errorf("%s: got %v, want %v", name, ids, c.want)
+		}
+	}
+}
+
+func TestPostEntitiesRelevantOnly(t *testing.T) {
+	db, s, volvo, ericsson := postsDB(t)
+
+	execAll(t, db,
+		`INSERT INTO entities (key, name, kind, status) VALUES ('volvo_cars', 'Volvo Cars', 'company', 'active'), ('northvolt', 'Northvolt', 'company', 'active'), ('legacy_co', 'Legacy', 'company', 'active')`,
+		fmt.Sprintf(`INSERT INTO post_entities (post_id, entity, relevance) VALUES
+			('%[1]s', 'volvo_cars', 90), ('%[1]s', 'northvolt', 20), ('%[1]s', 'legacy_co', NULL), ('%[2]s', 'northvolt', 20)`, volvo.ID, ericsson.ID),
+	)
+
+	want := []string{"legacy_co", "volvo_cars"}
+
+	got, err := s.GetPost(context.Background(), volvo.ID)
+	if err != nil || !slices.Equal(got.Entities, want) {
+		t.Errorf("get: %v, %v", got.Entities, err)
+	}
+
+	if got, err := s.GetPost(context.Background(), ericsson.ID); err != nil || got.Entities == nil || len(got.Entities) != 0 {
+		t.Errorf("get with only irrelevant links: %v, %v", got.Entities, err)
+	}
+
+	_, posts := listIDs(t, s, domain.PostFilter{MinRelevance: domain.RelevantThreshold, Filter: query.Filter{OrderBy: "createdAt", Order: "asc"}})
+	if len(posts) != 2 {
+		t.Fatalf("posts %d", len(posts))
+	}
+
+	if !slices.Equal(posts[0].Entities, want) {
+		t.Errorf("list volvo entities %v", posts[0].Entities)
+	}
+
+	if posts[1].Entities == nil || len(posts[1].Entities) != 0 {
+		t.Errorf("list ericsson entities %v", posts[1].Entities)
+	}
+}
+
 func TestGetPost(t *testing.T) {
 	_, s, volvo, _ := postsDB(t)
 	ctx := context.Background()

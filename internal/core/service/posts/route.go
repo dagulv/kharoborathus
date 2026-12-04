@@ -8,6 +8,7 @@ import (
 	"iter"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/lib/iterx"
@@ -48,6 +49,17 @@ func listPosts(s Store, l *slog.Logger) http.HandlerFunc {
 			return
 		}
 
+		minRelevance := domain.RelevantThreshold
+		if v := q.Get("minRelevance"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 || n > 100 {
+				http.Error(w, fmt.Sprintf("minRelevance must be an integer 0 to 100: %v", domain.ErrInvalidFilter), http.StatusBadRequest)
+				return
+			}
+
+			minRelevance = n
+		}
+
 		filter := domain.PostFilter{
 			Filter: query.Filter{
 				Limit:   q.Get("limit"),
@@ -60,6 +72,8 @@ func listPosts(s Store, l *slog.Logger) http.HandlerFunc {
 			Categories: categories,
 			Entities:   entities,
 			After:      q.Get("after"),
+
+			MinRelevance: minRelevance,
 		}
 
 		// Collected first, so a failure mid-list is a 500 and never a truncated 200.

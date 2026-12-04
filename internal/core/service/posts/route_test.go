@@ -20,10 +20,12 @@ type fakeStore struct {
 	posts  []domain.Post
 	err    error
 	filter domain.PostFilter
+	calls  int
 }
 
 func (f *fakeStore) ListPosts(_ context.Context, filter domain.PostFilter) iter.Seq2[domain.Post, error] {
 	f.filter = filter
+	f.calls++
 
 	return func(yield func(domain.Post, error) bool) {
 		for _, p := range f.posts {
@@ -136,6 +138,37 @@ func TestListPostsEntityLimit(t *testing.T) {
 
 	if w := serve(&fakeStore{}, query(maxEntities-1)); w.Code != http.StatusOK {
 		t.Errorf("%d distinct: status %d", maxEntities, w.Code)
+	}
+}
+
+func TestListPostsMinRelevanceRoute(t *testing.T) {
+	valid := map[string]int{
+		"/posts":                  domain.RelevantThreshold,
+		"/posts?minRelevance=0":   0,
+		"/posts?minRelevance=75":  75,
+		"/posts?minRelevance=100": 100,
+	}
+
+	for target, want := range valid {
+		s := &fakeStore{}
+
+		if w := serve(s, target); w.Code != http.StatusOK || s.calls != 1 || s.filter.MinRelevance != want {
+			t.Errorf("%s: status %d, calls %d, minRelevance %d, want %d", target, w.Code, s.calls, s.filter.MinRelevance, want)
+		}
+	}
+
+	for _, target := range []string{
+		"/posts?minRelevance=abc",
+		"/posts?minRelevance=-1",
+		"/posts?minRelevance=101",
+		"/posts?minRelevance=5.5",
+		"/posts?minRelevance=99999999999999999999",
+	} {
+		s := &fakeStore{}
+
+		if w := serve(s, target); w.Code != http.StatusBadRequest || s.calls != 0 {
+			t.Errorf("%s: status %d, calls %d", target, w.Code, s.calls)
+		}
 	}
 }
 
