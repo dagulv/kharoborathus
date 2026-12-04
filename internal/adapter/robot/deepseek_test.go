@@ -3,10 +3,12 @@ package adapter
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/port"
 )
 
@@ -135,6 +137,21 @@ func TestSchemaOf(t *testing.T) {
 
 	if _, err = schemaOf(classification{}); err == nil {
 		t.Error("schemaOf(non pointer) = nil error, want error")
+	}
+}
+
+// The enrich answer struct is unexported and enrich cannot see schemaOf, so this reflects its entity type directly.
+func TestAnswerSchemaRequiresScores(t *testing.T) {
+	schema, err := schemaOf(&postgres.ExtractedEntity{})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, field := range []string{"relevance", "sentiment"} {
+		if !slices.Contains(schema.Required, field) {
+			t.Errorf("required = %v, want %s", schema.Required, field)
+		}
 	}
 }
 

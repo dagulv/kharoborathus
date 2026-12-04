@@ -76,6 +76,8 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 	// Collapsed like the term, so a double or non-breaking space in the article still matches.
 	text := strings.ToLower(strings.Join(strings.Fields(article), " "))
 	candidates := make([]entityCandidate, 0, maxEntities)
+	// Every grounded term per target, so a losing candidate's term is still saved.
+	targetTerms := make(map[string][]string, maxEntities)
 
 	for _, e := range extracted[:min(len(extracted), maxEntities)] {
 		e.Key = discovery.TagKey(e.Key)
@@ -121,6 +123,7 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 		}
 
 		c := entityCandidate{ExtractedEntity: e, target: target}
+		targetTerms[target] = append(targetTerms[target], e.Term)
 
 		// One candidate per target, keeping the first one's place.
 		i := slices.IndexFunc(candidates, func(w entityCandidate) bool { return w.target == target })
@@ -159,6 +162,13 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 
 		if !ok {
 			continue
+		}
+
+		// The winner's term first, so its casing is the one kept.
+		for _, term := range append([]string{c.Term}, targetTerms[c.target]...) {
+			if err := saveTerm(ctx, tx, c.target, post.Lang, term); err != nil {
+				return nil, err
+			}
 		}
 
 		linked = append(linked, c.target)
@@ -304,19 +314,23 @@ func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Pos
 		}
 	}
 
-	if post.Lang == "" {
-		return true, status, nil
+	return true, status, nil
+}
+
+func saveTerm(ctx context.Context, tx pgx.Tx, key, lang, term string) error {
+	if lang == "" {
+		return nil
 	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO entity_terms (key, lang, term)
 		SELECT $1::text, $2::text, $3::text
 		WHERE NOT EXISTS (SELECT 1 FROM entity_terms WHERE key = $1 AND lang = $2 AND lower(term) = lower($3))
-		`, c.target, post.Lang, c.Term); err != nil {
-		return false, "", fmt.Errorf("err save term of entity %s: %w", c.target, err)
+		`, key, lang, term); err != nil {
+		return fmt.Errorf("err save term of entity %s: %w", key, err)
 	}
 
-	return true, status, nil
+	return nil
 }
 
 // Short terms must match a whole word, so AI does not ground in fair.

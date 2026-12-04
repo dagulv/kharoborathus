@@ -529,9 +529,55 @@ func TestLinkScoresNeverRewritten(t *testing.T) {
 	p := f.post(0, "en")
 
 	f.link(p, "Volvo Cars ökar.", ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(80), Sentiment: new(-0.4)})
-	f.link(p, "Volvo Cars ökar.", ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(20), Sentiment: new(0.9)})
+	again := f.link(p, "Volvo Cars ökar.", ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(20), Sentiment: new(0.9)})
 
 	f.wantScore(p, "volvo_cars", 80, -0.4)
+
+	if len(again) != 1 || again[0].Relevance == nil || *again[0].Relevance != 80 {
+		t.Errorf("second link returned %+v, want the stored relevance 80", again)
+	}
+}
+
+func TestLinkScoresNilOutranks(t *testing.T) {
+	f := entityDB(t)
+	f.seedVolvo()
+	p := f.post(0, "en")
+
+	linked := f.link(p, "Volvo Cars, alltså Volvo Car Corporation.",
+		ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(80), Sentiment: new(-0.5)},
+		ExtractedEntity{Key: "volvo_car_corporation", Name: "Volvo Car Corporation", Term: "Volvo Car Corporation", Kind: "company", Sentiment: new(0.25)},
+	)
+
+	if s := f.score(p, "volvo_cars"); s.relevance != nil || s.sentiment == nil || *s.sentiment != 0.25 {
+		t.Errorf("scores = %v, %v, want NULL, 0.25", deref(s.relevance), deref(s.sentiment))
+	}
+
+	if len(linked) != 1 || linked[0].Relevance != nil {
+		t.Errorf("linked %+v, want one link with nil relevance", linked)
+	}
+}
+
+func TestLinkSavesLosingTerms(t *testing.T) {
+	f := entityDB(t)
+	f.seedVolvo()
+	p := f.post(0, "en")
+
+	linked := f.link(p, "Volvo Cars, alltså Volvo, ökar försäljningen.",
+		ExtractedEntity{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company", Relevance: new(80), Sentiment: new(0.5)},
+		ExtractedEntity{Key: "volvo_car_corporation", Name: "Volvo Car Corporation", Term: "Volvo", Kind: "company", Relevance: new(30), Sentiment: new(-0.5)},
+	)
+
+	f.wantScore(p, "volvo_cars", 80, 0.5)
+
+	for _, term := range []string{"volvo cars", "volvo"} {
+		if n := f.count(`SELECT count(*) FROM entity_terms WHERE key = 'volvo_cars' AND lang = 'en' AND lower(term) = $1`, term); n != 1 {
+			t.Errorf("en term %q saved %d times, want once", term, n)
+		}
+	}
+
+	if len(linked) != 1 || !slices.Contains(linked[0].Names, "volvo") || !slices.Contains(linked[0].Names, "volvo cars") {
+		t.Errorf("linked %+v, want names with both terms", linked)
+	}
 }
 
 func TestLinkCapFive(t *testing.T) {
