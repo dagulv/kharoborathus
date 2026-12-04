@@ -941,6 +941,38 @@ func TestListUrgentCapFull(t *testing.T) {
 	}
 }
 
+func TestListUrgentFewestRetriesFirst(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	mk := func(url, status string, retries int, fetched string) string {
+		p := create(t, s, base, url, 1)
+		if _, err := db.Exec(ctx, `
+			UPDATE raw_posts
+			SET status = $2, urgency = 0.9, retry_count = $3, fetched_at = now() - $4::interval, created_at = now() - interval '5 hours'
+			WHERE id = $1
+			`, p.ID, status, retries, fetched); err != nil {
+			t.Fatal(err)
+		}
+
+		return p.ID
+	}
+
+	failedNewest := mk("https://a.example/failed-newest", domain.StatusFailed, 3, "10 minutes")
+	accepted := mk("https://a.example/accepted", domain.StatusAccepted, 0, "3 hours")
+	retriedNewer := mk("https://a.example/retried-newer", domain.StatusFailed, 1, "30 minutes")
+	retriedOlder := mk("https://a.example/retried-older", domain.StatusFailed, 1, "2 hours")
+
+	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{accepted, retriedNewer, retriedOlder, failedNewest}; !slices.Equal(ids, want) {
+		t.Errorf("got %v, want %v", ids, want)
+	}
+}
+
 func sorted(ids []string) []string {
 	out := slices.Clone(ids)
 	slices.Sort(out)

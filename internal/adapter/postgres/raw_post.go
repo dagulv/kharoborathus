@@ -305,7 +305,7 @@ func (s *RawPostStore) ListUrgent(ctx context.Context, limit int, minAge, maxAge
 			AND r.created_at < now() - $2::interval
 			AND r.fetched_at > now() - $3::interval
 			AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.url = r.url AND p.updated_at >= r.created_at)
-		ORDER BY r.fetched_at DESC
+		ORDER BY r.retry_count, r.fetched_at DESC
 		LIMIT $1
 		`, limit, minAge, maxAge, threshold, maxRetries, slots)
 	if err != nil {
