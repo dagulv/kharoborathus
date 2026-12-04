@@ -87,10 +87,12 @@ func (s *EventStore) Join(ctx context.Context, tx pgx.Tx, post domain.Post, trus
 			}
 		}
 
+		// A legacy query can still carry the action of a tag merged into this one.
 		if _, err := tx.Exec(ctx, `
 			UPDATE discovery_search_queries q SET event_id = $1
 			FROM discovery_search_query_posts qp
-			WHERE qp.query_id = q.id AND qp.post_id = $2 AND q.normalized_entity = $3 AND q.action = $4 AND q.event_id IS NULL
+			WHERE qp.query_id = q.id AND qp.post_id = $2 AND q.normalized_entity = $3 AND q.event_id IS NULL
+				AND (q.action = $4 OR q.action IN (SELECT alias FROM tag_aliases WHERE key = $4))
 			`, id, post.ID, m.Entity, m.Action); err != nil {
 			return nil, fmt.Errorf("err link queries to event %s: %w", id, err)
 		}

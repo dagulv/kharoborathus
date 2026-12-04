@@ -1105,7 +1105,7 @@ func TestBackfillEventsResolvesMergedActions(t *testing.T) {
 	execAll(t, f.db, `INSERT INTO tag_aliases (alias, key) VALUES ('buyout', 'acquisition')`)
 
 	merged := f.at(0)
-	f.mention(merged, "volvo_cars", "buyout", new(80))
+	q := f.mention(merged, "volvo_cars", "buyout", new(80))
 	f.mention(f.at(0), "volvo_cars", "unknown_action", new(80))
 
 	if n := f.backfill(); n != 1 {
@@ -1121,6 +1121,15 @@ func TestBackfillEventsResolvesMergedActions(t *testing.T) {
 
 	if action != "acquisition" {
 		t.Errorf("event action %s, want acquisition", action)
+	}
+
+	var queryEvent *string
+	if err := f.db.QueryRow(context.Background(), `SELECT event_id::text FROM discovery_search_queries WHERE id = $1`, q).Scan(&queryEvent); err != nil {
+		t.Fatalf("err get query: %v", err)
+	}
+
+	if want := f.one(f.events("volvo_cars")); queryEvent == nil || *queryEvent != want {
+		t.Errorf("aliased query event %v, want %s", deref(queryEvent), want)
 	}
 
 	if n := f.count(`SELECT count(*) FROM events`); n != 1 {
