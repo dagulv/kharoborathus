@@ -13,6 +13,7 @@ Identifiers are general. Any entity can carry any kind of identifier. Listed com
 ## Goals
 
 - A weekly job loads every share whose issuer asked for a listing on a Nordic venue, from ESMA FIRDS, and its issuer from GLEIF.
+- A one-off backfill replays a monthly FIRDS file from January 2018, so listing history starts there and not at the first import.
 - One entity per issuer LEI. Every share class of the company is listed on it.
 - Each identifier has a validity range, and old identifiers stay as history.
 - `GET /entities` and `GET /entities/{key}` return the identifiers.
@@ -25,6 +26,8 @@ Identifiers are general. Any entity can carry any kind of identifier. Listed com
 - Tickers. FIRDS has none and the free sources that do are unofficial. The schema takes them later, see [roadmap](../../kb/roadmap.md) item 3, Wikidata ids.
 - Venues outside the Nordics.
 - Daily FIRDS delta files.
+- History of legal names and organization numbers. GLEIF only serves current values.
+- Listing history before 2018. FIRDS starts then.
 - Using identifiers in linking to tell same-name companies apart. Requirement 1 lists it, but it is its own step.
 - Editing identifiers by hand in the admin.
 - Unlisted companies, bonds, funds and other instruments.
@@ -103,18 +106,34 @@ ESMA allows reuse when ESMA is named as the source. GLEIF data is CC0. The publi
 
 ### The job
 
-It runs in the api process, like log pruning, and ticks once a day.
+It runs in the api process, like log pruning, and ticks once a day. Each tick imports every **due** publication, oldest first:
 
-1. Ask FIRDS for the newest `FULINS_E` publication.
-2. Stop if `identifier_imports` already has that publication.
-3. Download its parts to a temp file, check the checksum, and stream the XML. Never hold a whole part in memory.
-4. Group the kept records by issuer LEI.
-5. Fetch the LEIs from GLEIF in batches. A LEI GLEIF does not return is skipped this run and logged.
-6. Apply each company in its own transaction, as below.
-7. Close the rows the file no longer has, as below.
-8. Write the publication to `identifier_imports` with its counts.
+- With no import yet, the due publications are the first `FULINS_E` publication of each month from January 2018, then the newest one. That is the history backfill below.
+- After that, the due publications are those newer than the newest import. In practice, the newest weekly file.
 
-A failed run writes nothing to `identifier_imports`, so the next tick retries it. Requests go through the `calls` logger, like other third-party calls.
+For each due publication:
+
+1. Download its parts to a temp file, check the checksum, and stream the XML. Never hold a whole part in memory.
+2. Group the kept records by issuer LEI.
+3. Fetch the LEIs from GLEIF in batches. A LEI GLEIF does not return is skipped this run and logged. Its listings still count as kept, so they are not closed.
+4. Check the close guard, as below.
+5. Apply each company in its own transaction, as below.
+6. Close the rows the file no longer has, as below.
+7. Write the publication to `identifier_imports` with its date and counts.
+
+A failed publication writes nothing to `identifier_imports` and stops the tick, so newer ones wait. The next tick retries it. Requests go through the `calls` logger, like other third-party calls.
+
+### History backfill
+
+ESMA still serves the weekly full files back to January 2018. Replaying them gives the history the first file alone cannot: shares delisted before the first import, and ISINs that moved between companies.
+
+- One publication per month, the first of each month, from January 2018. About 107 publications of about 12 MB each. A weekly replay would be four times the downloads for little more precision.
+- Each one runs through the same steps as a weekly import. A listing closes at the first replayed publication it is missing from, so a delisting date is precise to about a month. A record's own `TermntnDt`, when present, is exact.
+- The close guard applies too. Monthly delistings are well under 5% of about 1,400 listings, so only a bad file trips it.
+- Old files use the same element names under another namespace, `DRAFT13auth.017.001.01` in 2018 and `auth.017.001.02` today. Their dates lack a zone, such as `2016-07-22T00:00:00`. The parser matches local element names only, and reads a date without a zone as UTC.
+- GLEIF serves inactive and retired LEIs, so delisted companies get their names and organization numbers. Those are today's values. GLEIF has no history of them.
+- Progress is the `identifier_imports` table. A restart resumes at the oldest missing month.
+- Entities are created and updated as the replay goes, so the change feed shows the history in replay order, at the time of the replay. The validity dates carry the real times.
 
 ### Applying a company
 
@@ -151,7 +170,7 @@ Then, in the same transaction, with the entity locked as `lockEntity` does:
 
 After every company is applied, each open `isin` row from `firds` whose ISIN and venue are not in the kept records gets `valid_to` set to the publication date, and its entity gets `entity updated`. One transaction per entity.
 
-A short or badly parsed file would close hundreds of listings with false end dates, and closed rows never change. So before applying anything, the job counts the open `firds` rows the file would close. If that is more than 5% of them, it aborts the run, logs an error and writes nothing. The next tick fails the same way until someone looks. A normal week delists a handful of shares.
+A short or badly parsed file would close hundreds of listings with false end dates, and closed rows never change. So before applying anything, the job counts the open `firds` rows the file would close. If that is more than 5% of them, it aborts the publication, logs an error and writes nothing. With no open rows, the guard passes. The next tick fails the same way until someone looks. A normal week delists a handful of shares.
 
 A delisted company keeps its entity and its `lei` and `org_number` rows. Only its listings close.
 
@@ -211,7 +230,8 @@ CREATE INDEX entity_identifiers_value_idx ON entity_identifiers (scheme, value);
 CREATE INDEX entity_identifiers_entity_idx ON entity_identifiers (entity);
 
 CREATE TABLE identifier_imports (
-  publication TEXT PRIMARY KEY,
+  publication TEXT PRIMARY KEY, -- FULINS_E_<yyyymmdd>
+  published_on DATE NOT NULL,
   companies INT NOT NULL,
   created INT NOT NULL,
   updated INT NOT NULL,
@@ -241,7 +261,7 @@ The events design on `claude/events` claims `008_events.sql`. This one is `009_i
 - The migration only adds tables and replaces `entity_change`. The old api keeps working.
 - An old api merge deletes `from`'s identifiers by cascade. The next import restores them on `to` by ISIN. Avoid admin merges during the deploy, as before.
 - The first start records one `entity updated` per entity through `Reconcile`.
-- The first import creates about 1,400 entities and their `entity created` changes in one run.
+- The first tick runs the backfill, about 107 publications. It creates about 1,400 entities plus the companies delisted since 2018, with their changes. Expect it to take hours. The api serves as usual meanwhile.
 - A rollback leaves the tables unused.
 
 ## Calls made without asking
@@ -264,12 +284,15 @@ The events design on `claude/events` claims `008_events.sql`. This one is `009_i
 - New legal names add terms. Key and name never change after creation.
 - All upper case GLEIF names are title cased, except words of 3 letters or fewer.
 - A run that would close more than 5% of open listings aborts.
+- The backfill replays one file a month, not every week, and keeps the close guard.
+- The backfill and the weekly import are one code path, driven by which publications are due.
 
 ## Left to the builder
 
 - The XML streaming code and the temp file handling.
 - The GLEIF batch size. 100 LEIs a request is a starting point. Check the API's page size limit.
 - Where the job lives: a new service package or the entities service.
+- How the FIRDS file list is paged over nine years. The list endpoint caps rows per request.
 - The exact legal form list, starting from the one above.
 - Test layout. DB tests run on the embedded Postgres. The FIRDS and GLEIF clients take fixture files in tests.
 
@@ -280,6 +303,8 @@ The events design on `claude/events` claims `008_events.sql`. This one is `009_i
 | Nordic venues | `XSTO`, `SSME`, `FNSE`, `XSAT`, `XNGM`, `NMTF`, `XHEL`, `FNFI`, `XCSE`, `DSME`, `FNDK`, `XOSL`, `XOAS`, `MERK`, `XICE`, `FNIS` | Main markets and growth markets of the Nordic exchanges, checked against ISO 10383. Nordic@Mid `DSTO` and auction `MSTO` are trading segments, not listings. |
 | Share CFI prefix | `ES` | Shares, not funds or depositary receipts. |
 | Job tick | 24 hours | The full file comes weekly, a daily tick catches it within a day. |
+| Backfill start | January 2018 | The oldest FIRDS full file. |
+| Backfill step | First publication of each month | A delisting date within a month, at a quarter of the weekly downloads. |
 | GLEIF batch | 100 | Starting value, see Left to the builder. |
 | Lookup default time | Now | Valid now, so upcoming listings wait. |
 | Close guard | 5% of open `firds` rows | A normal week delists a handful. More means a bad file. |

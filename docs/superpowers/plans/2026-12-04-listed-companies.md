@@ -2,12 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A weekly job loads Nordic listed shares from ESMA FIRDS and their issuers from GLEIF as entities with identifiers, which the entities API returns and can look up, and the change feed carries.
+**Goal:** A weekly job loads Nordic listed shares from ESMA FIRDS and their issuers from GLEIF as entities with identifiers, after a one-off monthly replay from January 2018. The entities API returns and looks up the identifiers, and the change feed carries them.
 
 **Architecture:**
 - **Store.** One general `entity_identifiers` table, rows with validity, plus `identifier_imports` and `entity_merge_dismissals`. `entity_change` gains `identifiers`.
 - **Sources.** A FIRDS adapter lists, downloads and streams the equity full file into listings. A GLEIF adapter turns LEIs into issuers.
-- **Job.** A service ticks daily, skips an imported publication, guards against mass closing, applies each company in its own transaction, then closes missing listings.
+- **Job.** A service ticks daily and imports every due publication oldest first: the monthly backfill from 2018 on the first run, then each new weekly file. Per publication it guards against mass closing, applies each company in its own transaction, then closes missing listings.
 - **Read side.** Public `identifiers` and `?identifier=&at=` on `GET /entities`. Admin shows identifiers, merge suggestions and the last import.
 
 **Tech Stack:** Go, pgx v5, tern migrations, Postgres 18, `encoding/xml` streaming, `archive/zip`, SvelteKit admin.
@@ -22,7 +22,7 @@
 - **Valid at t** means `(valid_from IS NULL OR valid_from <= t) AND (valid_to IS NULL OR valid_to > t)`.
 - **Nordic venues** `XSTO SSME FNSE XSAT XNGM NMTF XHEL FNFI XCSE DSME FNDK XOSL XOAS MERK XICE FNIS`. **Share CFI prefix** `ES`. Only records with `IssrReq` `true`.
 - **Close guard** aborts when closing more than 5% of open `firds` rows.
-- **Job tick** 24 hours. **GLEIF batch** 100.
+- **Job tick** 24 hours. **GLEIF batch** 100. **Backfill** the first publication of each month from 2018-01.
 - **Imported entities** `kind` `company`, `status` `active`, `enabled` true, `focus` false. Key and name never change after creation.
 - **Third-party requests** log through the `calls` logger in `cmd/main.go`.
 - **DB tests** run on the embedded Postgres: `env -u TEST_POSTGRES_CONN go test ...`. Never read `.env`. No test hits the network.
@@ -146,17 +146,16 @@
 - Test: `internal/adapter/postgres/identifier_test.go`
 
 **Interfaces:**
-- Produces: `domain.ListingKey{ISIN, Venue string}`. `domain.IdentifierImport{Publication string; Companies, Created, Updated, Closed int; FinishedAt time.Time}` with camelCase JSON.
-- `(s *IdentifierStore) Imported(ctx, publication string) (bool, error)`.
+- Produces: `domain.ListingKey{ISIN, Venue string}`. `domain.IdentifierImport{Publication string; PublishedOn time.Time; Companies, Created, Updated, Closed int; FinishedAt time.Time}` with camelCase JSON. `identifier_imports` has the spec's `published_on DATE` column.
 - `(s *IdentifierStore) Closing(ctx, kept []domain.ListingKey) (closing, open int, err error)`: open `firds` `isin` rows not in `kept`, and all open `firds` `isin` rows.
 - `(s *IdentifierStore) CloseMissing(ctx, kept []domain.ListingKey, published time.Time) (int, error)`: one transaction per entity, `entity updated` each.
 - `(s *IdentifierStore) FinishImport(ctx, imp domain.IdentifierImport) error`.
-- `(s *IdentifierStore) LastImport(ctx) (*domain.IdentifierImport, error)`: nil when none.
+- `(s *IdentifierStore) LastImport(ctx) (*domain.IdentifierImport, error)`: newest by `published_on`, nil when none.
 
 - [ ] **Step 1: Write the failing tests.**
   - `TestClosingCounts`: 3 open `firds` rows, `kept` has 2, gives closing 1 and open 3. `gleif` rows and closed rows are not counted.
   - `TestCloseMissing`: the missing row gets `valid_to` = `published`, the entity records one `entity updated`, the `lei` row stays open. A kept row stays open.
-  - `TestImportRecord`: `Imported` is false, then true after `FinishImport`. `LastImport` returns the newest by `finished_at`, nil on an empty table.
+  - `TestImportRecord`: `LastImport` is nil on an empty table. After `FinishImport` of 2018-01-06 then 2018-02-03, it returns 2018-02-03.
 - [ ] **Step 2: Run** `env -u TEST_POSTGRES_CONN go test ./internal/adapter/postgres -run 'Closing|CloseMissing|ImportRecord'`. Expected: FAIL.
 - [ ] **Step 3: Implement.** Pass `kept` as two parallel arrays to `unnest`.
 - [ ] **Step 4: Run the same command.** Expected: PASS.
@@ -172,15 +171,16 @@
 - Produces, firds:
   - `firds.Venues` holding the 16 Nordic MICs.
   - `firds.Publication{Date time.Time; Files []File}` and `File{Name, URL, Checksum string}`.
-  - `firds.Client{BaseURL string; HTTP *http.Client; Calls *slog.Logger}`. `(c Client) Latest(ctx) (Publication, error)` queries `/solr/esma_registers_firds_files/select` with `q=file_name:FULINS_E*`, a `publication_date` range of the last 14 days, `wt=json`, and keeps the newest date's files. Its name is `FULINS_E_<yyyymmdd>`.
+  - `firds.Client{BaseURL string; HTTP *http.Client; Calls *slog.Logger}`. `(c Client) Publications(ctx, from, to time.Time) ([]Publication, error)` queries `/solr/esma_registers_firds_files/select` with `q=file_name:FULINS_E*`, a `publication_date` range, `wt=json`, paged by year, and groups files by date, oldest first. A publication's name is `FULINS_E_<yyyymmdd>`.
   - `(c Client) Listings(ctx, p Publication) ([]domain.Listing, error)` downloads each file to a temp file, checks the md5 against `checksum`, and calls `Parse`.
   - `firds.Parse(r io.Reader, venues []string) ([]domain.Listing, error)` streams `RefData` elements with `xml.Decoder` and keeps the spec's filter.
 - Produces, gleif: `gleif.Client{BaseURL string; HTTP *http.Client; Calls *slog.Logger}`. `(c Client) Issuers(ctx, leis []string) (map[string]domain.Issuer, error)` calls `/api/v1/lei-records?filter[lei]=<comma list>&page[size]=100` in batches of 100. It reads `entity.legalName.name`, `.language`, `entity.registeredAs` and `entity.jurisdiction`.
 
-- [ ] **Step 1: Write the fixture.** Six `RefData` records in the FIRDS shape seen in the spec. Volvo B on `XSTO` with `IssrReq` true. Volvo B on `DUSD` with `IssrReq` false. Volvo B on `MSTO` with `IssrReq` true. A fund `CI...` on `XSTO`. A terminated share on `SSME` with `TermntnDt`. Nokia on `XHEL` and `XSTO`.
+- [ ] **Step 1: Write the fixture.** Six `RefData` records in the FIRDS shape seen in the spec. Volvo B on `XSTO` with `IssrReq` true. Volvo B on `DUSD` with `IssrReq` false. Volvo B on `MSTO` with `IssrReq` true. A fund `CI...` on `XSTO`. A terminated share on `SSME` with `TermntnDt`. Nokia on `XHEL` and `XSTO`. Add `testdata/fulins_e_2018.xml` with one `XSTO` share under the `DRAFT13auth.017.001.01` namespace and `FrstTradDt` `2016-07-22T00:00:00`.
 - [ ] **Step 2: Write the failing tests.**
   - `TestParse`: gives Volvo B on `XSTO`, the terminated share with `Terminated`, Nokia twice, and nothing else.
-  - `TestLatest`: an `httptest` solr answer with two dates gives the newer date's two files, sorted by name.
+  - `TestParse2018`: the old file parses to one listing with `FirstTrade` 2016-07-22 00:00 UTC.
+  - `TestPublications`: an `httptest` solr answer with files on two dates gives two publications, oldest first, each with its files sorted by name.
   - `TestListingsChecksum`: a served zip whose md5 differs from `checksum` errors.
   - `TestIssuers`: 150 LEIs make two requests, of 100 and 50. Fields map as above. A LEI missing from the answer is missing from the map.
   - `TestIssuersError`: a 500 answer errors.
@@ -198,17 +198,21 @@
 
 **Interfaces:**
 - Consumes: Task 5, Task 6 and Task 7.
-- Produces: `identifiers.Job{Listings ListingSource; Issuers IssuerSource; Store Store; Now func() time.Time; Log *slog.Logger}` with small interfaces for each dependency. `(j Job) RunOnce(ctx) error`. `(j Job) Run(ctx)` ticks with `schedule.Always.Tick(ctx, 24*time.Hour)` and logs errors, like `logs.Prune`.
+- Produces: `identifiers.Job{Files FileSource; Issuers IssuerSource; Store Store; Now func() time.Time; Log *slog.Logger}` with small interfaces for each dependency. `FileSource` has `Publications` and `Listings` from Task 7.
+- `due(all []firds.Publication, last *domain.IdentifierImport) []firds.Publication`: with `last` nil, the first publication of each month from 2018-01 plus the newest. Otherwise those dated after `last.PublishedOn`. Oldest first, no duplicates. `(j Job) RunOnce(ctx) error`. `(j Job) Run(ctx)` ticks with `schedule.Always.Tick(ctx, 24*time.Hour)` and logs errors, like `logs.Prune`.
 
 - [ ] **Step 1: Write the failing tests** with fakes for each interface.
-  - `TestRunOnceSkipsImported`: `Imported` true means no download and no writes.
+  - `TestDueBackfill`: weekly publications from 2018-01-06 to 2018-03-31 with no import give 2018-01-06, 2018-02-03, 2018-03-03 and 2018-03-31.
+  - `TestDueAfterImport`: with the last import on 2026-11-21, publications on 2026-11-21 and 2026-11-28 give only 2026-11-28.
+  - `TestRunOnceNothingDue`: no due publication means no download and no writes.
+  - `TestRunOnceOldestFirst`: two due publications import in date order. A failure on the first stops the tick before the second.
   - `TestRunOnceGroupsByLEI`: three listings for two LEIs make two `ApplyCompany` calls, with every listing of the LEI.
   - `TestRunOnceSkipsMissingIssuer`: a LEI absent from `Issuers` is not applied and is logged. `kept` still holds its listings, so they are not closed.
   - `TestRunOnceCloseGuard`: `Closing` returning 20 of 100 aborts before any `ApplyCompany`, and `FinishImport` is not called. 5 of 100 proceeds.
   - `TestRunOnceRecordsCounts`: `FinishImport` gets the publication name and the created, updated and closed counts.
   - `TestRunOnceFailureNotRecorded`: an `ApplyCompany` error stops the run without `FinishImport`.
 - [ ] **Step 2: Run** `go test ./internal/core/service/identifiers`. Expected: FAIL.
-- [ ] **Step 3: Implement `RunOnce` in the spec's order:** latest publication, imported check, listings, group, issuers, close guard, apply, close missing, finish. A guard ratio above `0.05` aborts. With no open rows, the guard passes.
+- [ ] **Step 3: Implement `RunOnce` in the spec's order:** publications since 2018-01-01, last import, due, then per publication: listings, group, issuers, close guard, apply, close missing, finish. A guard ratio above `0.05` aborts. With no open rows, the guard passes.
 - [ ] **Step 4: Run the same command.** Expected: PASS.
 - [ ] **Step 5: Wire it in `cmd/main.go`** as a `g.Go` worker. The FIRDS base URL is `https://registers.esma.europa.eu` for the list and the download links come from the list. GLEIF is `https://api.gleif.org`. Both use the `calls` logger. `go build ./...` passes.
 - [ ] **Step 6: Document** identifiers, the job, matching and the API in `docs/kb/entities.md`. Name ESMA and GLEIF as the sources there. Mark step 5 built and answer the source question in `docs/kb/roadmap.md`.
