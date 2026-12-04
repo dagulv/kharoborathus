@@ -60,7 +60,7 @@ func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, events []Keyword
 			entity:     match.Key,
 			action:     action,
 			query:      e.Query,
-			searchable: match.Status == domain.StatusActive || match.Focus,
+			searchable: (match.Status == domain.StatusActive || match.Focus) && match.IsRelevant(),
 		})
 	}
 
@@ -109,7 +109,7 @@ func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, events []Keyword
 		return f, nil
 	}
 
-	focused := slices.DeleteFunc(slices.Clone(linked), func(l domain.LinkedEntity) bool { return !l.Focus })
+	focused := slices.DeleteFunc(slices.Clone(linked), func(l domain.LinkedEntity) bool { return !l.Focus || !l.IsRelevant() })
 	slices.SortFunc(focused, func(a, b domain.LinkedEntity) int { return cmp.Compare(a.Key, b.Key) })
 
 	for _, l := range focused {

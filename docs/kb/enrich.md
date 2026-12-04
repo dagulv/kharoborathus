@@ -23,7 +23,7 @@ Step 2 of the event chain. Turns each accepted raw post into a post with a summa
 2. Step 1's last stage sends each accepted id to step 2 without blocking. A full queue drops it for the catch-up job.
 3. `Enrich` takes a raw post that is `accepted`, or `failed` with fewer than 10 retries. It skips one whose url has a post updated since the raw post was made. A stale post is overwritten in place. Outside the off-peak window it leaves the post alone, unless the post is urgent.
 4. Jev runs in two stages before DeepSeek, see [categories](categories.md). Categories score first, and 0.5 or more matches. A tag whose categories all missed is dropped. The other classifiable tags score next, and 0.8 or more tags the post. Both stages ask in batches of 50. A classifiable tag is enabled and active, or proposed and recent. Without Jev, posts get proposed keys only.
-5. One DeepSeek call returns the summary, up to 5 tag proposals, up to 8 entities and up to 5 events.
+5. One DeepSeek call returns the summary, up to 5 tag proposals, up to 5 entities with a relevance and a sentiment each, and up to 5 events.
 6. One transaction:
    - Trusted posts save their proposals: new keys become `proposed` tags with their categories, and proposed keys get their term and go on the post.
    - The post is saved. An empty summary falls back to a 280-character excerpt.

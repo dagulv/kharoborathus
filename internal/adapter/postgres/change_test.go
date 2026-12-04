@@ -483,10 +483,14 @@ func TestSnapshots(t *testing.T) {
 	}
 
 	pe := f.snapshot(`SELECT post_entity_change($1::uuid, $2::uuid)`, f.postID, f.entityID)
-	assertKeys(t, "post_entity", pe, "postId", "entityId", "entityKey", "createdAt")
+	assertKeys(t, "post_entity", pe, "postId", "entityId", "entityKey", "relevance", "sentiment", "createdAt")
 
 	if pe["postId"] != f.postID || pe["entityId"] != f.entityID || pe["entityKey"] != "volvo_cars" {
 		t.Errorf("post_entity postId, entityId, entityKey = %v, %v, %v", pe["postId"], pe["entityId"], pe["entityKey"])
+	}
+
+	if pe["relevance"] != nil || pe["sentiment"] != nil {
+		t.Errorf("post_entity of an old link relevance, sentiment = %v, %v, want null", pe["relevance"], pe["sentiment"])
 	}
 
 	source := f.snapshot(`SELECT source_change($1::uuid)`, f.discoveredID)
@@ -509,6 +513,20 @@ func TestSnapshots(t *testing.T) {
 
 	if got := sortedStrings(t, tag["aliases"]); !slices.Equal(got, []string{"battery"}) {
 		t.Errorf("tag aliases = %v, want [battery]", got)
+	}
+}
+
+func TestPostEntitySnapshotCarriesScores(t *testing.T) {
+	f := changeDB(t)
+
+	if _, err := f.db.Exec(context.Background(), `UPDATE post_entities SET relevance = 80, sentiment = -0.5 WHERE post_id = $1`, f.postID); err != nil {
+		t.Fatalf("err score link: %v", err)
+	}
+
+	pe := f.snapshot(`SELECT post_entity_change($1::uuid, $2::uuid)`, f.postID, f.entityID)
+
+	if pe["relevance"] != float64(80) || pe["sentiment"] != float64(-0.5) {
+		t.Errorf("post_entity relevance, sentiment = %v, %v, want 80, -0.5", pe["relevance"], pe["sentiment"])
 	}
 }
 

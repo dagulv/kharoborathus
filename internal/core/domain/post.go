@@ -84,6 +84,8 @@ type PostFilter struct {
 	Tags       []string `query:"tag"`
 	Categories []string `query:"category"`
 	Entities   []string `query:"entity"`
+	// Entity links scored below this are ignored. Unscored legacy links always count.
+	MinRelevance int
 	// A keyset cursor: the id of the last post already seen. Only valid with the default order.
 	After string `query:"after"`
 }

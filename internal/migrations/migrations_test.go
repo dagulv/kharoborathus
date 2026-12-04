@@ -247,7 +247,7 @@ func TestFilesListsMigrations(t *testing.T) {
 		t.Fatalf("err glob: %v", err)
 	}
 
-	want := []string{"001_init.sql", "002_post_trace.sql", "003_categories.sql", "004_entities.sql", "005_changes.sql", "006_urgency.sql"}
+	want := []string{"001_init.sql", "002_post_trace.sql", "003_categories.sql", "004_entities.sql", "005_changes.sql", "006_urgency.sql", "007_relevance.sql"}
 	if !slices.Equal(got, want) {
 		t.Errorf("files = %v, want %v", got, want)
 	}

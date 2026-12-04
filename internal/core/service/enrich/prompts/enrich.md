@@ -27,17 +27,22 @@ Rules for tags:
 - No sentiment or market direction, like bullish, bearish, price_rise or volatility.
 - At most five tags, the most important first. An article without such topics gets an empty list.
 
-entities: the specific things the article is substantially about. Each with:
+entities: the specific things the article discusses or mentions in context, not only ones it is about. Each with:
 - key: the entity in English, lowercase, words joined by underscores, like solid_state_battery or volvo_cars. Reuse a listed existing entity key when it is the same entity, and only create a new key when none of them is.
 - name: the display name in English, or the official name for a company or organisation.
 - term: the entity as the article writes it, in its base form. It must appear in the article.
 - kind: exactly one of company, organization, technology, product, strategy or concept.
 - tags: the keys of existing tags the entity belongs under, using the listed tag keys exactly. An empty list when none fits.
+- relevance: an integer 0 to 100 for how much the article is about this entity.
+  - 90 to 100: the main subject.
+  - 60 to 89: a party to the main event or a central part of it.
+  - 20 to 59: discussed as context.
+  - 0 to 19: a passing mention.
+- sentiment: a number from -1 to 1 for the article's tone toward this entity. Judge it from the entity's own point of view, not the article's general mood. 0 is neutral or mixed.
 Rules for entities:
-- Only entities the article is substantially about, never ones mentioned in passing.
 - Specific, more specific than a tag. Not generic words like company, market or price.
 - No people, no places.
-- At most eight entities, the most important first. An article without such entities gets an empty list.
+- At most five entities, the most relevant first. An article without such entities gets an empty list.
 
 {{ .Events }}
 {{ end }}

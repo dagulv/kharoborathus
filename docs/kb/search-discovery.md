@@ -25,9 +25,9 @@ Searches the web with the Brave Search API for other sources on events found in 
 4. Actions are normalized like tag keys and mapped through `tag_aliases`. Only active, enabled `quality` tags pass.
 5. `normalized_entity` is the key of that linked entity, like `volvo_cars`.
 6. A query with the same `normalized_entity` and `action` created within 7 days gets the post linked to it in `discovery_search_query_posts`. No new search. This holds for any post and any entity status.
-7. Otherwise a new query is inserted only when the post is trusted, not posted more than 7 days ago, and the entity is `active` or focused. A `query` text conflict links to the existing row and is not searched again.
-8. A trusted post that links to a focused entity also queues a depth query, unless one for that entity was created within 7 days. Its action is `depth`, its text is the term the post names the entity by, and it links only to that post.
-9. Turning focus on in the admin also queues a depth query, from the entity's newest linked post.
+7. Otherwise a new query is inserted only when the post is trusted, not posted more than 7 days ago, the entity is `active` or focused, and the post links it relevantly. A relevant link has relevance 50 or more, or NULL. Joining an existing query, as in step 6, has no such gate. A `query` text conflict links to the existing row and is not searched again.
+8. A trusted post that links to a focused entity relevantly also queues a depth query, unless one for that entity was created within 7 days. Its action is `depth`, its text is the term the post names the entity by, and it links only to that post.
+9. Turning focus on in the admin also queues a depth query, from the entity's newest relevantly linked post.
 10. After commit, enrich sends new query ids with `Enqueue` and new `discovery_posts` ids with `EnqueueLink`. A full channel drops the id and logs it.
 
 An advisory lock per entity and action, held until commit, keeps two posts from creating the same query.
@@ -52,7 +52,7 @@ An advisory lock per entity and action, held until commit, keeps two posts from 
 **Catch-up.** Every minute, in the same loop as the ids.
 
 1. Take up to 10 queries from the last 7 days with no `searched_at`, or with `results` and no `kept`. These are ids dropped by a full channel, held back by a limit, or failed in the search or the filter.
-2. Order: unfiltered paid results first, then event queries before depth queries. Then focused entities, then entity strength, then newest.
+2. Order: unfiltered paid results first, then event queries before depth queries. Then focused entities, then entity strength, then newest. Strength counts relevant links only.
 3. Skip queries whose linked posts are all gone, and queries of disabled entities.
 4. Stop at the first error.
 

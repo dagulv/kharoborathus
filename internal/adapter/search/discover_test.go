@@ -545,6 +545,88 @@ func TestDiscoverDepthSkips(t *testing.T) {
 	}
 }
 
+func relevantVolvo(relevance *int, focus bool) []domain.LinkedEntity {
+	return []domain.LinkedEntity{{Key: "volvo_cars", Status: domain.StatusActive, Focus: focus, Names: []string{"volvo cars"}, Term: "Volvo Cars", Relevance: relevance}}
+}
+
+func TestDiscoverSkipsIrrelevantEvent(t *testing.T) {
+	cases := map[string]struct {
+		relevance *int
+		want      int
+	}{
+		"30":        {new(30), 0},
+		"below":     {new(domain.RelevantThreshold - 1), 0},
+		"threshold": {new(domain.RelevantThreshold), 1},
+		"70":        {new(70), 1},
+		"nil":       {nil, 1},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			db := discoverDB(t)
+			post := seedPost(t, db, seed{Trusted: true, Content: volvoArticle})
+
+			if ids := discover(t, db, post, relevantVolvo(c.relevance, false), volvoTakeover); len(ids) != c.want {
+				t.Errorf("got ids %v, want %d", ids, c.want)
+			}
+
+			if n := count(t, db, `SELECT count(*) FROM discovery_search_queries`); n != c.want {
+				t.Errorf("query rows %d, want %d", n, c.want)
+			}
+		})
+	}
+}
+
+func TestDiscoverJoinsWhenIrrelevant(t *testing.T) {
+	db := discoverDB(t)
+	first := discover(t, db, seedPost(t, db, seed{Trusted: true, Content: volvoArticle}), relevantVolvo(new(70), false), volvoTakeover)
+	if len(first) != 1 {
+		t.Fatalf("got ids %v", first)
+	}
+
+	post := seedPost(t, db, seed{Trusted: true, Content: volvoArticle})
+
+	if ids := discover(t, db, post, relevantVolvo(new(30), false), volvoTakeover); len(ids) != 0 {
+		t.Fatalf("got ids %v", ids)
+	}
+
+	if n := count(t, db, `SELECT count(*) FROM discovery_search_queries`); n != 1 {
+		t.Errorf("query rows %d", n)
+	}
+
+	if n := count(t, db, `SELECT count(*) FROM discovery_search_query_posts WHERE query_id = $1 AND post_id = $2`, first[0], post.ID); n != 1 {
+		t.Errorf("query links %d", n)
+	}
+}
+
+func TestDiscoverDepthOnlyRelevant(t *testing.T) {
+	cases := map[string]struct {
+		relevance *int
+		want      int
+	}{
+		"10":        {new(10), 0},
+		"below":     {new(domain.RelevantThreshold - 1), 0},
+		"threshold": {new(domain.RelevantThreshold), 1},
+		"60":        {new(60), 1},
+		"nil":       {nil, 1},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			db := discoverDB(t)
+			post := seedPost(t, db, seed{Trusted: true, Content: volvoArticle})
+
+			if ids := discover(t, db, post, relevantVolvo(c.relevance, true)); len(ids) != c.want {
+				t.Errorf("got ids %v, want %d", ids, c.want)
+			}
+
+			if n := count(t, db, `SELECT count(*) FROM discovery_search_queries WHERE action = 'depth'`); n != c.want {
+				t.Errorf("depth rows %d, want %d", n, c.want)
+			}
+		})
+	}
+}
+
 func TestQueueDepthSameTextAsEvent(t *testing.T) {
 	db := discoverDB(t)
 	post := seedPost(t, db, seed{Trusted: true, Content: volvoArticle})

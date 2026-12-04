@@ -33,10 +33,11 @@ Every write to a post, entity, post-entity link, source or tag becomes an append
 |---|---|---|
 | `post` | post id | `id`, `url`, `lang`, `sourceId`, `domainId`, `domainUrl`, `title`, `shortContent`, `tags`, `authors`, `postedAt`, `fetchedAt`, `createdAt`, `updatedAt`, `source` |
 | `entity` | entity id | `id`, `key`, `name`, `kind`, `status`, `enabled`, `tags`, `aliases`, `createdAt` |
-| `post_entity` | post id and entity id joined by a colon | `postId`, `entityId`, `entityKey`, `createdAt` |
+| `post_entity` | post id and entity id joined by a colon | `postId`, `entityId`, `entityKey`, `relevance`, `sentiment`, `createdAt` |
 | `source` | source id | `id`, `url`, `domainId`, `domainUrl`, `enabled`, `createdAt`, `trusted`, `status`, `origin` |
 | `tag` | tag key | `key`, `status`, `enabled`, `aliases`, `createdAt` |
 
+- A `post_entity` snapshot carries the link's `relevance` and `sentiment`. NULL means no score. That covers links made before [007_relevance.sql](../../internal/migrations/007_relevance.sql) and links the old api writes during a deploy. It also covers scores the model leaves out. They never change, so a link gets no `updated` change.
 - A post's `source` is `{ trusted, status, origin }` as it was when the post changed. `origin` is `discovered` when the source has a discovering post, otherwise `manual`.
 - A post snapshot has no content and no entities. Its `tags` holds every stored key, proposed ones too. Consumers show the keys whose latest tag change is enabled and active.
 - An entity snapshot has no terms and no focus. Its `tags` holds every linked tag key, proposed and disabled ones too. Consumers filter them by tag changes, and map a merged key through the tag's `mergedInto`.

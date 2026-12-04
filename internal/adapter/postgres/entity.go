@@ -15,8 +15,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var relevantLink = discovery.RelevantLink(domain.RelevantThreshold)
+
 const (
-	maxEntities          = 8
+	maxEntities          = 5
 	maxEntityPromptKeys  = 300
 	maxEntityName        = 200
 	maxWholeWordTermRune = 3
@@ -28,6 +30,9 @@ type ExtractedEntity struct {
 	Term string   `json:"term"`
 	Kind string   `json:"kind"`
 	Tags []string `json:"tags"`
+	// No omitempty, so the tool schema requires them.
+	Relevance *int     `json:"relevance"`
+	Sentiment *float64 `json:"sentiment"`
 }
 
 type EntityStore struct {
@@ -45,7 +50,7 @@ func (s *EntityStore) PromptKeys(ctx context.Context) ([]string, error) {
 		SELECT e.key FROM entities e
 		WHERE e.enabled
 		ORDER BY e.focus DESC, e.status <> 'active',
-			(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND pe.created_at > now() - interval '30 days') DESC,
+			(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND `+relevantLink+` AND pe.created_at > now() - interval '30 days') DESC,
 			e.key
 		LIMIT $1
 		`, maxEntityPromptKeys)
@@ -71,6 +76,8 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 	// Collapsed like the term, so a double or non-breaking space in the article still matches.
 	text := strings.ToLower(strings.Join(strings.Fields(article), " "))
 	candidates := make([]entityCandidate, 0, maxEntities)
+	// Every grounded term per target, so a losing candidate's term is still saved.
+	targetTerms := make(map[string][]string, maxEntities)
 
 	for _, e := range extracted[:min(len(extracted), maxEntities)] {
 		e.Key = discovery.TagKey(e.Key)
@@ -90,6 +97,17 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 			e.Name = string([]rune(e.Name)[:maxEntityName])
 		}
 
+		// Copied, so clamping never writes through to the caller's entity.
+		if e.Relevance != nil {
+			r := min(max(*e.Relevance, 0), 100)
+			e.Relevance = &r
+		}
+
+		if e.Sentiment != nil {
+			s := min(max(*e.Sentiment, -1), 1)
+			e.Sentiment = &s
+		}
+
 		// Reads only which key the entity is filed under. Its state is read once that key is locked.
 		var target string
 
@@ -104,7 +122,19 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 			return nil, fmt.Errorf("err resolve entity %s: %w", e.Key, err)
 		}
 
-		candidates = append(candidates, entityCandidate{ExtractedEntity: e, target: target})
+		c := entityCandidate{ExtractedEntity: e, target: target}
+		targetTerms[target] = append(targetTerms[target], e.Term)
+
+		// One candidate per target, keeping the first one's place.
+		i := slices.IndexFunc(candidates, func(w entityCandidate) bool { return w.target == target })
+		if i < 0 {
+			candidates = append(candidates, c)
+			continue
+		}
+
+		if outranks(e.Relevance, candidates[i].Relevance) {
+			candidates[i] = c
+		}
 	}
 
 	// Locked in key order, so two posts naming the same entities cannot deadlock.
@@ -130,8 +160,15 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 			return nil, err
 		}
 
-		if !ok || slices.Contains(linked, c.target) {
+		if !ok {
 			continue
+		}
+
+		// The winner's term first, so its casing is the one kept.
+		for _, term := range append([]string{c.Term}, targetTerms[c.target]...) {
+			if err := saveTerm(ctx, tx, c.target, post.Lang, term); err != nil {
+				return nil, err
+			}
 		}
 
 		linked = append(linked, c.target)
@@ -157,9 +194,10 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 		if err := tx.QueryRow(ctx, `
 			SELECT e.status, e.focus,
 				array_prepend(lower(e.name), ARRAY(SELECT DISTINCT lower(t.term) FROM entity_terms t WHERE t.key = e.key AND lower(t.term) <> lower(e.name) ORDER BY 1)),
-				ARRAY(SELECT a.alias FROM entity_aliases a WHERE a.key = e.key ORDER BY a.alias)
+				ARRAY(SELECT a.alias FROM entity_aliases a WHERE a.key = e.key ORDER BY a.alias),
+				(SELECT pe.relevance FROM post_entities pe WHERE pe.post_id = $2 AND pe.entity = e.key)
 			FROM entities e WHERE e.key = $1
-			`, key).Scan(&e.Status, &e.Focus, &e.Names, &e.Aliases); err != nil {
+			`, key, post.ID).Scan(&e.Status, &e.Focus, &e.Names, &e.Aliases, &e.Relevance); err != nil {
 			return nil, fmt.Errorf("err get linked entity %s: %w", key, err)
 		}
 
@@ -178,7 +216,7 @@ func promoteEntity(ctx context.Context, tx pgx.Tx, key string) error {
 			SELECT 1 FROM post_entities pe
 			JOIN posts p ON p.id = pe.post_id
 			JOIN sources s ON s.id = p.source_id
-			WHERE pe.entity = $1 AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
+			WHERE pe.entity = $1 AND `+relevantLink+` AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
 			HAVING count(*) >= 3 AND count(DISTINCT p.domain_id) >= 2
 		)
 		RETURNING id::text
@@ -194,9 +232,18 @@ func promoteEntity(ctx context.Context, tx pgx.Tx, key string) error {
 	return record(ctx, tx, domain.ChangeEntity, domain.OpUpdated, id)
 }
 
+// A nil relevance ranks above any score, like an unscored link.
+func outranks(a, b *int) bool {
+	if b == nil {
+		return false
+	}
+
+	return a == nil || *a > *b
+}
+
 // Reports whether the post was linked, and the entity's status before promotion.
 func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Post, trusted bool, c entityCandidate) (bool, string, error) {
-	if trusted {
+	if trusted && domain.Relevant(c.Relevance) {
 		// RETURNING yields a row only when this post creates it, so tags are set only then.
 		// A merge that committed while this waited for the lock left the target as an alias. It stays one.
 		var created string
@@ -252,7 +299,7 @@ func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Pos
 
 	var linkedPost string
 
-	err = tx.QueryRow(ctx, `INSERT INTO post_entities (post_id, entity) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING post_id::text`, post.ID, c.target).Scan(&linkedPost)
+	err = tx.QueryRow(ctx, `INSERT INTO post_entities (post_id, entity, relevance, sentiment) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING post_id::text`, post.ID, c.target, c.Relevance, c.Sentiment).Scan(&linkedPost)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, "", fmt.Errorf("err link entity %s: %w", c.target, err)
 	}
@@ -263,19 +310,23 @@ func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Pos
 		}
 	}
 
-	if post.Lang == "" {
-		return true, status, nil
+	return true, status, nil
+}
+
+func saveTerm(ctx context.Context, tx pgx.Tx, key, lang, term string) error {
+	if lang == "" {
+		return nil
 	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO entity_terms (key, lang, term)
 		SELECT $1::text, $2::text, $3::text
 		WHERE NOT EXISTS (SELECT 1 FROM entity_terms WHERE key = $1 AND lang = $2 AND lower(term) = lower($3))
-		`, c.target, post.Lang, c.Term); err != nil {
-		return false, "", fmt.Errorf("err save term of entity %s: %w", c.target, err)
+		`, key, lang, term); err != nil {
+		return fmt.Errorf("err save term of entity %s: %w", key, err)
 	}
 
-	return true, status, nil
+	return nil
 }
 
 // Short terms must match a whole word, so AI does not ground in fair.
@@ -320,12 +371,12 @@ const (
 			SELECT jsonb_object_agg(g.lang, g.terms)
 			FROM (SELECT t.lang, array_agg(t.term ORDER BY t.term) AS terms FROM entity_terms t WHERE t.key = e.key GROUP BY t.lang) g
 		), '{}')`
-
-	entityStrengthColumn = `
-		(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND pe.created_at > now() - interval '30 days') AS strength`
 )
 
-const publicEntityQuery = `
+var entityStrengthColumn = `
+	(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND ` + relevantLink + ` AND pe.created_at > now() - interval '30 days') AS strength`
+
+var publicEntityQuery = `
 	SELECT e.id::text, e.key, e.name, e.kind,` + entityTermsColumn + `,
 		COALESCE((
 			SELECT array_agg(t.key ORDER BY t.key)
@@ -388,11 +439,11 @@ func (s *EntityStore) GetPublic(ctx context.Context, key string) (domain.PublicE
 	return e, nil
 }
 
-const (
-	adminEntityColumns = `e.key, e.name, e.kind, e.status, e.enabled, e.focus,` + entityTermsColumn + `,
-		COALESCE((SELECT array_agg(et.tag ORDER BY et.tag) FROM entity_tags et WHERE et.entity = e.key), '{}'),` + entityStrengthColumn + `,
-		e.created_at`
+var adminEntityColumns = `e.key, e.name, e.kind, e.status, e.enabled, e.focus,` + entityTermsColumn + `,
+	COALESCE((SELECT array_agg(et.tag ORDER BY et.tag) FROM entity_tags et WHERE et.entity = e.key), '{}'),` + entityStrengthColumn + `,
+	e.created_at`
 
+const (
 	adminEntityWhere = `
 		($1 = '' OR e.kind = $1)
 		AND ($2 = '' OR e.status = $2)
@@ -443,7 +494,7 @@ func (s *EntityStore) GetAdminEntity(ctx context.Context, key string) (domain.Ad
 				SELECT count(*) FROM post_entities pe
 				JOIN posts p ON p.id = pe.post_id
 				JOIN sources s ON s.id = p.source_id
-				WHERE pe.entity = e.key AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
+				WHERE pe.entity = e.key AND `+relevantLink+` AND s.enabled AND s.status = 'active' AND pe.created_at > now() - interval '30 days'
 			)
 		FROM entities e
 		WHERE e.key = $1
@@ -572,7 +623,7 @@ func queueFocusDepth(ctx context.Context, tx pgx.Tx, key string) (string, error)
 		FROM post_entities pe
 		JOIN posts p ON p.id = pe.post_id
 		JOIN entities e ON e.key = pe.entity
-		WHERE pe.entity = $1 AND e.enabled
+		WHERE pe.entity = $1 AND e.enabled AND `+relevantLink+`
 		ORDER BY pe.created_at DESC, pe.post_id
 		LIMIT 1
 		`, key).Scan(&postID, &text)
@@ -681,8 +732,8 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 	}
 
 	rows, err := tx.Query(ctx, `
-		INSERT INTO post_entities (post_id, entity, created_at)
-		SELECT post_id, $2, created_at FROM post_entities WHERE entity = $1
+		INSERT INTO post_entities (post_id, entity, created_at, relevance, sentiment)
+		SELECT post_id, $2, created_at, relevance, sentiment FROM post_entities WHERE entity = $1
 		ON CONFLICT DO NOTHING
 		RETURNING post_id
 		`, from, to)

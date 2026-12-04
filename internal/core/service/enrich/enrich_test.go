@@ -347,6 +347,36 @@ func TestEnrichEntities(t *testing.T) {
 	}
 }
 
+func TestEnrichStoresEntityScores(t *testing.T) {
+	f := setup(t)
+	relevance, sentiment := 85, 0.5
+	f.llm.answer = answer{
+		Summary:  goodAnswer.Summary,
+		Entities: []postgres.ExtractedEntity{{Key: "Volvo Cars", Name: "Volvo Cars", Term: "volvo cars", Kind: "company", Relevance: &relevance, Sentiment: &sentiment}},
+	}
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotRelevance *int
+	var gotSentiment *float64
+
+	err := f.db.QueryRow(context.Background(), `
+		SELECT pe.relevance, pe.sentiment FROM post_entities pe
+		JOIN posts p ON p.id = pe.post_id
+		WHERE p.url = $1 AND pe.entity = 'volvo_cars'
+		`, raw.URL).Scan(&gotRelevance, &gotSentiment)
+	if err != nil {
+		t.Fatalf("err get link scores: %v", err)
+	}
+
+	if gotRelevance == nil || *gotRelevance != 85 || gotSentiment == nil || *gotSentiment != 0.5 {
+		t.Errorf("link relevance, sentiment = %v, %v, want 85, 0.5", gotRelevance, gotSentiment)
+	}
+}
+
 func TestEnrichNoClassifier(t *testing.T) {
 	f := setup(t)
 	f.s.Classifier = nil

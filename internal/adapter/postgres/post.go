@@ -88,7 +88,7 @@ func isInvalidText(err error) bool {
 }
 
 // Only enabled, active tag keys are public. Proposed keys stay on the row for promotion to count.
-const postsQuery = `
+var postsQuery = `
 	SELECT p.id, p.source_id, p.domain_id, d.base_url, p.url, p.lang, p.title, p.short_content, %s, v.tags, ev.keys, p.authors, p.posted_at, p.created_at, p.fetched_at, source_trust(p.source_id)
 	FROM posts p
 	JOIN domains d ON d.id = p.domain_id
@@ -101,7 +101,7 @@ const postsQuery = `
 		SELECT COALESCE(array_agg(pe.entity ORDER BY pe.entity), '{}') AS keys
 		FROM post_entities pe
 		JOIN entities e ON e.key = pe.entity
-		WHERE pe.post_id = p.id AND e.enabled AND e.status = 'active'
+		WHERE pe.post_id = p.id AND e.enabled AND e.status = 'active' AND ` + relevantLink + `
 	) ev`
 
 // Lists leave the article out. Only a single post carries it.
@@ -128,11 +128,12 @@ func categoryTags(arg int) string {
 	`, arg)
 }
 
-func entityFilter(arg int) string {
+func entityFilter(arg, minRelevanceArg int) string {
 	return fmt.Sprintf(`EXISTS (
 		SELECT 1 FROM post_entities pe JOIN entities e ON e.key = pe.entity
 		WHERE pe.post_id = p.id AND e.key = $%d AND e.enabled AND e.status = 'active'
-	)`, arg)
+		AND (pe.relevance IS NULL OR pe.relevance >= $%d)
+	)`, arg, minRelevanceArg)
 }
 
 // Newest publication first by default, with created_at for posts whose date is unknown.
@@ -175,8 +176,8 @@ func (s *PostStore) ListPosts(ctx context.Context, filter domain.PostFilter) ite
 		}
 
 		for _, key := range filter.Entities {
-			args = append(args, key)
-			conds = append(conds, entityFilter(len(args)))
+			args = append(args, key, filter.MinRelevance)
+			conds = append(conds, entityFilter(len(args)-1, len(args)))
 		}
 
 		if filter.Search != "" {
