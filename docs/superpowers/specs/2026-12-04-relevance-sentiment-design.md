@@ -48,7 +48,7 @@ Both are general. Neither is about markets.
 
 The enrich prompt's entity section changes:
 
-- The list may now include entities the article mentions in context, not only ones it is about. Generic words, people and places stay out, and the cap stays at eight, most relevant first.
+- The list may now include entities the article mentions in context, not only ones it is about. Generic words, people and places stay out. The cap drops from eight to five, most relevant first, so a post links its few most relevant entities.
 - Each entity gains:
   - `relevance`: an integer 0 to 100 for how much the article is about it. Anchors: 90 to 100 the main subject, 60 to 89 a party to the main event or a central part of it, 20 to 59 discussed as context, 0 to 19 a passing mention.
   - `sentiment`: a number -1 to 1 for the article's tone toward this entity, not the article's tone in general. 0 is neutral or mixed. Positive and negative are judged from the entity's point of view.
@@ -130,9 +130,8 @@ Merging entities moves each link with its scores. The admin's post filter by ent
 | Sentiment scale | -1 to 1 | Shared by RavenPack, Event Registry and Bigdata.com. |
 | Relevant threshold | 50 | Where "the post is about it" begins on the scale. |
 | `minRelevance` default | 50 | Same as the threshold. |
-| Entities per post | 8 | Unchanged. |
+| Entities per post | 5 | Lowered from 8 by the user. `maxEntities` in `entity.go` and the prompt both change. |
 
 ## Open questions
 
-- Whether the eight-entity cap should rise now that context mentions share it.
 - When to backfill scores for old links, if ever.
