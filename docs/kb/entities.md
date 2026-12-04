@@ -12,7 +12,7 @@ An entity is a specific topic posts can be about: a company, an organization, a 
 - [004_entities.sql](../../internal/migrations/004_entities.sql): the tables, the depth query index and the backfill from discovery.
 - [007_relevance.sql](../../internal/migrations/007_relevance.sql): the two score columns on `post_entities`, and the change feed snapshot with them.
 - [entity.go](../../internal/adapter/postgres/entity.go): extraction linking and promotion, the prompt keys, and the public reads `ListPublic` and `GetPublic`.
-- [enrich](../../internal/core/service/enrich): extracts up to 5 entities per post, each with a relevance and a sentiment and links them in the post's transaction.
+- [enrich](../../internal/core/service/enrich): extracts up to 5 entities per post, each with a relevance and a sentiment, and links them in the post's transaction.
 - [discover.go](../../internal/adapter/search/discover.go): events resolve to linked entities and only active or focused ones, linked relevantly, create queries. Focused entities get a depth query through `QueueDepth` in [store.go](../../internal/adapter/search/store.go).
 - [entities/route.go](../../internal/core/service/entities/route.go): the public `GET /entities` and `GET /entities/{key}`.
 - [post.go](../../internal/adapter/postgres/post.go): `GET /posts?entity=<key>` through `entityFilter`, and `entities` on every post. The `minRelevance` filter is parsed in [posts/route.go](../../internal/core/service/posts/route.go).
@@ -24,7 +24,7 @@ An entity is a specific topic posts can be about: a company, an organization, a 
 
 **Extraction.** The enrich DeepSeek call returns at most 5 entities, most relevant first. Each has `key`, `name`, `term`, `kind`, `tags`, `relevance` and `sentiment`. The prompt lists up to 300 enabled keys. Focused go first, then active before proposed, then by strength.
 
-The prompt now asks for entities the article mentions in context too, not only ones it is about. The scores say which is which. Generic words, people and places stay out.
+The prompt asks for entities the article mentions in context too, not only ones it is about. The scores say which is which. Generic words, people and places stay out.
 
 **Linking.** In the post's transaction, for each extracted entity in order:
 
@@ -33,7 +33,7 @@ The prompt now asks for entities the article mentions in context too, not only o
 3. Clamp the relevance to 0 to 100 and the sentiment to -1 to 1. A missing score stays NULL.
 4. Resolve it by key, then alias, then term in any language.
 5. Keep one candidate per resolved entity. The highest relevance wins. A missing relevance beats any score.
-6. A disabled entity adds nothing. Otherwise link the post with the winner's scores and save the term under the post's language.
+6. A disabled entity adds nothing. Otherwise link the post with the winner's scores. Save every candidate's term under the post's language.
 7. If nothing resolved, the post is trusted and the relevance is 50 or more or missing, create the entity as `proposed` with its listed tags that are enabled and active.
 8. Untrusted posts link to existing entities and never create one. A lower candidate links to an existing entity only.
 
@@ -41,7 +41,7 @@ Entities are locked in key order, so two posts cannot deadlock.
 
 **Scores.** Relevance is an integer 0 to 100 for how much the post is about the entity. Sentiment is a number from -1 to 1 for the post's tone toward it. Both are written once with the link. The insert keeps `ON CONFLICT DO NOTHING`, so they are never rewritten. Kharoborathus uses relevance. Sentiment is stored and exposed for consumers only.
 
-**Relevant links.** A link is relevant when its relevance is 50 or more, or NULL. Links made before migration 007 have NULL scores, so they still count. Only relevant links count in:
+**Relevant links.** A link is relevant when its relevance is 50 or more, or NULL. NULL means no score, and an unscored link still counts. Only relevant links count in:
 
 - Strength, the prompt key order, the admin support count and the search catch-up order.
 - Promotion.
@@ -107,7 +107,7 @@ CREATE TABLE entity_tags (entity TEXT REFERENCES entities (key) ON DELETE CASCAD
 CREATE TABLE post_entities (post_id UUID REFERENCES posts (id) ON DELETE CASCADE, entity TEXT REFERENCES entities (key) ON DELETE CASCADE, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (post_id, entity));
 ```
 
-All of it is in [004_entities.sql](../../internal/migrations/004_entities.sql). [007_relevance.sql](../../internal/migrations/007_relevance.sql) adds `relevance SMALLINT` and `sentiment REAL` to `post_entities`. NULL means the link was made before it. Depth queries repeat the same text weekly, so the unique index on `discovery_search_queries.query` leaves out `action = 'depth'`. The migration also backfills entities from the entities discovery already recorded.
+All of it is in [004_entities.sql](../../internal/migrations/004_entities.sql). [007_relevance.sql](../../internal/migrations/007_relevance.sql) adds `relevance SMALLINT` and `sentiment REAL` to `post_entities`. NULL means no score. That covers links made before 007 and links the old api writes during a deploy. It also covers scores the model leaves out. Depth queries repeat the same text weekly, so the unique index on `discovery_search_queries.query` leaves out `action = 'depth'`. 004 also backfills entities from the ones discovery already recorded.
 
 ## Deploy and rollback
 
@@ -117,6 +117,7 @@ The migration drops `UNIQUE (query)` on `discovery_search_queries`. The pre-enti
 - Prefer a time outside DeepSeek's off-peak enrich window.
 - A rollback of the api to a pre-entities image breaks event discovery the same way.
 - Before such a rollback, remove the depth rows: `DELETE FROM discovery_search_queries WHERE action = 'depth'`. Or dedupe them. Then restore `UNIQUE (query)`.
+- An api rolled back to before 007 moves links in merges without their scores.
 
 ## Defaults
 
@@ -140,6 +141,5 @@ The migration drops `UNIQUE (query)` on `discovery_search_queries`. The pre-enti
 
 ## Open questions
 
-- A losing candidate's term is not saved. A later post using that surface form may create a duplicate proposed entity.
 - Old links have no scores and count as relevant. Backfilling them is undecided.
 - How an entity is relevant is roadmap item 8.

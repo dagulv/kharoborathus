@@ -16,7 +16,7 @@ The add-on build order. It started in the 2026-11-26 project review. Duplicate l
 | 1 | Change feed, `fetchedAt`, source trust and origin, entity UUID | Built, see [change-feed](change-feed.md). |
 | 2 | Latency for urgent posts | Designed in `2026-12-02-urgent-enrich-design.md`. |
 | 3 | Duplicate links and story clustering | Designed in part in [post-linking](post-linking.md). Step 1 drops duplicates. |
-| 4 | Relevance and sentiment per entity link | Built on branch `claude/relevance`, see [entities](entities.md). Kharoborathus uses relevance too. |
+| 4 | Relevance and sentiment per entity link | Built, see [entities](entities.md). Kharoborathus uses relevance too. |
 | 5 | Listed companies with identifiers | Not started. Needs a data source. |
 | 6 | Discovered links and events in the API and feed | Not started. Events are stored per post. |
 | 7 | Multi-year history | Not started. Depth target open. |
