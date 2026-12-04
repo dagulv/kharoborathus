@@ -78,7 +78,7 @@ The DeepSeek adapter refuses every call at peak today. `port.Request` gains `Pea
 
 ### Peak catch-up
 
-The existing catch-up ticks only while the schedule is open. A second catch-up ticks every minute while it is closed. `schedule.Schedule` has no tick for closed time yet, so one is added, and it must respect the `Open` holiday function. The catch-up takes accepted raw posts that are not yet enriched, urgent by the rule above, older than the live gap, newest first. It enriches them through the same path, so the cap applies.
+The existing catch-up ticks only while the schedule is open. A second catch-up ticks every minute while it is closed. `schedule.Schedule` has no tick for closed time yet, so one is added, and it must respect the `Open` holiday function. The catch-up takes accepted raw posts that are not yet enriched, urgent by the rule above, older than the live gap. Posts with the fewest retries come first, then the newest. Once the day's slots are gone, it lists only posts that already hold one. It enriches them through the same path, so the cap applies.
 
 ### Visibility
 
@@ -87,9 +87,9 @@ The enrich step row gains `peak: true` and `urgency` in its output when the call
 ## Calls made without asking
 
 - The threshold is 0.8, the value the article and tag checks use.
-- The cap is 200 peak calls per UTC day. At about 8,000 input and 1,000 output tokens per call, that is about one dollar a day at V4 Flash peak prices.
+- The cap is 200 peak slots per UTC day, one per post. Retries of a post reuse its slot. At about 8,000 input and 1,000 output tokens per call, that is about one dollar a day at V4 Flash peak prices.
 - The cap counts `rushed_at` per UTC day, not per closed window.
-- Peak catch-up takes the newest urgent posts first, since the newest matter most.
+- Peak catch-up takes the urgent posts with the fewest retries first, then the newest. An outage then cannot use up one post's retries in minutes.
 - The score is stored on the raw post, not on the post.
 - Only posts fetched within the last 6 hours can be urgent. A post accepted late, after a Jev outage or a backlog, waits for off peak and does not use up the cap.
 - The slot is claimed after Jev's tag scoring, right before DeepSeek.
@@ -107,8 +107,8 @@ The enrich step row gains `peak: true` and `urgency` in its output when the call
 | Parameter | Value | Why |
 |---|---|---|
 | Urgency threshold | 0.8 | Same as the article and tag checks. |
-| Peak calls per UTC day | 200 | About a dollar a day at peak prices. |
-| Peak catch-up | 20 a minute, 5-minute gap, newest first | Same batch and gap as the off-peak catch-up. |
+| Peak slots per UTC day | 200 | About a dollar a day at peak prices. |
+| Peak catch-up | 20 a minute, 5-minute gap, fewest retries then newest | Same batch and gap as the off-peak catch-up. |
 | Urgency age limit | 6 hours since `fetched_at` | Longer than the longest closed window, so a post fetched at its start still counts. |
 
 ## Open questions
