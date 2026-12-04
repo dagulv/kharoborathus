@@ -16,7 +16,7 @@ The add-on build order. It started in the 2026-11-26 project review. Duplicate l
 | 1 | Change feed, `fetchedAt`, source trust and origin, entity UUID | Built, see [change-feed](change-feed.md). |
 | 2 | Latency for urgent posts | Designed in `2026-12-02-urgent-enrich-design.md`. |
 | 3 | Duplicate links and story clustering | Designed in part in [post-linking](post-linking.md). Step 1 drops duplicates. |
-| 4 | Relevance and sentiment per entity link | Not started. |
+| 4 | Relevance and sentiment per entity link | Being designed. Kharoborathus uses relevance too. |
 | 5 | Listed companies with identifiers | Not started. Needs a data source. |
 | 6 | Discovered links and events in the API and feed | Not started. Events are stored per post. |
 | 7 | Multi-year history | Not started. Depth target open. |
@@ -60,13 +60,20 @@ Step 3 builds it in two parts:
 5. **Content type and source rank.** RavenPack tags each item as flash, full article, press release or table, and ranks sources 1 to 10. Perigon stores source rank and paywall. Today a source is only trusted or not. Add a content type per post and a rank per source.
 6. **Press releases as sources.** Newsfilter, Benzinga, Inderes and Feedly Market Intelligence ingest press releases and filings next to news. MFN is the first candidate for the Nordic market. A press release is often the first post of a story.
 7. **Fact, forecast or opinion per event.** RavenPack tags every event this way. It is the "claim certainty" item from the review, and enrich can return it.
+8. **How an entity is relevant.** Step 4 scores how relevant an entity is to a post. A later step says how it is relevant, with the post as evidence:
+   - Its role in the post: the subject, a party to a deal, a competitor, a supplier, a customer, or a passing mention.
+   - New connections it reveals to similar companies, industries or markets. These feed the entity relations in the market add-on's graph.
+   - Conclusions or arguments the post makes about the entity.
+   - What the post implies for current or different workflows and processes, for a consumer or for Kharoborathus itself.
+
+   Enrich already reads the post with its entities, so the same call could return a role and short claims per link.
 
 ### Priority 3: delivery and the public app
 
-8. **Push on top of the change feed.** Benzinga, Perigon, LSEG and Dataminr push through WebSocket or webhooks. The change feed design leaves this out, and a stream can read the same `changes` table.
-9. **Urgency as a level.** LSEG, Benzinga and Dataminr expose urgency or importance on each item. The urgent enrich design keeps the score internal. Expose it once a consumer asks.
-10. **RSS out per tag, entity or search.** Inoreader, Kagi and Techmeme publish feeds. It is cheap and needs no accounts.
-11. **Story pages and entity pages.** Google Full Coverage and Kagi show each story with its timeline. Particle has entity pages. Both read the stories from step 3.
+9. **Push on top of the change feed.** Benzinga, Perigon, LSEG and Dataminr push through WebSocket or webhooks. The change feed design leaves this out, and a stream can read the same `changes` table.
+10. **Urgency as a level.** LSEG, Benzinga and Dataminr expose urgency or importance on each item. The urgent enrich design keeps the score internal. Expose it once a consumer asks.
+11. **RSS out per tag, entity or search.** Inoreader, Kagi and Techmeme publish feeds. It is cheap and needs no accounts.
+12. **Story pages and entity pages.** Google Full Coverage and Kagi show each story with its timeline. Particle has entity pages. Both read the stories from step 3.
 
 ### Out of scope
 
