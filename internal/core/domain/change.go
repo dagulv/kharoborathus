@@ -11,6 +11,9 @@ const (
 	ChangePostEntity = "post_entity"
 	ChangeSource     = "source"
 	ChangeTag        = "tag"
+	ChangeEvent      = "event"
+	ChangeEventPost  = "event_post"
+	ChangeDuplicate  = "duplicate"
 
 	OpCreated = "created"
 	OpUpdated = "updated"

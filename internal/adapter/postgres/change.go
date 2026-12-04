@@ -62,6 +62,13 @@ var reconcileCreated = []reconcileStep{
 		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post' AND c.ref = p.id::text) ORDER BY p.created_at`},
 	{"created post_entity", `INSERT INTO changes (kind, op, ref) SELECT 'post_entity', 'created', pe.post_id || ':' || e.id FROM post_entities pe JOIN entities e ON e.key = pe.entity
 		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post_entity' AND c.ref = pe.post_id || ':' || e.id) ORDER BY pe.created_at`},
+	{"created event", `INSERT INTO changes (kind, op, ref) SELECT 'event', 'created', ev.id::text FROM events ev
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'event' AND c.ref = ev.id::text) ORDER BY ev.created_at`},
+	{"created event_post", `INSERT INTO changes (kind, op, ref) SELECT 'event_post', 'created', ep.event_id || ':' || ep.post_id FROM event_posts ep
+		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'event_post' AND c.ref = ep.event_id || ':' || ep.post_id) ORDER BY ep.created_at`},
+	{"created duplicate", `INSERT INTO changes (kind, op, ref) SELECT 'duplicate', 'created', r.id::text FROM raw_posts r
+		WHERE r.duplicate_of IS NOT NULL AND duplicate_change(r.id) IS NOT NULL
+		AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'duplicate' AND c.ref = r.id::text) ORDER BY r.created_at`},
 }
 
 var reconcileUpdated = []reconcileStep{
@@ -74,9 +81,16 @@ var reconcileUpdated = []reconcileStep{
 	{"updated tag", `INSERT INTO changes (kind, op, ref) SELECT 'tag', 'updated', t.key FROM tags t
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'tag' AND ref = t.key AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
 		WHERE l.data IS DISTINCT FROM tag_change(t.key) ORDER BY t.created_at`},
+	{"updated event", `INSERT INTO changes (kind, op, ref) SELECT 'event', 'updated', ev.id::text FROM events ev
+		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'event' AND ref = ev.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
+		WHERE l.data IS DISTINCT FROM event_change(ev.id) ORDER BY ev.created_at`},
+	{"updated duplicate", `INSERT INTO changes (kind, op, ref) SELECT 'duplicate', 'updated', r.id::text FROM raw_posts r
+		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'duplicate' AND ref = r.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
+		WHERE duplicate_change(r.id) IS NOT NULL AND l.data IS DISTINCT FROM duplicate_change(r.id) ORDER BY r.created_at`},
 }
 
-var reconcileRemoved = reconcileStep{"removed post_entity", `
+var reconcileRemoved = []reconcileStep{
+	{"removed post_entity", `
 	INSERT INTO changes (kind, op, ref, data)
 	SELECT 'post_entity', 'removed', l.ref, l.data
 	FROM (
@@ -84,9 +98,28 @@ var reconcileRemoved = reconcileStep{"removed post_entity", `
 		WHERE kind = 'post_entity' AND pos IS NOT NULL
 		ORDER BY ref, pos DESC
 	) l
-	WHERE l.op <> 'removed' AND post_entity_change(split_part(l.ref, ':', 1)::uuid, split_part(l.ref, ':', 2)::uuid) IS NULL`}
+	WHERE l.op <> 'removed' AND post_entity_change(split_part(l.ref, ':', 1)::uuid, split_part(l.ref, ':', 2)::uuid) IS NULL`},
+	{"removed event", `
+	INSERT INTO changes (kind, op, ref, data)
+	SELECT 'event', 'removed', l.ref, l.data
+	FROM (
+		SELECT DISTINCT ON (ref) ref, op, data FROM changes
+		WHERE kind = 'event' AND pos IS NOT NULL
+		ORDER BY ref, pos DESC
+	) l
+	WHERE l.op <> 'removed' AND event_change(l.ref::uuid) IS NULL`},
+	{"removed event_post", `
+	INSERT INTO changes (kind, op, ref, data)
+	SELECT 'event_post', 'removed', l.ref, l.data
+	FROM (
+		SELECT DISTINCT ON (ref) ref, op, data FROM changes
+		WHERE kind = 'event_post' AND pos IS NOT NULL
+		ORDER BY ref, pos DESC
+	) l
+	WHERE l.op <> 'removed' AND event_post_change(split_part(l.ref, ':', 1)::uuid, split_part(l.ref, ':', 2)::uuid) IS NULL`},
+}
 
-// Reconcile records every row that has no change, every source, tag or entity that moved since its last change, and every link that is gone. It returns how many changes it recorded.
+// Reconcile records every row that has no change, every source, tag, entity, event or duplicate that moved since its last change, and every link or event that is gone. It returns how many changes it recorded.
 func (s *ChangeStore) Reconcile(ctx context.Context) (int, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -100,7 +133,7 @@ func (s *ChangeStore) Reconcile(ctx context.Context) (int, error) {
 	}
 
 	total := 0
-	for _, step := range slices.Concat(reconcileCreated, reconcileUpdated, []reconcileStep{reconcileRemoved}) {
+	for _, step := range slices.Concat(reconcileCreated, reconcileUpdated, reconcileRemoved) {
 		tag, err := tx.Exec(ctx, step.sql)
 		if err != nil {
 			return 0, fmt.Errorf("err reconcile %s: %w", step.name, err)

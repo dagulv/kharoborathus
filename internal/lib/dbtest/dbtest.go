@@ -118,7 +118,8 @@ func New(t *testing.T) *database.Database {
 
 	db := Seeded(t)
 
-	if _, err := db.Exec(context.Background(), `TRUNCATE entity_tags, category_tags, category_terms, categories, tag_aliases, tag_terms, tags`); err != nil {
+	// CASCADE reaches events, which reference tags. A fresh database has none.
+	if _, err := db.Exec(context.Background(), `TRUNCATE entity_tags, category_tags, category_terms, categories, tag_aliases, tag_terms, tags CASCADE`); err != nil {
 		t.Fatalf("err empty seed: %v", err)
 	}
 
