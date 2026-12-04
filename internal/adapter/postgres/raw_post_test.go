@@ -809,7 +809,7 @@ func TestListUrgent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10)
+	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -841,7 +841,7 @@ func TestListUrgentNewestFetchedFirst(t *testing.T) {
 	newer := mk("https://a.example/newer", "1 hour", "2 hours")
 	middle := mk("https://a.example/middle", "2 hours", "1 hour")
 
-	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10)
+	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -850,7 +850,7 @@ func TestListUrgentNewestFetchedFirst(t *testing.T) {
 		t.Errorf("got %v, want %v", ids, want)
 	}
 
-	ids, err = s.ListUrgent(ctx, 1, 5*time.Minute, 6*time.Hour, 0.8, 10)
+	ids, err = s.ListUrgent(ctx, 1, 5*time.Minute, 6*time.Hour, 0.8, 10, 5)
 	if err != nil || !slices.Equal(ids, []string{newer}) {
 		t.Errorf("limit 1: got %v, %v, want [%s]", ids, err, newer)
 	}
@@ -873,8 +873,77 @@ func TestListUrgentThreshold(t *testing.T) {
 	at := mk("https://a.example/at", 0.5)
 	mk("https://a.example/below", 0.25)
 
-	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.5, 10)
+	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.5, 10, 5)
 	if err != nil || !slices.Equal(ids, []string{at}) {
 		t.Errorf("got %v, %v, want [%s]", ids, err, at)
 	}
+}
+
+func TestListUrgentCapFull(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	mk := func(url string) string {
+		p := create(t, s, base, url, 1)
+		if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'accepted', urgency = 0.9, fetched_at = now() - interval '1 hour', created_at = now() - interval '1 hour' WHERE id = $1`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		return p.ID
+	}
+
+	rush := func(id, at string) {
+		if _, err := db.Exec(ctx, `UPDATE raw_posts SET rushed_at = `+at+` WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const slots = 2
+
+	holder := mk("https://a.example/holder")
+	rush(holder, "now()")
+
+	// A slot taken before today's UTC midnight does not count against the cap.
+	yesterday := mk("https://a.example/yesterday")
+	rush(yesterday, "date_trunc('day', now() AT TIME ZONE 'utc') AT TIME ZONE 'utc' - interval '1 hour'")
+
+	fresh := mk("https://a.example/fresh")
+
+	ids, err := s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10, slots)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{fresh, yesterday, holder}; !slices.Equal(sorted(ids), sorted(want)) {
+		t.Errorf("one slot left: got %v, want %v", ids, want)
+	}
+
+	filler := mk("https://a.example/filler")
+	rush(filler, "now()")
+
+	ids, err = s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10, slots)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cap full: only posts already holding today's slot are listed.
+	if want := []string{filler, holder}; !slices.Equal(sorted(ids), sorted(want)) {
+		t.Errorf("cap full: got %v, want %v", ids, want)
+	}
+
+	ids, err = s.ListUrgent(ctx, 20, 5*time.Minute, 6*time.Hour, 0.8, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{filler, holder}; !slices.Equal(sorted(ids), sorted(want)) {
+		t.Errorf("zero slots: got %v, want %v", ids, want)
+	}
+}
+
+func sorted(ids []string) []string {
+	out := slices.Clone(ids)
+	slices.Sort(out)
+
+	return out
 }

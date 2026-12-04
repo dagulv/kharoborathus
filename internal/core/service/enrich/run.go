@@ -76,7 +76,7 @@ func (s *Service) catchUp(ctx context.Context, l *slog.Logger) error {
 
 // Urgent posts the live path skipped, for example while the cap was reached.
 func (s *Service) peakCatchUp(ctx context.Context, l *slog.Logger) error {
-	ids, err := s.RawPosts.ListUrgent(ctx, catchUpBatch, catchUpGap, urgencyMaxAge, urgencyThreshold, maxRetries)
+	ids, err := s.RawPosts.ListUrgent(ctx, catchUpBatch, catchUpGap, urgencyMaxAge, urgencyThreshold, maxRetries, peakCap)
 	if err != nil {
 		return fmt.Errorf("err list urgent: %w", err)
 	}

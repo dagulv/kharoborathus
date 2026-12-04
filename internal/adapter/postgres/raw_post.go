@@ -292,10 +292,14 @@ func (s *RawPostStore) ListUnenriched(ctx context.Context, limit int, minAge tim
 }
 
 // Eligible like ListUnenriched, but only recent posts scored at or above the threshold, newest first.
-func (s *RawPostStore) ListUrgent(ctx context.Context, limit int, minAge, maxAge time.Duration, threshold float64, maxRetries int) ([]string, error) {
+func (s *RawPostStore) ListUrgent(ctx context.Context, limit int, minAge, maxAge time.Duration, threshold float64, maxRetries, slots int) ([]string, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT r.id FROM raw_posts r
-		WHERE (r.status = 'accepted' OR (r.status = 'failed' AND r.retry_count < $5))
+		WITH day AS (
+			SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS start
+		)
+		SELECT r.id FROM raw_posts r, day
+		WHERE (r.rushed_at >= day.start OR (SELECT count(*) FROM raw_posts WHERE rushed_at >= day.start) < $6)
+			AND (r.status = 'accepted' OR (r.status = 'failed' AND r.retry_count < $5))
 			AND r.content IS NOT NULL
 			AND r.urgency >= $4
 			AND r.created_at < now() - $2::interval
@@ -303,7 +307,7 @@ func (s *RawPostStore) ListUrgent(ctx context.Context, limit int, minAge, maxAge
 			AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.url = r.url AND p.updated_at >= r.created_at)
 		ORDER BY r.fetched_at DESC
 		LIMIT $1
-		`, limit, minAge, maxAge, threshold, maxRetries)
+		`, limit, minAge, maxAge, threshold, maxRetries, slots)
 	if err != nil {
 		return nil, fmt.Errorf("err query urgent raw posts: %w", err)
 	}
