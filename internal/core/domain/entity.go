@@ -46,6 +46,11 @@ type LinkedEntity struct {
 	Relevance *int     `json:"relevance"` // The link's relevance, nil when unscored
 }
 
+// Unscored links count as relevant.
+func (l LinkedEntity) IsRelevant() bool {
+	return l.Relevance == nil || *l.Relevance >= RelevantThreshold
+}
+
 type EntityFilter struct {
 	query.Filter
 
