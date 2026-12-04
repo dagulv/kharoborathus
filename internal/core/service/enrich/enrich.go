@@ -174,7 +174,7 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 	if peak {
 		claimed, err := s.RawPosts.ClaimPeakSlot(ctx, p.ID, peakCap)
 		if err != nil {
-			return domain.Post{}, discovery.Found{}, nil, fmt.Errorf("err claim peak slot: %w", err)
+			return domain.Post{}, discovery.Found{}, nil, err
 		}
 
 		// The post waits for the next window or the next day's slots.
