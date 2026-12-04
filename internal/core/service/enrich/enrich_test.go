@@ -804,6 +804,48 @@ func TestEnrichJevFailsAtPeak(t *testing.T) {
 	}
 }
 
+func TestEnrichWindowOpensDuringJev(t *testing.T) {
+	f := setup(t)
+
+	opened := false
+	f.llm.schedule = schedule.Schedule{Closed: closed.Closed, Open: func(time.Time) bool { return opened }}
+	f.jev.onNoul = func() { opened = true }
+
+	rec := newCapture()
+	f.s.Calls = slog.New(rec)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, new(0.9), "10 minutes")
+
+	if err := enrich(f, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(f.jev.requests) == 0 {
+		t.Fatal("jev not called, so the window never opened")
+	}
+
+	if _, ok := f.post(t, raw.URL); !ok {
+		t.Error("post not created")
+	}
+
+	if len(f.llm.requests) != 1 || f.llm.requests[0].Peak {
+		t.Errorf("llm requests %+v, want one without Peak", f.llm.requests)
+	}
+
+	if f.raw(t, raw.ID).RushedAt != nil {
+		t.Error("slot claimed after the window opened")
+	}
+
+	steps := rec.steps(raw.ID)
+	if len(steps) == 0 {
+		t.Fatal("no steps")
+	}
+
+	if out, _ := steps[0].attrs["response"].(map[string]any); out["peak"] != nil {
+		t.Errorf("enrich output %v has peak after the window opened", out)
+	}
+}
+
 func TestEnrichOpenSchedule(t *testing.T) {
 	f := setup(t)
 	rec := newCapture()

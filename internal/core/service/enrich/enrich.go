@@ -168,6 +168,9 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 
 	var rushed *float64
 
+	// The window can open while Jev runs. Then the call needs no slot.
+	peak = peak && !s.LLM.Schedule().Active(time.Now())
+
 	if peak {
 		claimed, err := s.RawPosts.ClaimPeakSlot(ctx, p.ID, peakCap)
 		if err != nil {
