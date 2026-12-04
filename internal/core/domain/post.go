@@ -59,23 +59,26 @@ type PostSource struct {
 }
 
 type Post struct {
-	ID           string     `json:"id"`
-	SourceID     string     `json:"sourceId"`
-	URL          string     `json:"url"`
-	Lang         string     `json:"lang"`
-	DomainID     string     `json:"domainId"` // Used for icon/brand and link, resolved from url
-	DomainURL    string     `json:"domainUrl"`
-	Title        string     `json:"title"`
-	ShortContent string     `json:"shortContent"`      // Plain text short content, llm summary of content
-	Content      string     `json:"content,omitempty"` // Markdown content, left out of lists
-	Tags         []string   `json:"tags"`
-	Entities     []string   `json:"entities"` // Keys of enabled, active linked entities
-	PostedAt     *time.Time `json:"postedAt"`
-	Authors      []string   `json:"authors"`
-	CreatedAt    time.Time  `json:"createdAt"`
-	FetchedAt    time.Time  `json:"fetchedAt"`
-	Source       PostSource `json:"source"`
-	Simhash      *int64     `json:"-"`
+	ID           string   `json:"id"`
+	SourceID     string   `json:"sourceId"`
+	URL          string   `json:"url"`
+	Lang         string   `json:"lang"`
+	DomainID     string   `json:"domainId"` // Used for icon/brand and link, resolved from url
+	DomainURL    string   `json:"domainUrl"`
+	Title        string   `json:"title"`
+	ShortContent string   `json:"shortContent"`      // Plain text short content, llm summary of content
+	Content      string   `json:"content,omitempty"` // Markdown content, left out of lists
+	Tags         []string `json:"tags"`
+	Entities     []string `json:"entities"` // Keys of enabled, active linked entities
+	Events       []string `json:"events"`   // Ids of public events, by started_at
+	// Raw posts that repeat this post's raw post.
+	DuplicateCount int        `json:"duplicateCount"`
+	PostedAt       *time.Time `json:"postedAt"`
+	Authors        []string   `json:"authors"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	FetchedAt      time.Time  `json:"fetchedAt"`
+	Source         PostSource `json:"source"`
+	Simhash        *int64     `json:"-"`
 }
 
 var ErrInvalidFilter = errors.New("invalid filter")
@@ -86,6 +89,8 @@ type PostFilter struct {
 	Tags       []string `query:"tag"`
 	Categories []string `query:"category"`
 	Entities   []string `query:"entity"`
+	// One event id. Hidden and unknown events list nothing.
+	Event string `query:"event"`
 	// Entity links scored below this are ignored. Unscored legacy links always count.
 	MinRelevance int
 	// A keyset cursor: the id of the last post already seen. Only valid with the default order.

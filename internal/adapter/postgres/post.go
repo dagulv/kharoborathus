@@ -10,6 +10,7 @@ import (
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/lib/database"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -113,9 +114,14 @@ func isInvalidText(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == invalidTextRepresentation
 }
 
+// An event is public when its entity and action tag are.
+const publicEvent = `
+	EXISTS (SELECT 1 FROM entities e WHERE e.key = ev.entity AND e.enabled AND e.status = 'active')
+	AND EXISTS (SELECT 1 FROM tags t WHERE t.key = ev.action AND t.enabled AND t.status = 'active')`
+
 // Only enabled, active tag keys are public. Proposed keys stay on the row for promotion to count.
 var postsQuery = `
-	SELECT p.id, p.source_id, p.domain_id, d.base_url, p.url, p.lang, p.title, p.short_content, %s, v.tags, ev.keys, p.authors, p.posted_at, p.created_at, p.fetched_at, source_trust(p.source_id)
+	SELECT p.id, p.source_id, p.domain_id, d.base_url, p.url, p.lang, p.title, p.short_content, %s, v.tags, ev.keys, evs.ids, dup.n, p.authors, p.posted_at, p.created_at, p.fetched_at, source_trust(p.source_id)
 	FROM posts p
 	JOIN domains d ON d.id = p.domain_id
 	CROSS JOIN LATERAL (
@@ -128,7 +134,21 @@ var postsQuery = `
 		FROM post_entities pe
 		JOIN entities e ON e.key = pe.entity
 		WHERE pe.post_id = p.id AND e.enabled AND e.status = 'active' AND ` + relevantLink + `
-	) ev`
+	) ev
+	CROSS JOIN LATERAL (
+		SELECT COALESCE(array_agg(x.id ORDER BY x.started_at, x.id), '{}') AS ids
+		FROM (
+			SELECT ev.id, ev.started_at FROM event_posts ep
+			JOIN events ev ON ev.id = ep.event_id
+			WHERE ep.post_id = p.id AND ` + publicEvent + `
+		) x
+	) evs
+	CROSS JOIN LATERAL (
+		SELECT count(*) AS n
+		FROM raw_posts o
+		JOIN raw_posts r ON r.duplicate_of = o.id
+		WHERE o.url = p.url
+	) dup`
 
 // Lists leave the article out. Only a single post carries it.
 var (
@@ -160,6 +180,13 @@ func entityFilter(arg, minRelevanceArg int) string {
 		WHERE pe.post_id = p.id AND e.key = $%d AND e.enabled AND e.status = 'active'
 		AND (pe.relevance IS NULL OR pe.relevance >= $%d)
 	)`, arg, minRelevanceArg)
+}
+
+func eventFilter(arg int) string {
+	return fmt.Sprintf(`EXISTS (
+		SELECT 1 FROM event_posts ep JOIN events ev ON ev.id = ep.event_id
+		WHERE ep.post_id = p.id AND ev.id = $%d AND `+publicEvent+`
+	)`, arg)
 }
 
 // Newest publication first by default, with created_at for posts whose date is unknown.
@@ -204,6 +231,16 @@ func (s *PostStore) ListPosts(ctx context.Context, filter domain.PostFilter) ite
 		for _, key := range filter.Entities {
 			args = append(args, key, filter.MinRelevance)
 			conds = append(conds, entityFilter(len(args)-1, len(args)))
+		}
+
+		if filter.Event != "" {
+			if _, err := uuid.Parse(filter.Event); err != nil {
+				yield(domain.Post{}, fmt.Errorf("event %q is not an event id: %w", filter.Event, domain.ErrInvalidFilter))
+				return
+			}
+
+			args = append(args, filter.Event)
+			conds = append(conds, eventFilter(len(args)))
 		}
 
 		if filter.Search != "" {
@@ -288,7 +325,7 @@ func (s *PostStore) GetPost(ctx context.Context, id string) (domain.Post, error)
 }
 
 func scanPost(row pgx.Row) (p domain.Post, err error) {
-	err = row.Scan(&p.ID, &p.SourceID, &p.DomainID, &p.DomainURL, &p.URL, &p.Lang, &p.Title, &p.ShortContent, &p.Content, &p.Tags, &p.Entities, &p.Authors, &p.PostedAt, &p.CreatedAt, &p.FetchedAt, &p.Source)
+	err = row.Scan(&p.ID, &p.SourceID, &p.DomainID, &p.DomainURL, &p.URL, &p.Lang, &p.Title, &p.ShortContent, &p.Content, &p.Tags, &p.Entities, &p.Events, &p.DuplicateCount, &p.Authors, &p.PostedAt, &p.CreatedAt, &p.FetchedAt, &p.Source)
 
 	return
 }

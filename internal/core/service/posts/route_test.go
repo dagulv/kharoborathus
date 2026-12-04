@@ -212,3 +212,16 @@ func TestListPostsInvalidFilter(t *testing.T) {
 		t.Errorf("status %d", w.Code)
 	}
 }
+
+func TestListPostsEventRoute(t *testing.T) {
+	s := &fakeStore{err: fmt.Errorf("event: %w", domain.ErrInvalidFilter)}
+
+	if w := serve(s, "/posts?event=abc"); w.Code != http.StatusBadRequest {
+		t.Errorf("status %d", w.Code)
+	}
+
+	ok := &fakeStore{}
+	if w := serve(ok, "/posts?event=e1"); w.Code != http.StatusOK || ok.filter.Event != "e1" {
+		t.Errorf("status %d, filter %+v", w.Code, ok.filter)
+	}
+}

@@ -71,6 +71,7 @@ func listPosts(s Store, l *slog.Logger) http.HandlerFunc {
 			Tags:       q["tag"],
 			Categories: categories,
 			Entities:   entities,
+			Event:      q.Get("event"),
 			After:      q.Get("after"),
 
 			MinRelevance: minRelevance,

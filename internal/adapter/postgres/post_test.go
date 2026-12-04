@@ -899,3 +899,123 @@ func TestPostSource(t *testing.T) {
 		}
 	}
 }
+
+// Events by name: acq and layoffs are public, hidden has a disabled action, off a disabled entity.
+func eventsDB(t *testing.T) (db *database.Database, s PostStore, volvo, ericsson domain.Post, ids map[string]string) {
+	db, s, volvo, ericsson = postsDB(t)
+	ids = map[string]string{}
+
+	execAll(t, db,
+		`INSERT INTO entities (key, name, kind, status) VALUES ('volvo_cars', 'Volvo Cars', 'company', 'active')`,
+		`INSERT INTO entities (key, name, kind, status, enabled) VALUES ('off', 'Off', 'company', 'active', false)`,
+		`INSERT INTO tags (key) VALUES ('layoffs')`,
+		`INSERT INTO tags (key, enabled) VALUES ('hidden_action', false)`,
+	)
+
+	events := []struct{ name, entity, action, started string }{
+		{"acq", "volvo_cars", "acquisition", "2 days"},
+		{"layoffs", "volvo_cars", "layoffs", "1 day"},
+		{"hidden", "volvo_cars", "hidden_action", "1 day"},
+		{"off", "off", "acquisition", "1 day"},
+	}
+
+	for _, e := range events {
+		var id string
+		if err := db.QueryRow(context.Background(),
+			`INSERT INTO events (entity, action, started_at) VALUES ($1, $2, now() - $3::interval) RETURNING id`,
+			e.entity, e.action, e.started).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+
+		ids[e.name] = id
+	}
+
+	return
+}
+
+func addToEvents(t *testing.T, db *database.Database, postID string, eventIDs ...string) {
+	t.Helper()
+
+	for _, id := range eventIDs {
+		execAll(t, db, fmt.Sprintf(`INSERT INTO event_posts (event_id, post_id) VALUES ('%s', '%s')`, id, postID))
+	}
+}
+
+func TestPostEvents(t *testing.T) {
+	db, s, volvo, ericsson, ids := eventsDB(t)
+	addToEvents(t, db, volvo.ID, ids["layoffs"], ids["acq"], ids["hidden"], ids["off"])
+
+	want := []string{ids["acq"], ids["layoffs"]}
+
+	_, posts := listIDs(t, s, domain.PostFilter{Filter: query.Filter{OrderBy: "createdAt", Order: "asc"}})
+	if !slices.Equal(posts[0].Events, want) {
+		t.Errorf("list events %v, want %v", posts[0].Events, want)
+	}
+
+	if posts[1].Events == nil || len(posts[1].Events) != 0 {
+		t.Errorf("ericsson events %v", posts[1].Events)
+	}
+
+	if got, err := s.GetPost(context.Background(), volvo.ID); err != nil || !slices.Equal(got.Events, want) {
+		t.Errorf("get events %v, %v", got.Events, err)
+	}
+
+	if got, err := s.GetPost(context.Background(), ericsson.ID); err != nil || got.Events == nil || len(got.Events) != 0 {
+		t.Errorf("get empty events %v, %v", got.Events, err)
+	}
+}
+
+func TestPostDuplicateCount(t *testing.T) {
+	db, s, volvo, ericsson := postsDB(t)
+	raw := NewRawPostStore(db)
+	base := domain.RawPost{SourceID: volvo.SourceID, Lang: "sv", Content: "c"}
+
+	original := create(t, raw, base, volvo.URL, 1)
+	for i, url := range []string{"https://b.example/1", "https://b.example/2"} {
+		d := create(t, raw, base, url, int64(10+i))
+		execAll(t, db, fmt.Sprintf(`UPDATE raw_posts SET duplicate_of = '%s' WHERE id = '%s'`, original.ID, d.ID))
+	}
+
+	_, posts := listIDs(t, s, domain.PostFilter{Filter: query.Filter{OrderBy: "createdAt", Order: "asc"}})
+	if posts[0].DuplicateCount != 2 || posts[1].DuplicateCount != 0 {
+		t.Errorf("list counts %d, %d", posts[0].DuplicateCount, posts[1].DuplicateCount)
+	}
+
+	if got, err := s.GetPost(context.Background(), volvo.ID); err != nil || got.DuplicateCount != 2 {
+		t.Errorf("get count %d, %v", got.DuplicateCount, err)
+	}
+
+	if got, err := s.GetPost(context.Background(), ericsson.ID); err != nil || got.DuplicateCount != 0 || got.Events == nil {
+		t.Errorf("none: %d, %v, %v", got.DuplicateCount, got.Events, err)
+	}
+}
+
+func TestListPostsByEvent(t *testing.T) {
+	db, s, volvo, ericsson, ids := eventsDB(t)
+	addToEvents(t, db, volvo.ID, ids["acq"], ids["hidden"], ids["off"])
+	addToEvents(t, db, ericsson.ID, ids["layoffs"])
+
+	cases := map[string]struct {
+		event string
+		want  []string
+	}{
+		"acq":     {ids["acq"], []string{volvo.ID}},
+		"layoffs": {ids["layoffs"], []string{ericsson.ID}},
+		"hidden":  {ids["hidden"], nil},
+		"off":     {ids["off"], nil},
+		"unknown": {"00000000-0000-0000-0000-000000000000", nil},
+		"none":    {"", []string{ericsson.ID, volvo.ID}},
+	}
+
+	for name, c := range cases {
+		if got, _ := listIDs(t, s, domain.PostFilter{Event: c.event}); !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %v, want %v", name, got, c.want)
+		}
+	}
+
+	for _, err := range s.ListPosts(context.Background(), domain.PostFilter{Event: "abc"}) {
+		if !errors.Is(err, domain.ErrInvalidFilter) {
+			t.Errorf("malformed: err %v", err)
+		}
+	}
+}
