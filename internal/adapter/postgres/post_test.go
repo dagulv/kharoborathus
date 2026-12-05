@@ -1073,6 +1073,7 @@ func TestListPostsByEvent(t *testing.T) {
 		"off":     {ids["off"], nil},
 		"unknown": {"00000000-0000-0000-0000-000000000000", nil},
 		"none":    {"", []string{ericsson.ID, volvo.ID}},
+		"urn":     {"urn:uuid:" + ids["acq"], []string{volvo.ID}},
 	}
 
 	for name, c := range cases {

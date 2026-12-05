@@ -240,12 +240,13 @@ func (s *PostStore) ListPosts(ctx context.Context, filter domain.PostFilter) ite
 		}
 
 		if filter.Event != "" {
-			if _, err := uuid.Parse(filter.Event); err != nil {
+			id, err := uuid.Parse(filter.Event)
+			if err != nil {
 				yield(domain.Post{}, fmt.Errorf("event %q is not an event id: %w", filter.Event, domain.ErrInvalidFilter))
 				return
 			}
 
-			args = append(args, filter.Event)
+			args = append(args, id.String())
 			conds = append(conds, eventFilter(len(args)))
 		}
 
