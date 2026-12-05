@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1197,4 +1198,39 @@ func TestReconcileEventRemoved(t *testing.T) {
 	}
 
 	reconcile(t, store, 0)
+}
+
+func TestReconcileUpdatedDuplicateUsesIndex(t *testing.T) {
+	f := reconcileDB(t)
+	ctx := context.Background()
+
+	i := slices.IndexFunc(reconcileUpdated, func(s reconcileStep) bool { return s.name == "updated duplicate" })
+	if i < 0 {
+		t.Fatal("no updated duplicate step")
+	}
+
+	conn, err := f.db.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SET enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(ctx, `RESET enable_seqscan`)
+
+	rows, err := conn.Query(ctx, `EXPLAIN `+reconcileUpdated[i].sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.ContainsFunc(plan, func(l string) bool { return strings.Contains(l, "raw_posts_duplicate_of_idx") }) {
+		t.Errorf("plan does not use raw_posts_duplicate_of_idx:\n%s", strings.Join(plan, "\n"))
+	}
 }

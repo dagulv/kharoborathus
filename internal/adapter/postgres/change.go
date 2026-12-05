@@ -86,7 +86,7 @@ var reconcileUpdated = []reconcileStep{
 		WHERE l.data IS DISTINCT FROM event_change(ev.id) ORDER BY ev.created_at`},
 	{"updated duplicate", `INSERT INTO changes (kind, op, ref) SELECT 'duplicate', 'updated', r.id::text FROM raw_posts r
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'duplicate' AND ref = r.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
-		WHERE duplicate_change(r.id) IS NOT NULL AND l.data IS DISTINCT FROM duplicate_change(r.id) ORDER BY r.created_at`},
+		WHERE r.duplicate_of IS NOT NULL AND duplicate_change(r.id) IS NOT NULL AND l.data IS DISTINCT FROM duplicate_change(r.id) ORDER BY r.created_at`},
 }
 
 var reconcileRemoved = []reconcileStep{
