@@ -530,6 +530,24 @@ func TestFoldChain(t *testing.T) {
 	}
 }
 
+// The window is inclusive, as in Join, so events exactly a window apart fold.
+func TestFoldWindowEdge(t *testing.T) {
+	f := eventDB(t)
+	kept := f.one(f.join(f.at(0), true, volvoAcquisition))
+	edge := f.at(0).FetchedAt.Add(domain.EventWindow)
+	f.one(f.join(f.post(&edge, edge), true, northAcquisition))
+
+	f.mergeEntities("northvolt", "volvo_cars")
+
+	if got := f.events("volvo_cars"); !slices.Equal(got, []string{kept}) {
+		t.Errorf("volvo_cars events = %v, want [%s]", got, kept)
+	}
+
+	if n := f.count(`SELECT count(*) FROM event_posts WHERE event_id = $1`, kept); n != 2 {
+		t.Errorf("kept event posts %d, want 2", n)
+	}
+}
+
 func TestMergeTagFoldsEvents(t *testing.T) {
 	f := eventDB(t)
 	early := f.at(0)
