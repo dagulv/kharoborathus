@@ -1,7 +1,6 @@
 package source
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -92,7 +91,7 @@ func qualityServiceDB(t *testing.T, c port.Classifier) (*Service, domain.RawPost
 	sources := postgres.NewSourceStore(db)
 	domains := postgres.NewStore(db)
 	rawPosts := postgres.NewRawPostStore(db)
-	s := NewService(&sources, &domains, &rawPosts, nil, c, nil, make(chan string, 10), schedule.Always, nil, slog.New(slog.DiscardHandler))
+	s := NewService(&sources, &domains, &rawPosts, nil, c, nil, schedule.Always, nil, slog.New(slog.DiscardHandler))
 
 	p.Lang = "sv"
 	p.Title = "Volvo köper Northvolt"
@@ -108,18 +107,23 @@ func insertAndCheck(t *testing.T, s *Service, p domain.RawPost, url string) (dom
 	l := slog.New(slog.DiscardHandler)
 
 	p.URL = url
-	p, _ = SetSimhash(ctx, l, p)
 
-	p, err := s.claim(ctx, l, p)
+	p, err := s.claim(ctx, p)
 	if err != nil {
 		t.Fatalf("err claim: %v", err)
 	}
 
-	if p, err = s.saveContent(ctx, l, p); err != nil {
+	setSimhash(&p)
+	if p, err = s.RawPostStore.SaveContent(ctx, p); err != nil {
 		t.Fatalf("err save content: %v", err)
 	}
 
-	return s.checkQuality(ctx, l, p)
+	_, err = s.workers()[1].Next(ctx, l)
+	got, loadErr := s.RawPostStore.GetRawPost(ctx, p.ID)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	return got, err
 }
 
 func TestCheckQuality(t *testing.T) {
@@ -148,7 +152,7 @@ func TestCheckQuality(t *testing.T) {
 func TestCheckQualityJevError(t *testing.T) {
 	s, base := qualityService(t, &fakeClassifier{err: errors.New("jev 500")})
 
-	if p, err := insertAndCheck(t, s, base, "https://a.example/1"); !errors.Is(err, pipeline.ErrSkip) || p.Status != domain.StatusPending {
+	if p, err := insertAndCheck(t, s, base, "https://a.example/1"); err == nil || p.Status != domain.StatusExtracted {
 		t.Errorf("status %q, %v", p.Status, err)
 	}
 }
@@ -164,69 +168,27 @@ func TestCheckQualityNoClassifier(t *testing.T) {
 func TestClaimExisting(t *testing.T) {
 	s, base := qualityService(t, nil)
 	ctx := context.Background()
-	l := slog.New(slog.DiscardHandler)
 
 	base.URL = "https://a.example/1"
 
-	if _, err := s.claim(ctx, l, base); err != nil {
+	if _, err := s.claim(ctx, base); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := s.claim(ctx, l, base); !errors.Is(err, pipeline.ErrSkip) {
+	if _, err := s.claim(ctx, base); !errors.Is(err, pipeline.ErrSkip) {
 		t.Errorf("err %v", err)
 	}
 }
 
-func TestSaveStatusSendsAccepted(t *testing.T) {
-	enriched := make(chan string, 10)
-	s, base := qualityService(t, nil)
-	s.Enriched = enriched
-	ctx := context.Background()
-	l := slog.New(slog.DiscardHandler)
-
-	for _, c := range []struct{ url, status string }{{"https://a.example/1", domain.StatusAccepted}, {"https://a.example/2", domain.StatusRejected}} {
-		base.URL = c.url
-
-		p, err := s.claim(ctx, l, base)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		p.Status = c.status
-
-		if err := s.saveStatus(ctx, l, p); err != nil {
-			t.Fatal(err)
-		}
+func TestRejectedCopyDoesNotSuppressArticle(t *testing.T) {
+	c := &fakeClassifier{score: 0}
+	s, base := qualityService(t, c)
+	if p, err := insertAndCheck(t, s, base, "https://a.example/rejected"); err != nil || p.Status != domain.StatusRejected {
+		t.Fatal(p.Status, err)
 	}
-
-	if len(enriched) != 1 {
-		t.Fatalf("sent %d ids", len(enriched))
-	}
-}
-
-func TestSaveStatusQueueFull(t *testing.T) {
-	s, base := qualityService(t, nil)
-	s.Enriched = make(chan string)
-	ctx := context.Background()
-
-	var logged bytes.Buffer
-	l := slog.New(slog.NewTextHandler(&logged, nil))
-
-	base.URL = "https://a.example/1"
-
-	p, err := s.claim(ctx, l, base)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	p.Status = domain.StatusAccepted
-
-	if err := s.saveStatus(ctx, l, p); err != nil {
-		t.Errorf("err %v", err)
-	}
-
-	if !strings.Contains(logged.String(), "level=WARN") || !strings.Contains(logged.String(), "enrich queue full") {
-		t.Errorf("log %q", logged.String())
+	c.score = 1
+	if p, err := insertAndCheck(t, s, base, "https://a.example/good"); err != nil || p.Status != domain.StatusAccepted {
+		t.Fatal(p.Status, err)
 	}
 }
 
@@ -240,7 +202,7 @@ func TestQualitySteps(t *testing.T) {
 	}{
 		{"rejected", &fakeClassifier{score: 0.12}, domain.StatusRejected, domain.OutcomeStopped, "score 0.12, needs 0.80"},
 		{"accepted", &fakeClassifier{score: 0.9}, domain.StatusAccepted, domain.OutcomePassed, ""},
-		{"jev down", &fakeClassifier{err: port.ErrUnavailable}, domain.StatusPending, domain.OutcomeError, ""},
+		{"jev down", &fakeClassifier{err: port.ErrUnavailable}, domain.StatusExtracted, domain.OutcomeError, ""},
 		{"no classifier", nil, domain.StatusAccepted, domain.OutcomePassed, "quality check off"},
 	}
 

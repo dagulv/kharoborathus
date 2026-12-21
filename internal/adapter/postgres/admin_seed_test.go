@@ -36,7 +36,7 @@ func seedPost(t *testing.T, db *database.Database, sourceID, domainID, url, lang
 		t.Fatal(err)
 	}
 
-	seedRawPost(t, db, sourceID, domainID, url, "accepted", `{"title": "raw title"}`, createdAgo)
+	seedRawPost(t, db, sourceID, domainID, url, "published", `{"title": "raw title"}`, createdAgo)
 
 	return id
 }

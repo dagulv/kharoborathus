@@ -37,9 +37,9 @@ func TestBackfillRuled(t *testing.T) {
 
 	lister := fakeLister{sources: []domain.Source{{ID: "a"}, {ID: "b"}}, filters: make(chan domain.SourceFilter, 2)}
 	ruled := make(chan string)
-	backfills := make(chan domain.Source, 1)
+	backfills := make(chan string, 4)
 
-	go BackfillRuled(ctx, lister, ruled, backfills, slog.New(slog.DiscardHandler))
+	go BackfillRuled(ctx, lister, ruled, func(_ context.Context, id string) error { backfills <- id; return nil }, slog.New(slog.DiscardHandler))
 
 	ruled <- "d"
 
@@ -55,19 +55,15 @@ func TestBackfillRuled(t *testing.T) {
 		t.Errorf("filter %+v", filter)
 	}
 
-	// ruled is unbuffered, so a second send lands only once d is done: b met the full queue and was dropped.
-	select {
-	case ruled <- "e":
-	case <-time.After(2 * time.Second):
-		t.Fatal("worker blocked on a full backfill queue")
-	}
-
-	if len(backfills) != 1 {
-		t.Fatalf("queued %d", len(backfills))
-	}
-
-	if s := <-backfills; s.ID != "a" {
-		t.Errorf("backfilled %s", s.ID)
+	for _, want := range []string{"a", "b"} {
+		select {
+		case got := <-backfills:
+			if got != want {
+				t.Fatal(got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("backfill not queued")
+		}
 	}
 }
 

@@ -111,7 +111,7 @@ func TestExtractMissing(t *testing.T) {
 	ctx := context.Background()
 	l := slog.New(slog.DiscardHandler)
 
-	p, err := s.claim(ctx, l, domain.RawPost{URL: "https://a.example/empty", SourceID: base.SourceID})
+	p, err := s.claim(ctx, domain.RawPost{URL: "https://a.example/empty", SourceID: base.SourceID})
 	if err != nil {
 		t.Fatal(err)
 	}

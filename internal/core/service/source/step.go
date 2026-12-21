@@ -17,12 +17,13 @@ func (s *Service) step(ctx context.Context, rawPostID, name, outcome, reason str
 }
 
 // stop ends the post at this step with its final status.
-func (s *Service) stop(ctx context.Context, p domain.RawPost, status, name, reason string, input, output any) error {
+func (s *Service) stop(ctx context.Context, p domain.RawPost, status, name, reason string, input, output any) (domain.RawPost, error) {
 	s.step(ctx, p.ID, name, domain.OutcomeStopped, reason, input, output)
 
-	if err := s.RawPostStore.SetStatus(ctx, p.ID, status); err != nil {
-		return err
+	if err := s.RawPostStore.Stop(ctx, p, status, reason); err != nil {
+		return p, err
 	}
 
-	return pipeline.ErrSkip
+	p.Status = status
+	return p, pipeline.ErrSkip
 }

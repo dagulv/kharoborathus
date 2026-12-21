@@ -89,14 +89,26 @@ func TestQueueSource(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if rec := send(sourceID); rec.Code != http.StatusAccepted || len(queue) != 1 {
-			t.Errorf("%s active: %d, queued %d", name, rec.Code, len(queue))
-		}
+		if name == "backfill" {
+			for range 2 {
+				if rec := send(sourceID); rec.Code != http.StatusAccepted {
+					t.Fatal(rec.Code)
+				}
+			}
+			var n int
+			if err := db.QueryRow(ctx, `SELECT count(*) FROM backfill_jobs WHERE source_id=$1`, sourceID).Scan(&n); err != nil || n != 1 {
+				t.Fatal(n, err)
+			}
+		} else {
+			if rec := send(sourceID); rec.Code != http.StatusAccepted || len(queue) != 1 {
+				t.Errorf("%s active: %d, queued %d", name, rec.Code, len(queue))
+			}
 
-		if rec := send(sourceID); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), name+" queue full") {
-			t.Errorf("%s queue full: %d %q", name, rec.Code, rec.Body.String())
-		}
+			if rec := send(sourceID); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), name+" queue full") {
+				t.Errorf("%s queue full: %d %q", name, rec.Code, rec.Body.String())
+			}
 
+		}
 		for _, id := range []string{"00000000-0000-0000-0000-000000000000", "nope"} {
 			if rec := send(id); rec.Code != http.StatusNotFound {
 				t.Errorf("%s %s: %d", name, id, rec.Code)
@@ -108,7 +120,7 @@ func TestQueueSource(t *testing.T) {
 func TestRoutesUnderAdmin(t *testing.T) {
 	store := postgres.NewSourceStore(dbtest.New(t))
 	mux := http.NewServeMux()
-	Routes(mux, &store, make(chan domain.Source), make(chan domain.Source), fakeProber{}, slog.New(slog.DiscardHandler))
+	Routes(mux, &store, make(chan domain.Source), fakeProber{}, slog.New(slog.DiscardHandler))
 
 	cases := []struct {
 		method, path string

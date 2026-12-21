@@ -12,7 +12,7 @@ import (
 
 func TestEntityRoutes(t *testing.T) {
 	db := dbtest.New(t)
-	mux, _, _, searchIDs := newMuxQueues(t, db)
+	mux, _ := newMuxOn(t, db)
 	ctx := context.Background()
 
 	if _, err := db.Exec(ctx, `
@@ -68,8 +68,9 @@ func TestEntityRoutes(t *testing.T) {
 		}
 	}
 
-	if len(searchIDs) != 0 {
-		t.Fatalf("queued %d before focus", len(searchIDs))
+	var pending int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM discovery_search_queries WHERE action='depth'`).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("before focus %d %v", pending, err)
 	}
 
 	if rec := do(mux, http.MethodPatch, "/admin/entities/volvo_cars", `{"focus":true}`); rec.Code != http.StatusNoContent {
@@ -81,7 +82,7 @@ func TestEntityRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(searchIDs) != 1 || <-searchIDs != queued {
+	if queued == "" {
 		t.Errorf("focus did not enqueue %s", queued)
 	}
 

@@ -9,7 +9,7 @@ import (
 )
 
 func TestSourceRoutes(t *testing.T) {
-	mux, _, _ := newMux(t)
+	mux, _ := newMux(t)
 
 	valid := `{"url":"https://example.com/","adapter":"rss","listingUrl":"https://example.com/feed","rate":15,"lang":""}`
 
@@ -67,7 +67,7 @@ func TestSourceRoutes(t *testing.T) {
 }
 
 func TestStatsRoute(t *testing.T) {
-	mux, _, _ := newMux(t)
+	mux, _ := newMux(t)
 
 	rec := do(mux, http.MethodGet, "/admin/stats", "")
 
@@ -84,7 +84,7 @@ func TestStatsRoute(t *testing.T) {
 }
 
 func TestSourceRoutesQueueBackfill(t *testing.T) {
-	mux, db, backfills := newMux(t)
+	mux, db := newMux(t)
 	ctx := context.Background()
 
 	body := `{"url":"https://example.com/","adapter":"rss","listingUrl":"https://example.com/feed","rate":15,"lang":""}`
@@ -92,15 +92,13 @@ func TestSourceRoutesQueueBackfill(t *testing.T) {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body)
 	}
 
-	select {
-	case s := <-backfills:
-		if s.URL != "https://example.com/feed" || !s.Enabled {
-			t.Errorf("queued %+v", s)
+	check := func(want int) {
+		var n int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM backfill_jobs`).Scan(&n); err != nil || n != want {
+			t.Fatal(n, err)
 		}
-	default:
-		t.Fatal("create queued no backfill")
 	}
-
+	check(1)
 	if _, err := db.Exec(ctx, `
 		INSERT INTO sources (domain_id, adapter, url, enabled, status)
 		SELECT domain_id, 'rss', v.url, false, v.status
@@ -124,22 +122,33 @@ func TestSourceRoutesQueueBackfill(t *testing.T) {
 		t.Fatalf("keep: %d %s", rec.Code, rec.Body)
 	}
 
-	select {
-	case s := <-backfills:
-		t.Errorf("keep queued %s", s.URL)
-	default:
-	}
-
+	check(1)
 	if rec := do(mux, http.MethodPost, "/admin/sources/"+proposed+"/review", `{"enabled":true}`); rec.Code != http.StatusNoContent {
 		t.Fatalf("approve: %d %s", rec.Code, rec.Body)
 	}
 
-	select {
-	case s := <-backfills:
-		if s.ID != proposed {
-			t.Errorf("approve queued %s", s.ID)
+	check(2)
+}
+
+func TestIngestionControls(t *testing.T) {
+	mux, db := newMux(t)
+	for _, tc := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/admin/ingestion", "{}", 400},
+		{"/admin/ingestion", `{"paused":false}`, 204},
+		{"/admin/limits/jev", `{"limit":-1}`, 400},
+		{"/admin/limits/brave", `{"limit":20}`, 404},
+		{"/admin/limits/jev", `{"limit":22}`, 204},
+		{"/admin/ingestion", `{"paused":true}`, 204},
+	} {
+		if rec := do(mux, http.MethodPut, tc.path, tc.body); rec.Code != tc.status {
+			t.Error(tc, rec.Code)
 		}
-	default:
-		t.Error("approve queued no backfill")
+	}
+	var ok bool
+	if err := db.QueryRow(context.Background(), `SELECT paused AND daily_limit=22 AND budget_micros=1000000 FROM ingestion_control CROSS JOIN provider_limits WHERE provider='jev'`).Scan(&ok); err != nil || !ok {
+		t.Fatal(ok, err)
 	}
 }

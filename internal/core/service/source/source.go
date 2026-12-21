@@ -2,15 +2,12 @@ package source
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/core/port"
-	"github.com/dagulv/kharoborathus/internal/lib/iterx"
 	"github.com/dagulv/kharoborathus/internal/lib/schedule"
 )
 
@@ -22,16 +19,14 @@ type Service struct {
 	// Nil accepts every post that is not a duplicate, for when only the mocked classifier is available.
 	Classifier port.Classifier
 	// Fetches each claimed article.
-	Pages port.PageFetcher
-	// Accepted raw post ids for step 2, enrich.
-	Enriched chan<- string
+	Pages    port.PageFetcher
 	Schedule schedule.Schedule
 	resyncs  <-chan domain.Source
 	// Third-party requests and pipeline steps, one row each in the logs table.
 	Calls *slog.Logger
 }
 
-func NewService(store *postgres.SourceStore, domains *postgres.Store, rawPosts *postgres.RawPostStore, extractor port.Extractor, classifier port.Classifier, pages port.PageFetcher, enriched chan<- string, schedule schedule.Schedule, resyncs <-chan domain.Source, calls *slog.Logger) Service {
+func NewService(store *postgres.SourceStore, domains *postgres.Store, rawPosts *postgres.RawPostStore, extractor port.Extractor, classifier port.Classifier, pages port.PageFetcher, schedule schedule.Schedule, resyncs <-chan domain.Source, calls *slog.Logger) Service {
 	return Service{
 		SourceStore:  store,
 		DomainStore:  domains,
@@ -39,7 +34,6 @@ func NewService(store *postgres.SourceStore, domains *postgres.Store, rawPosts *
 		Extractor:    extractor,
 		Classifier:   classifier,
 		Pages:        pages,
-		Enriched:     enriched,
 		Schedule:     schedule,
 		resyncs:      resyncs,
 		Calls:        calls,
@@ -52,6 +46,7 @@ func (s *Service) sourceStream(ctx context.Context, l *slog.Logger) <-chan domai
 	go func() {
 		defer close(out)
 
+		resyncs := s.resyncs
 		tick := s.Schedule.Tick(ctx, schedule.TickInterval)
 
 		paused := make(map[string]time.Time)
@@ -68,23 +63,11 @@ func (s *Service) sourceStream(ctx context.Context, l *slog.Logger) <-chan domai
 			}
 		}
 
-		getSources := func() ([]domain.Source, error) {
-			sources, err := iterx.Collect(s.SourceStore.ListSources(ctx, domain.SourceFilter{
-				OrderBy: "id",
-				Enabled: sql.Null[bool]{V: true, Valid: true},
-				Status:  sql.Null[string]{V: domain.StatusActive, Valid: true},
-			}))
-			if err != nil {
-				return nil, fmt.Errorf("err list sources: %w", err)
-			}
-			return sources, nil
-		}
-
 		for {
 			select {
-			case source, ok := <-s.resyncs:
+			case source, ok := <-resyncs:
 				if !ok {
-					s.resyncs = nil
+					resyncs = nil
 					continue
 				}
 
@@ -101,7 +84,7 @@ func (s *Service) sourceStream(ctx context.Context, l *slog.Logger) <-chan domai
 				if time.Since(lastInterval) > schedule.RefreshInterval {
 					lastInterval = time.Now()
 
-					if newSources, err := getSources(); err != nil {
+					if newSources, err := s.SourceStore.ActiveSources(ctx); err != nil {
 						l.Error("unable to get sources", "err", err)
 					} else {
 						sources = newSources

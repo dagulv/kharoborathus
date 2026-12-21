@@ -47,12 +47,12 @@ type brave struct {
 	key    string
 }
 
-func NewBrave(env *config.Environment) (Searcher, error) {
+func NewBrave(env *config.Environment, transport http.RoundTripper) (Searcher, error) {
 	if env.BraveAPIKey == "" {
 		return nil, errors.New("brave: no api key")
 	}
 
-	return brave{client: &http.Client{Timeout: braveTimeout}, url: braveURL, key: env.BraveAPIKey}, nil
+	return brave{client: &http.Client{Transport: transport, Timeout: braveTimeout}, url: braveURL, key: env.BraveAPIKey}, nil
 }
 
 type braveResult struct {

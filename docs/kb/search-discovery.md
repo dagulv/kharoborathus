@@ -9,15 +9,14 @@ Searches the web with the Brave Search API for other sources on events found in 
 
 ## Current state
 
-- [discover.go](../../internal/adapter/search/discover.go): `Discover` is step 3. Enrich calls it inside the transaction that saves a post. It returns new query ids and new `discovery_posts` ids.
+- [post.go](../../internal/adapter/search/post.go) claims committed discovery inputs and calls [Discover](../../internal/adapter/search/discover.go) in its own transaction.
 - [store.go](../../internal/adapter/search/store.go): the queries behind `Discover` and `RunSearch`, and `QueueDepth`.
 - [prompts/discovery.md](../../internal/adapter/search/prompts/discovery.md): the events part of enrich's DeepSeek prompt, as `EventsSystemPrompt` and `EventsUserPrompt`.
-- [search.go](../../internal/adapter/search/search.go): `RunSearch` is step 4. It reads query ids from a channel, searches through [brave.go](../../internal/adapter/search/brave.go) and filters with [result_filter.go](../../internal/adapter/search/result_filter.go).
-- `RunSearch` also runs a catch-up for queries the event chain left unfinished.
+- [search.go](../../internal/adapter/search/search.go) polls outstanding queries, searches Brave and filters results.
 
 ## Design
 
-**Step 3: Discover.** Inside enrich's transaction, no extra LLM call.
+**Discovery after publication**
 
 1. A post is trusted when its source is enabled and `active`. Trusted posts queue their outbound links in `discovery_posts` with no query id. See [link-extraction](link-extraction.md).
 2. Events are grounded: the entity must be in the article and in the query. At most 5 events per post are kept.
@@ -28,19 +27,19 @@ Searches the web with the Brave Search API for other sources on events found in 
 7. Otherwise a new query is inserted only when the post is trusted, not posted more than 7 days ago, and the entity is `active` or focused. A `query` text conflict links to the existing row and is not searched again.
 8. A trusted post that links to a focused entity also queues a depth query, unless one for that entity was created within 7 days. Its action is `depth`, its text is the term the post names the entity by, and it links only to that post.
 9. Turning focus on in the admin also queues a depth query, from the entity's newest linked post.
-10. After commit, enrich sends new query ids with `Enqueue` and new `discovery_posts` ids with `EnqueueLink`. A full channel drops the id and logs it.
+10. Committing discovery makes new query and link rows available to workers. An error rolls back discovery and schedules a retry.
 
 An advisory lock per entity and action, held until commit, keeps two posts from creating the same query.
 
-**Step 4: RunSearch.** One query at a time, whenever an id arrives or the catch-up ticks.
+**Search** runs one query at a time under a PostgreSQL session lock shared by all instances.
 
 1. Skip queries that are done or rejected, or whose entity is disabled. A searched query without `kept` goes straight to the filter.
-2. Leave the query untouched while 200 or more `discovery_posts` are pending within 7 days, or 322 searches were paid in the last day. A depth query also waits while 50 depth searches were paid in the last day.
+2. Defer the query while 200 or more `discovery_posts` are pending within 7 days, or 322 searches were paid in the last day. A depth query also waits while 50 depth searches were paid in the last day.
 3. Search Brave in the language of the query's earliest linked post. A depth query uses freshness `pm`.
 4. Save the raw results in `result.results`, even during shutdown, since Brave billed them.
 5. Ask Jev about each result in its own call, five at a time. A depth result gets its own question, whether it substantially covers the entity. A result scoring 0.8 or more is kept.
 6. Write the kept indexes to `result.kept`. Run the kept URLs through the outbound link filters, with the earliest linked post's domain as own domain.
-7. Queue them in `discovery_posts` with the query id and that post as `from_post_id`. URLs already in `posts` or `discovery_posts` are skipped. New rows go to discovered ingest with `EnqueueLink`.
+7. Store filtered URLs in `discovery_posts` with the query and referring post. Skip URLs already stored.
 
 | `searched_at` | `result` | State | Paid |
 |---|---|---|---|
@@ -49,12 +48,12 @@ An advisory lock per entity and action, held until commit, keeps two posts from 
 | set | `results`, no `kept` | Searched, not filtered. | Yes |
 | set | `results` and `kept` | Done. | Yes |
 
-**Catch-up.** Every minute, in the same loop as the ids.
+**Work selection**
 
-1. Take up to 10 queries from the last 7 days with no `searched_at`, or with `results` and no `kept`. These are ids dropped by a full channel, held back by a limit, or failed in the search or the filter.
+1. Pick one due query from the past seven days, either unsearched or awaiting filtering.
 2. Order: unfiltered paid results first, then event queries before depth queries. Then focused entities, then entity strength, then newest.
 3. Skip queries whose linked posts are all gone, and queries of disabled entities.
-4. Stop at the first error.
+4. Held queries wait at least one minute. After an error the worker pauses for one minute.
 
 Rules:
 
@@ -110,8 +109,6 @@ In [001_init.sql](../../internal/migrations/001_init.sql):
 | `dailySearchBudget` | 322 | $50 a month at $5 per 1k queries over a 31-day month. |
 | `dailyDepthBudget` | 50 | Inside the 322 cap, so events keep priority. |
 | `maxPendingResults` | 200 | More would age out before discovered ingest gets to them. |
-| `SearchQueue` | 100 | Channel buffer. |
-| `catchUpBatch` | 10 a minute | Brave calls stay well under the daily cap. |
 | `keepThreshold` | 0.8 | Same as the article check. |
 | `filterWorkers` | 5 | Jev calls in flight per query. |
 | `braveTimeout` | 20 seconds | Bounds one Brave call. |

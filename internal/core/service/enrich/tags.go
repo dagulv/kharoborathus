@@ -21,6 +21,18 @@ const (
 )
 
 func jevTags(ctx context.Context, c port.Classifier, l *slog.Logger, lang, title, markdown string, categories []domain.Category, tags []domain.Tag) ([]string, error) {
+	// Only ask about categories that could actually exclude a tag.
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	used := make(map[string]bool)
+	for _, tag := range tags {
+		for _, key := range tag.Categories {
+			used[key] = true
+		}
+	}
+	categories = slices.DeleteFunc(slices.Clone(categories), func(c domain.Category) bool { return !used[c.Key] })
+
 	if r := []rune(markdown); len(r) > maxTagState {
 		markdown = string(r[:maxTagState])
 	}

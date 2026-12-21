@@ -1,8 +1,6 @@
 package source
 
 import (
-	"context"
-	"log/slog"
 	"testing"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
@@ -33,11 +31,8 @@ func TestSetLang(t *testing.T) {
 	}
 
 	for name, c := range cases {
-		p, err := SetLang(context.Background(), slog.Default(), domain.RawPost{Lang: c.declared, Content: c.content})
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-
+		p := domain.RawPost{Lang: c.declared, Content: c.content}
+		setLang(&p)
 		if p.Lang != c.want {
 			t.Errorf("%s: got %q, want %q", name, p.Lang, c.want)
 		}

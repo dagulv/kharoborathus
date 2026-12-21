@@ -2,9 +2,14 @@ package postgres
 
 import (
 	"context"
+	"errors"
+	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/dagulv/kharoborathus/internal/core/port"
 	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 )
 
@@ -52,5 +57,103 @@ func TestStats(t *testing.T) {
 
 	if !maps.Equal(got.Links, map[string]int{"pending": 1, "accepted": 1}) {
 		t.Errorf("links %v", got.Links)
+	}
+}
+
+func TestProviderReservations(t *testing.T) {
+	ctx := context.Background()
+	db := dbtest.New(t)
+	s := NewStatsStore(db)
+	if err := s.SetLimit(ctx, "jev", 4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reserve(ctx, "jev", 123); err == nil {
+		t.Fatal("paused provider allowed")
+	}
+	if err := s.Pause(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reserve(ctx, "brave", 5000); err == nil {
+		t.Fatal("zero limit allowed")
+	}
+	ch := make(chan error, 20)
+	for range 20 {
+		go func() { _, err := s.reserve(ctx, "jev", 123); ch <- err }()
+	}
+	used := 0
+	for range 20 {
+		if <-ch == nil {
+			used++
+		}
+	}
+	if used != 4 {
+		t.Fatal("allowed", used)
+	}
+	st, err := s.Stats(ctx)
+	if err != nil || len(st.Providers) != 3 || st.Providers[2].EstimatedMicros != 492 {
+		t.Fatal(st, err)
+	}
+	if _, err = db.Exec(ctx, `UPDATE provider_usage SET day=day-1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.reserve(ctx, "jev", 123); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDollarBudgetAndUsage(t *testing.T) {
+	ctx := context.Background()
+	s := NewStatsStore(dbtest.New(t))
+	if err := s.Pause(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reserve(ctx, "jev", 999999); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reserve(ctx, "jev", 2); err == nil {
+		t.Fatal("over budget")
+	}
+	if _, err := s.reserve(ctx, "jev", 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := charge("jev", []byte(`{"usage":{"input_tokens":1000}}`)); got != 42 {
+		t.Fatal(got)
+	}
+	if got := charge("deepseek", []byte(`{"usage":{"input_tokens":1000,"output_tokens":100}}`)); got != 420 {
+		t.Fatal(got)
+	}
+	if charge("deepseek", []byte(`{"usage":{"input_tokens":1}}`)) != 0 {
+		t.Fatal("incomplete usage")
+	}
+}
+
+func TestProviderTransport(t *testing.T) {
+	ctx := context.Background()
+	s := NewStatsStore(dbtest.New(t))
+	if err := s.Pause(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLimit(ctx, "deepseek", 1); err != nil {
+		t.Fatal(err)
+	}
+	const response = `{"usage":{"input_tokens":1000,"output_tokens":100}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, response) }))
+	defer srv.Close()
+	client := &http.Client{Transport: s.Transport("deepseek")}
+	res, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil || string(body) != response {
+		t.Fatal("SDK response changed", err)
+	}
+	if _, err = client.Get(srv.URL); !errors.Is(err, port.ErrUnavailable) {
+		t.Fatal(err)
+	}
+	st, err := s.Stats(ctx)
+	if err != nil || st.Providers[1].EstimatedMicros != 420 || st.Providers[1].Used != 1 {
+		t.Fatal(st, err)
 	}
 }

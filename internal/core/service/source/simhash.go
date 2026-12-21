@@ -1,9 +1,7 @@
 package source
 
 import (
-	"context"
 	"hash/fnv"
-	"log/slog"
 	"regexp"
 	"strings"
 	"unicode"
@@ -52,14 +50,12 @@ func simhash(text string) (uint64, bool) {
 }
 
 // Stored as the uint64 bit pattern, so half of all hashes are negative. Only bits are compared.
-func SetSimhash(_ context.Context, _ *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
+func setSimhash(p *domain.RawPost) {
 	h, ok := simhash(p.Content)
 	if !ok {
-		return p, nil
+		return
 	}
 
 	v := int64(h)
 	p.Simhash = &v
-
-	return p, nil
 }

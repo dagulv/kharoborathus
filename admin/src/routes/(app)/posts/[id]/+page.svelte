@@ -45,9 +45,9 @@
 
 	// A post in the pipeline refreshes until it settles, so its logs fill in.
 	$effect(() => {
-		if (!queued && post.status !== 'pending') return;
+		if (!queued && !['pending', 'extracted', 'accepted'].includes(post.status)) return;
 
-		const timer = setInterval(invalidateAll, 2000);
+		const timer = setInterval(invalidateAll, queued || post.status === 'pending' ? 2000 : 15000);
 		return () => clearInterval(timer);
 	});
 </script>
@@ -87,6 +87,23 @@
 			</a>
 			{#if post.postedAt}<span>posted {fmtDateTime(post.postedAt)}</span>{/if}
 		</div>
+
+		{#if post.postId && post.status !== 'published'}
+			<p class="mt-2 text-sm">
+				The previous publication is still visible. The status shows revision {post.revision}.
+			</p>
+		{/if}
+		{#if post.duplicateOf}
+			<a class="mt-2 block text-sm underline" href="/posts/{post.duplicateOf}"
+				>View matching article</a
+			>
+		{/if}
+		{#if post.lastError}
+			<p class="mt-2 text-sm break-words">{post.lastError}</p>
+		{/if}
+		{#if post.retryCount}
+			<p class="text-sm text-muted-foreground">Failed attempts {post.retryCount}</p>
+		{/if}
 
 		<Tabs.Root value={tab} onValueChange={selectTab} class="mt-4">
 			<Tabs.List>

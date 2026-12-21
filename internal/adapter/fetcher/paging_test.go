@@ -91,19 +91,25 @@ func listingServer(t *testing.T, pages map[string]string, requests *atomic.Int32
 	return srv
 }
 
+func collectArchive(r page, l *slog.Logger, url string) ([]domain.RawPost, error) {
+	var got []domain.RawPost
+	err := r.Backfill(context.Background(), l, url, port.Archive{Save: func(posts []domain.RawPost, _ int, _ string) error { got = append(got, posts...); return nil }})
+	return got, err
+}
+
 func backfillPage(t *testing.T, srv *httptest.Server, linker Linker, path string) ([]string, error) {
 	t.Helper()
 
 	l := slog.New(slog.DiscardHandler)
 	r := page{client: srv.Client(), pacer: pace.New(time.Millisecond), domains: fakeDomains{}, linker: linker}
 
-	docs, err := r.history(context.Background(), l, srv.URL+path)
+	docs, err := collectArchive(r, l, srv.URL+path)
 	if err != nil {
 		return nil, err
 	}
 
 	var got []string
-	for doc := range docs {
+	for _, doc := range docs {
 		got = append(got, strings.TrimPrefix(doc.URL, srv.URL+"/"))
 	}
 
@@ -203,17 +209,17 @@ func TestPageBackfillWordPress(t *testing.T) {
 	r := page{client: srv.Client(), pacer: pace.New(time.Millisecond), domains: fakeDomains{}, linker: fakeLinker{}}
 
 	// A section like /blog/ may be one category of the site, so only the site root reads the whole API.
-	if _, err := r.history(context.Background(), l, srv.URL+"/blog/"); !errors.Is(err, port.ErrNoArchive) {
+	if _, err := collectArchive(r, l, srv.URL+"/blog/"); !errors.Is(err, port.ErrNoArchive) {
 		t.Errorf("section: err %v, want ErrNoArchive", err)
 	}
 
-	docs, err := r.history(context.Background(), l, srv.URL+"/")
+	docs, err := collectArchive(r, l, srv.URL+"/")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var got []string
-	for doc := range docs {
+	for _, doc := range docs {
 		if doc.Lang != "sv" {
 			t.Errorf("%s: lang %q", doc.URL, doc.Lang)
 		}
@@ -257,5 +263,36 @@ func TestPageSendsLinks(t *testing.T) {
 
 	if n := requests.Load(); n != 1 {
 		t.Errorf("%d requests, want only the listing", n)
+	}
+}
+
+func TestArchiveCheckpoints(t *testing.T) {
+	l := slog.New(slog.DiscardHandler)
+	ctx := context.Background()
+	srv := listingServer(t, map[string]string{
+		"/news": listingHTML(`<link rel="next" href="/2">`, "first"),
+		"/2":    listingHTML(`<link rel="next" href="/3">`, "second"),
+		"/3":    listingHTML("", "last"),
+	}, nil)
+	r := page{client: srv.Client(), pacer: pace.New(time.Millisecond), domains: fakeDomains{}, linker: fakeLinker{}}
+	var urls []string
+	a := port.Archive{Page: 3, NextURL: srv.URL + "/3", Save: func(posts []domain.RawPost, page int, _ string) error {
+		if page != 0 {
+			t.Fatal("expected final page", page)
+		}
+		for _, p := range posts {
+			urls = append(urls, p.URL)
+		}
+		return nil
+	}}
+	if err := r.Backfill(ctx, l, srv.URL+"/news", a); err != nil || !slices.Equal(urls, []string{srv.URL + "/last"}) {
+		t.Fatal(urls, err)
+	}
+	wp := wordpressServer(t, "/wp-json/")
+	feed := rss{client: wp.Client(), pacer: pace.New(time.Millisecond)}
+	urls = nil
+	a.Page, a.NextURL = 2, ""
+	if err := feed.Backfill(ctx, l, wp.URL+"/feed", a); err != nil || !slices.Equal(urls, []string{"https://x.example/c"}) {
+		t.Fatal(urls, err)
 	}
 }

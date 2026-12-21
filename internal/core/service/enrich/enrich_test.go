@@ -73,12 +73,11 @@ var goodAnswer = answer{
 }
 
 type fixture struct {
-	db       *database.Database
-	s        *Service
-	llm      *fakeLLM
-	jev      *fakeClassifier
-	ids      chan string
-	links    chan string
+	db  *database.Database
+	s   *Service
+	llm *fakeLLM
+	jev *fakeClassifier
+
 	rawPosts *postgres.RawPostStore
 }
 
@@ -105,14 +104,13 @@ func setup(t *testing.T) fixture {
 	entities := postgres.NewEntityStore(db)
 
 	f := fixture{
-		db:       db,
-		llm:      &fakeLLM{answer: goodAnswer},
-		jev:      &fakeClassifier{scores: map[string]float64{"deals": 0.9, "acquisition": 0.9}},
-		ids:      make(chan string, 10),
-		links:    make(chan string, 10),
+		db:  db,
+		llm: &fakeLLM{answer: goodAnswer},
+		jev: &fakeClassifier{scores: map[string]float64{"deals": 0.9, "acquisition": 0.9}},
+
 		rawPosts: &rawPosts,
 	}
-	f.s = &Service{DB: db, RawPosts: &rawPosts, Posts: &posts, Tags: &tags, Categories: &categories, Entities: &entities, LLM: f.llm, Classifier: f.jev, SearchIDs: f.ids, DiscoveredIDs: f.links, Calls: slog.New(slog.DiscardHandler)}
+	f.s = &Service{DB: db, RawPosts: &rawPosts, Posts: &posts, Tags: &tags, Categories: &categories, Entities: &entities, LLM: f.llm, Classifier: f.jev, Calls: slog.New(slog.DiscardHandler)}
 
 	return f
 }
@@ -144,7 +142,7 @@ func (f fixture) rawPost(t *testing.T, trusted bool, url, status string, retries
 	// Recent, since discovery starts no search for posts older than its window.
 	posted := time.Now().UTC().Truncate(time.Hour)
 
-	p, _, err := f.rawPosts.ClaimRawPost(ctx, postgres.Claim{URL: url, SourceID: sourceID})
+	p, _, err := f.rawPosts.EnqueueRawPost(ctx, domain.RawPost{URL: url, SourceID: sourceID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +153,7 @@ func (f fixture) rawPost(t *testing.T, trusted bool, url, status string, retries
 		t.Fatal(err)
 	}
 
-	if _, err := f.db.Exec(ctx, `UPDATE raw_posts SET status = $2, retry_count = $3 WHERE id = $1`, p.ID, status, retries); err != nil {
+	if _, err := f.db.Exec(ctx, `UPDATE raw_posts SET status = $2, retry_count = $3, next_attempt_at=now() WHERE id = $1`, p.ID, status, retries); err != nil {
 		t.Fatal(err)
 	}
 
@@ -185,8 +183,39 @@ func (f fixture) raw(t *testing.T, id string) domain.RawPost {
 	return p
 }
 
-func enrich(f fixture, id string) error {
-	return f.s.Enrich(context.Background(), slog.New(slog.DiscardHandler), id)
+func enrich(f fixture) error {
+	ctx := context.Background()
+	_, err := f.s.worker().Next(ctx, slog.New(slog.DiscardHandler))
+	if errors.Is(err, port.ErrPeakHours) {
+		return nil
+	}
+	return err
+}
+
+func (f fixture) discover(t *testing.T) {
+	t.Helper()
+	store := discovery.NewStore(f.db)
+	if ok, err := store.DiscoverNext(context.Background(), slog.Default(), f.s.Calls); err != nil || !ok {
+		t.Fatalf("discover %v %v", ok, err)
+	}
+}
+
+func (f fixture) replace(t *testing.T, raw domain.RawPost) {
+	t.Helper()
+	ctx := context.Background()
+	p, ok, err := f.rawPosts.Reclaim(ctx, raw.ID, false)
+	if err != nil || !ok {
+		t.Fatal("reclaim", err)
+	}
+	p.Title = raw.Title
+	p, err = f.rawPosts.SaveContent(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Status = domain.StatusAccepted
+	if _, err = f.rawPosts.FinishQuality(ctx, p); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestEnrich(t *testing.T) {
@@ -194,7 +223,7 @@ func TestEnrich(t *testing.T) {
 	f.activeVolvo(t)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -211,9 +240,15 @@ func TestEnrich(t *testing.T) {
 		t.Errorf("tags %v", p.Tags)
 	}
 
-	if len(f.ids) != 1 || len(f.links) != 1 {
-		t.Errorf("enqueued %d query ids, %d links", len(f.ids), len(f.links))
+	var queries, links int
+	check := func(want int) {
+		if err := f.db.QueryRow(context.Background(), `SELECT (SELECT count(*) FROM discovery_search_queries),(SELECT count(*) FROM discovery_posts)`).Scan(&queries, &links); err != nil || queries != want || links != want {
+			t.Fatalf("queries %d links %d %v", queries, links, err)
+		}
 	}
+	check(0)
+	f.discover(t)
+	check(1)
 }
 
 func TestEnrichCategoryMiss(t *testing.T) {
@@ -221,7 +256,7 @@ func TestEnrichCategoryMiss(t *testing.T) {
 	f.jev.scores["deals"] = 0
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -257,9 +292,9 @@ func TestEnrichPromotes(t *testing.T) {
 	}
 
 	f.jev.scores["wind"] = 0.9
-	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -277,9 +312,9 @@ func TestEnrichProposedQualityTagNotAnEventAction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -293,7 +328,7 @@ func TestEnrichEmptySummary(t *testing.T) {
 	f.llm.answer = answer{}
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -306,7 +341,7 @@ func TestEnrichUntrusted(t *testing.T) {
 	f := setup(t)
 	raw := f.rawPost(t, false, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -328,7 +363,7 @@ func TestEnrichEntities(t *testing.T) {
 	f := setup(t)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -350,7 +385,7 @@ func TestEnrichNoClassifier(t *testing.T) {
 	f.s.Classifier = nil
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -372,11 +407,15 @@ func TestEnrichFailures(t *testing.T) {
 			breakIt(f)
 			raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-			if err := enrich(f, raw.ID); err == nil {
+			if err := enrich(f); err == nil {
 				t.Error("no error")
 			}
 
-			if got := f.raw(t, raw.ID); got.Status != domain.StatusFailed || got.RetryCount != 1 {
+			want := 1
+			if name == "llm" {
+				want = 0
+			}
+			if got := f.raw(t, raw.ID); got.Status != domain.StatusAccepted || got.RetryCount != want {
 				t.Errorf("status %q, retries %d", got.Status, got.RetryCount)
 			}
 
@@ -396,7 +435,7 @@ func TestEnrichClosedSchedule(t *testing.T) {
 	f.llm.schedule = closed
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -412,7 +451,7 @@ func TestEnrichCancelled(t *testing.T) {
 	f.llm.err = context.Canceled
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	f.s.Enrich(ctx, slog.New(slog.DiscardHandler), raw.ID)
+	f.s.Enrich(ctx, slog.New(slog.DiscardHandler), f.raw(t, raw.ID))
 
 	if got := f.raw(t, raw.ID); got.Status != domain.StatusAccepted || got.RetryCount != 0 {
 		t.Errorf("status %q, retries %d", got.Status, got.RetryCount)
@@ -422,17 +461,17 @@ func TestEnrichCancelled(t *testing.T) {
 func TestEnrichExistingPost(t *testing.T) {
 	f := setup(t)
 	f.activeVolvo(t)
-	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
-	<-f.ids
+	f.discover(t)
 	calls := f.llm.calls
 
-	if err := enrich(f, raw.ID); err != nil || f.llm.calls != calls || len(f.ids) != 0 {
-		t.Errorf("err %v, llm calls %d, enqueued %d", err, f.llm.calls-calls, len(f.ids))
+	if err := enrich(f); err != nil || f.llm.calls != calls {
+		t.Errorf("err %v, llm calls %d", err, f.llm.calls-calls)
 	}
 }
 
@@ -441,18 +480,15 @@ func TestEnrichResyncedPost(t *testing.T) {
 	f := setup(t)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
 	before, _ := f.post(t, raw.URL)
 
 	raw.Title = "Volvo köper igen"
-	if _, err := f.rawPosts.SaveContent(context.Background(), raw); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := enrich(f, raw.ID); err != nil {
+	f.replace(t, raw)
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -465,11 +501,11 @@ func TestEnrichResyncedPost(t *testing.T) {
 func TestEnrichRetries(t *testing.T) {
 	f := setup(t)
 	exhausted := f.rawPost(t, true, "https://own.example/1", domain.StatusFailed, 10)
-	retried := f.rawPost(t, true, "https://own.example/2", domain.StatusFailed, 2)
+	retried := f.rawPost(t, true, "https://own.example/2", domain.StatusAccepted, 2)
 	rejected := f.rawPost(t, true, "https://own.example/3", domain.StatusRejected, 0)
 
-	for _, id := range []string{exhausted.ID, retried.ID, rejected.ID} {
-		if err := enrich(f, id); err != nil {
+	for range 3 {
+		if err := enrich(f); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -492,7 +528,7 @@ func TestEnrichPeakHours(t *testing.T) {
 	f.llm.err = fmt.Errorf("%w: %w: deepseek until later", port.ErrUnavailable, port.ErrPeakHours)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Errorf("err %v", err)
 	}
 
@@ -508,7 +544,7 @@ func TestEnrichProposalLimits(t *testing.T) {
 	}}
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -528,10 +564,14 @@ func TestEnrichSteps(t *testing.T) {
 	f.s.Calls = slog.New(rec)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
+	if got := rec.stepLine(raw.ID); got != "enrich:passed" {
+		t.Fatal(got)
+	}
+	f.discover(t)
 	if got := rec.stepLine(raw.ID); got != "enrich:passed discover:passed" {
 		t.Fatalf("steps %q", got)
 	}
@@ -542,7 +582,7 @@ func TestEnrichSteps(t *testing.T) {
 		t.Errorf("enrich output %v, post %s", out, p.ID)
 	}
 
-	if err := enrich(f, raw.ID); err != nil || rec.stepLine(raw.ID) != "enrich:passed discover:passed" {
+	if err := enrich(f); err != nil || rec.stepLine(raw.ID) != "enrich:passed discover:passed" {
 		t.Errorf("existing post: %v, steps %q", err, rec.stepLine(raw.ID))
 	}
 }
@@ -554,8 +594,11 @@ func TestEnrichStepsFailure(t *testing.T) {
 	f.llm.err = errors.New("deepseek: 500")
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	enrich(f, raw.ID)
-	enrich(f, raw.ID)
+	enrich(f)
+	if _, err := f.db.Exec(context.Background(), `UPDATE raw_posts SET next_attempt_at=now() WHERE id=$1`, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+	enrich(f)
 
 	if got := rec.stepLine(raw.ID); got != "enrich:error enrich:error" {
 		t.Errorf("steps %q", got)
@@ -572,7 +615,7 @@ func TestEnrichCallsCarryRawPostID(t *testing.T) {
 	f.s.Calls = slog.New(rec)
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -595,9 +638,9 @@ func TestEnrichProposalCategories(t *testing.T) {
 	}
 
 	f.llm.answer = answer{Summary: "s", Tags: []postgres.Proposal{{Key: "solar_park", Term: "solpark", Categories: []string{"Energy ", "real estate", " - "}}}}
-	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -640,7 +683,7 @@ func TestEnrichCarriesFetchedAt(t *testing.T) {
 		return at
 	}
 
-	if err := enrich(f, raw.ID); err != nil {
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 
@@ -649,11 +692,8 @@ func TestEnrichCarriesFetchedAt(t *testing.T) {
 	}
 
 	raw.Title = "Volvo köper igen"
-	if _, err := f.rawPosts.SaveContent(ctx, raw); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := enrich(f, raw.ID); err != nil {
+	f.replace(t, raw)
+	if err := enrich(f); err != nil {
 		t.Fatal(err)
 	}
 

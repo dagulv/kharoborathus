@@ -33,13 +33,13 @@ type jev struct {
 	l      *slog.Logger
 }
 
-func NewJev(env *config.Environment, l *slog.Logger) (port.Classifier, error) {
+func NewJev(env *config.Environment, l *slog.Logger, transport http.RoundTripper) (port.Classifier, error) {
 	if env.TypesafeAPIKey == "" {
 		return nil, errors.New("jev: no api key")
 	}
 
 	return jev{
-		client: &http.Client{Timeout: jevTimeout},
+		client: &http.Client{Transport: transport, Timeout: jevTimeout},
 		url:    jevURL,
 		key:    env.TypesafeAPIKey,
 		model:  JevModel,
@@ -131,7 +131,7 @@ func (j jev) send(ctx context.Context, l *slog.Logger, body jevRequest, out *jev
 	switch {
 	case res.StatusCode == http.StatusOK:
 		return json.NewDecoder(res.Body).Decode(out)
-	case res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= http.StatusInternalServerError:
+	case res.StatusCode == http.StatusPaymentRequired || res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= http.StatusInternalServerError:
 		return fmt.Errorf("%w: jev %s", port.ErrUnavailable, res.Status)
 	}
 

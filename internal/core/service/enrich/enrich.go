@@ -17,10 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const (
-	maxRetries   = 10
-	maxProposals = 5
-)
+const maxProposals = 5
 
 type Service struct {
 	DB         *database.Database
@@ -32,9 +29,6 @@ type Service struct {
 	LLM        port.LLM
 	// Nil when Jev is not configured. Posts then get proposed keys only.
 	Classifier port.Classifier
-	SearchIDs  chan<- string
-	// New discovery_posts ids, for discovered ingest.
-	DiscoveredIDs chan<- string
 	// Third-party requests and pipeline steps, one row each in the logs table.
 	Calls *slog.Logger
 
@@ -48,48 +42,27 @@ type answer struct {
 	Entities []postgres.ExtractedEntity `json:"entities"`
 }
 
-// A closed schedule or shutdown is not an attempt. Any other error fails the raw post and counts a retry.
-func (s *Service) Enrich(ctx context.Context, l *slog.Logger, rawPostID string) error {
-	post, found, err := s.enrich(ctx, l, rawPostID)
+// Enrich processes a claimed revision. Only the current owner can publish or retry it.
+func (s *Service) Enrich(ctx context.Context, l *slog.Logger, p domain.RawPost) error {
+	if p.Status != domain.StatusAccepted {
+		return nil
+	}
+	post, err := s.enrich(ctx, l, p)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-
-	// The window can close while Jev runs. That is a closed schedule, not a failure.
-	if errors.Is(err, port.ErrPeakHours) {
-		return nil
-	}
-
 	if err != nil {
-		domain.LogStep(ctx, s.callsFor(rawPostID, domain.StepEnrich), domain.OutcomeError, err.Error(), nil, nil)
-
-		if ferr := s.RawPosts.FailEnrich(context.WithoutCancel(ctx), rawPostID); ferr != nil {
-			return fmt.Errorf("%w, and %w", err, ferr)
+		peak := errors.Is(err, port.ErrPeakHours)
+		if !peak {
+			domain.LogStep(ctx, s.callsFor(p.ID, domain.StepEnrich), domain.OutcomeError, err.Error(), nil, nil)
 		}
-
 		return err
 	}
-
 	if post.ID != "" {
-		domain.LogStep(ctx, s.callsFor(rawPostID, domain.StepEnrich), domain.OutcomePassed, "", nil, map[string]any{
-			"postId":  post.ID,
-			"tags":    post.Tags,
-			"summary": post.ShortContent,
-		})
-		domain.LogStep(ctx, s.callsFor(rawPostID, domain.StepDiscover), domain.OutcomePassed, "", nil, map[string]any{
-			"queries": found.Queries,
-			"links":   len(found.Links),
+		domain.LogStep(ctx, s.callsFor(p.ID, domain.StepEnrich), domain.OutcomePassed, "", nil, map[string]any{
+			"postId": post.ID, "tags": post.Tags, "summary": post.ShortContent,
 		})
 	}
-
-	for _, id := range found.Queries {
-		discovery.Enqueue(s.SearchIDs, l, id)
-	}
-
-	for _, id := range found.Links {
-		discovery.EnqueueLink(s.DiscoveredIDs, l, id)
-	}
-
 	return nil
 }
 
@@ -98,31 +71,16 @@ func (s *Service) callsFor(rawPostID, step string) *slog.Logger {
 }
 
 // post has no id when enrich skipped the raw post.
-func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) (domain.Post, discovery.Found, error) {
-	p, err := s.RawPosts.GetRawPost(ctx, rawPostID)
-	if err != nil {
-		return domain.Post{}, discovery.Found{}, err
-	}
-
-	if p.Status != domain.StatusAccepted && (p.Status != domain.StatusFailed || p.RetryCount >= maxRetries) {
-		return domain.Post{}, discovery.Found{}, nil
-	}
-
-	current, err := s.Posts.PostCurrent(ctx, p.URL, p.CreatedAt)
-	if err != nil || current {
-		return domain.Post{}, discovery.Found{}, err
-	}
-
+func (s *Service) enrich(ctx context.Context, l *slog.Logger, p domain.RawPost) (domain.Post, error) {
 	if !s.LLM.Schedule().Active(time.Now()) {
-		return domain.Post{}, discovery.Found{}, nil
+		return domain.Post{}, port.ErrPeakHours
 	}
-
 	l = l.With("raw_post_id", p.ID, "url", p.URL)
 	calls := s.callsFor(p.ID, domain.StepEnrich)
 
 	set, err := s.tags.get(ctx, p.Lang, s.loadTags)
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, err
+		return domain.Post{}, err
 	}
 
 	classifiable := set.classifiable
@@ -132,7 +90,7 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 	// Before DeepSeek, so a Jev outage never wastes a paid call.
 	if s.Classifier != nil {
 		if tags, err = jevTags(ctx, s.Classifier, calls, p.Lang, p.Title, p.Content, set.categories, classifiable); err != nil {
-			return domain.Post{}, discovery.Found{}, err
+			return domain.Post{}, err
 		}
 	}
 
@@ -151,7 +109,7 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 
 	prompt, err := userPrompt(p.Lang, p.Title, p.Authors, set.keys, quality, categoryKeys, p.Content, set.entityKeys)
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, err
+		return domain.Post{}, err
 	}
 
 	temp := 0.2
@@ -159,12 +117,12 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 	var a answer
 
 	if err := s.LLM.Unmarshal(ctx, calls, port.Request{System: systemPrompt, Prompt: prompt, Temperature: &temp}, &a); err != nil {
-		return domain.Post{}, discovery.Found{}, fmt.Errorf("err enrich answer: %w", err)
+		return domain.Post{}, fmt.Errorf("err enrich answer: %w", err)
 	}
 
 	trusted, err := s.Posts.Trusted(ctx, p.SourceID)
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, err
+		return domain.Post{}, err
 	}
 
 	proposals := make([]postgres.Proposal, 0, maxProposals)
@@ -212,12 +170,15 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 	}
 
 	var (
-		found    discovery.Found
 		inserted domain.Post
 		promoted []string
 	)
 
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		current, err := s.RawPosts.MarkPublished(ctx, tx, p)
+		if err != nil || !current {
+			return err
+		}
 		if trusted {
 			proposed, err := s.Tags.SaveProposals(ctx, tx, p.Lang, proposals)
 			if err != nil {
@@ -233,9 +194,12 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 
 		post.Tags = tags
 
-		post, ok, err := s.Posts.SavePost(ctx, tx, post, p.CreatedAt)
-		if err != nil || !ok {
+		post, ok, err := s.Posts.SavePost(ctx, tx, post, p.Revision)
+		if err != nil {
 			return err
+		}
+		if !ok {
+			return fmt.Errorf("revision %d already stored", p.Revision)
 		}
 
 		if promoted, err = s.Tags.PromoteTags(ctx, tx, post.Tags); err != nil {
@@ -247,24 +211,18 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, rawPostID string) 
 			return err
 		}
 
-		found, err = discovery.Discover(ctx, tx, post, a.Events, linked)
 		inserted = post
-
-		return err
+		return discovery.QueuePost(ctx, tx, post.ID, p.ID, a.Events, linked)
 	})
 	if err != nil {
-		return domain.Post{}, discovery.Found{}, fmt.Errorf("err save post: %w", err)
+		return domain.Post{}, fmt.Errorf("err save post: %w", err)
 	}
 
 	if len(promoted) > 0 {
 		l.Info("promoted tags", "keys", promoted)
 	}
 
-	for _, e := range found.Unmatched {
-		l.Info("dropped event without a linked entity", "entity", e.Entity, "action", e.Action)
-	}
-
-	return inserted, found, nil
+	return inserted, nil
 }
 
 func (s *Service) loadTags(ctx context.Context, lang string) (tagSet, error) {

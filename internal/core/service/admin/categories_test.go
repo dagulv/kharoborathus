@@ -11,7 +11,7 @@ import (
 )
 
 func TestCategoryRoutes(t *testing.T) {
-	mux, db, _, _ := newMuxOn(t, dbtest.Seeded(t))
+	mux, db := newMuxOn(t, dbtest.Seeded(t))
 	ctx := context.Background()
 
 	if _, err := db.Exec(ctx, `INSERT INTO tags (key) VALUES ('acquisition') ON CONFLICT DO NOTHING`); err != nil {
@@ -98,7 +98,7 @@ func TestCategoryRoutes(t *testing.T) {
 }
 
 func TestListPostsCategoryFilter(t *testing.T) {
-	mux, _, _ := newMux(t)
+	mux, _ := newMux(t)
 
 	if rec := do(mux, http.MethodGet, "/admin/posts?category="+strings.Repeat("k", 201), ""); rec.Code != http.StatusBadRequest {
 		t.Errorf("long category: %d %s", rec.Code, rec.Body)

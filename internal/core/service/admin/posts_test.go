@@ -10,7 +10,7 @@ import (
 )
 
 func TestPostRoutes(t *testing.T) {
-	mux, _, _ := newMux(t)
+	mux, _ := newMux(t)
 
 	cases := []struct {
 		path string
@@ -48,7 +48,7 @@ func TestPostRoutes(t *testing.T) {
 }
 
 func TestTraceHasNoBodies(t *testing.T) {
-	mux, db, _ := newMux(t)
+	mux, db := newMux(t)
 	ctx := context.Background()
 
 	var rawPostID string
@@ -105,7 +105,7 @@ func TestTraceHasNoBodies(t *testing.T) {
 }
 
 func TestResyncPost(t *testing.T) {
-	mux, db, _, resyncs := newMuxResyncs(t)
+	mux, db := newMux(t)
 	ctx := context.Background()
 
 	ids := map[string]string{}
@@ -137,7 +137,7 @@ func TestResyncPost(t *testing.T) {
 		{"override not rejected", ids["accepted"], `{"override":true}`, http.StatusBadRequest},
 		{"in flight", ids["pending"], `{}`, http.StatusConflict},
 		{"override", ids["rejected"], `{"override":true}`, http.StatusAccepted},
-		{"queue full", ids["accepted"], `{}`, http.StatusServiceUnavailable},
+		{"another post", ids["accepted"], `{}`, http.StatusAccepted}, {"already queued", ids["accepted"], `{}`, http.StatusConflict},
 	}
 
 	for _, c := range cases {
@@ -146,7 +146,8 @@ func TestResyncPost(t *testing.T) {
 		}
 	}
 
-	if r := <-resyncs; r.RawPostID != ids["rejected"] || !r.Override {
-		t.Errorf("queued %+v", r)
+	var queued bool
+	if err := db.QueryRow(ctx, `SELECT status='pending' AND manual_override FROM raw_posts WHERE id=$1`, ids["rejected"]).Scan(&queued); err != nil || !queued {
+		t.Fatal("resync not durable", err)
 	}
 }

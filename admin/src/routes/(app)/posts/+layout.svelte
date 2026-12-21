@@ -22,6 +22,8 @@
 		{ label: 'Duplicate', status: 'duplicate' },
 		{ label: 'Missing', status: 'missing' },
 		{ label: 'Failed', status: 'failed' },
+		{ label: 'Accepted', status: 'accepted' },
+		{ label: 'Extracted', status: 'extracted' },
 		{ label: 'Pending', status: 'pending' }
 	];
 

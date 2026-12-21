@@ -21,13 +21,13 @@ func TestSavePost(t *testing.T) {
 	ctx := context.Background()
 	s := NewPostStore(db)
 	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: "https://a.example/1", Lang: "sv", Title: "t", ShortContent: "s", Content: "c", Tags: []string{"acquisition"}}
-	contentAt := time.Now().Add(-time.Hour)
+	revision := int64(1)
 
-	save := func(p domain.Post, contentAt time.Time) (out domain.Post, saved bool) {
+	save := func(p domain.Post, revision int64) (out domain.Post, saved bool) {
 		t.Helper()
 
 		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
-			out, saved, err = s.SavePost(ctx, tx, p, contentAt)
+			out, saved, err = s.SavePost(ctx, tx, p, revision)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -36,25 +36,16 @@ func TestSavePost(t *testing.T) {
 		return out, saved
 	}
 
-	first, saved := save(p, contentAt)
+	first, saved := save(p, revision)
 	if !saved {
 		t.Fatal("first save not saved")
 	}
 
-	if _, saved := save(p, contentAt); saved {
+	if _, saved := save(p, revision); saved {
 		t.Error("second save of the same content saved")
 	}
 
-	if current, err := s.PostCurrent(ctx, p.URL, contentAt); err != nil || !current {
-		t.Errorf("current %v, %v", current, err)
-	}
-
-	resynced := time.Now().Add(time.Minute)
-
-	if current, err := s.PostCurrent(ctx, p.URL, resynced); err != nil || current {
-		t.Errorf("current after resync %v, %v", current, err)
-	}
-
+	resynced := int64(2)
 	p.Title, p.Tags = "t2", []string{"buyback"}
 
 	second, saved := save(p, resynced)
@@ -75,15 +66,15 @@ func TestSavePostRecords(t *testing.T) {
 	ctx := context.Background()
 	s := NewPostStore(db)
 	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: "https://a.example/1", Lang: "sv", Title: "t", ShortContent: "s", Content: "c", Tags: []string{"acquisition"}}
-	contentAt := time.Now().Add(-time.Hour)
+	revision := int64(1)
 
-	save := func(p domain.Post, contentAt time.Time) domain.Post {
+	save := func(p domain.Post, revision int64) domain.Post {
 		t.Helper()
 
 		var out domain.Post
 
 		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
-			out, _, err = s.SavePost(ctx, tx, p, contentAt)
+			out, _, err = s.SavePost(ctx, tx, p, revision)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -92,14 +83,14 @@ func TestSavePostRecords(t *testing.T) {
 		return out
 	}
 
-	first := save(p, contentAt)
+	first := save(p, revision)
 
 	changes := changesOf(t, db, domain.ChangePost, first.ID)
 	if len(changes) != 1 || changes[0].Op != domain.OpCreated {
 		t.Fatalf("after insert: %+v, want one %s", changes, domain.OpCreated)
 	}
 
-	save(p, contentAt)
+	save(p, revision)
 
 	if got := changesOf(t, db, domain.ChangePost, first.ID); len(got) != 1 {
 		t.Errorf("current post recorded a change: %+v", got)
@@ -107,7 +98,7 @@ func TestSavePostRecords(t *testing.T) {
 
 	p.Title = "t2"
 
-	second := save(p, time.Now().Add(time.Minute))
+	second := save(p, 2)
 	if second.ID != first.ID {
 		t.Fatalf("overwrite id %s want %s", second.ID, first.ID)
 	}
@@ -164,7 +155,7 @@ func postsDB(t *testing.T) (*database.Database, PostStore, domain.Post, domain.P
 		p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: url, Lang: "sv", Title: title, ShortContent: "s", Content: "c", Tags: tags}
 
 		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
-			p, _, err = s.SavePost(ctx, tx, p, time.Now())
+			p, _, err = s.SavePost(ctx, tx, p, 1)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -699,11 +690,11 @@ func TestSavePostFetchedAt(t *testing.T) {
 	t2 := t1.Add(48 * time.Hour)
 	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: "https://a.example/fetched", Lang: "sv", Title: "t", ShortContent: "s", Content: "c", FetchedAt: t1}
 
-	save := func(p domain.Post, contentAt time.Time) {
+	save := func(p domain.Post, revision int64) {
 		t.Helper()
 
 		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
-			p, _, err = s.SavePost(ctx, tx, p, contentAt)
+			p, _, err = s.SavePost(ctx, tx, p, revision)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -729,11 +720,11 @@ func TestSavePostFetchedAt(t *testing.T) {
 		}
 	}
 
-	save(p, time.Now().Add(-time.Hour))
+	save(p, 1)
 	check("insert")
 
 	p.Title, p.FetchedAt = "t2", t2
-	save(p, time.Now().Add(time.Minute))
+	save(p, 2)
 
 	var title string
 	if err := db.QueryRow(ctx, `SELECT title FROM posts WHERE url = $1`, p.URL).Scan(&title); err != nil || title != "t2" {

@@ -53,5 +53,6 @@ func (s *StatsStore) Stats(ctx context.Context) (st domain.Stats, err error) {
 		return st, fmt.Errorf("err read link counts: %w", err)
 	}
 
-	return st, nil
+	err = s.operations(ctx, &st)
+	return st, err
 }

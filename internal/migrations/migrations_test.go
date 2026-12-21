@@ -247,7 +247,7 @@ func TestFilesListsMigrations(t *testing.T) {
 		t.Fatalf("err glob: %v", err)
 	}
 
-	want := []string{"001_init.sql", "002_post_trace.sql", "003_categories.sql", "004_entities.sql", "005_changes.sql"}
+	want := []string{"001_init.sql", "002_post_trace.sql", "003_categories.sql", "004_entities.sql", "005_changes.sql", "006_article_flow.sql", "007_operations.sql"}
 	if !slices.Equal(got, want) {
 		t.Errorf("files = %v, want %v", got, want)
 	}
@@ -326,5 +326,39 @@ func TestFetchedAtBackfill(t *testing.T) {
 		if n := count(t, conn, c.query); n != c.want {
 			t.Errorf("%s: count = %d, want %d", name, n, c.want)
 		}
+	}
+}
+
+func TestArticleFlowUpgrade(t *testing.T) {
+	ctx := context.Background()
+	url := dbtest.Empty(t)
+	l := slog.New(slog.DiscardHandler)
+	if err := migrations.MigrateTo(ctx, url, l, 5); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	if _, err = c.Exec(ctx, `
+ WITH d AS (INSERT INTO domains(base_url) VALUES('https://a.example') RETURNING id),
+ s AS (INSERT INTO sources(domain_id,adapter,url) SELECT id,'rss','https://a.example/feed' FROM d RETURNING id,domain_id)
+ INSERT INTO raw_posts(source_id,domain_id,url,status,content,retry_count)
+ SELECT s.id,s.domain_id,u,st,'{}',n FROM s CROSS JOIN (VALUES
+ ('current','failed',2),('retry','failed',1),('done','failed',10),('check','pending',0),('stale','accepted',0)) AS a(u,st,n);
+ INSERT INTO posts(source_id,domain_id,url,lang,title,short_content,content,updated_at)
+ SELECT source_id,domain_id,url,'sv','t','s','body',created_at+CASE WHEN url='current' THEN interval '1 minute' ELSE interval '-1 minute' END
+ FROM raw_posts WHERE url IN ('current','stale')`); err != nil {
+		t.Fatal(err)
+	}
+	if err = migrations.Migrate(ctx, url, l); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, c, `SELECT count(*) FROM raw_posts WHERE (url,status,retry_count) IN (('current','published',0),('retry','accepted',1),('done','failed',10),('check','extracted',0),('stale','accepted',0))`); n != 5 {
+		t.Fatal("migrated statuses", n)
+	}
+	if n := count(t, c, `SELECT count(*) FROM posts WHERE (url,raw_revision) IN (('current',1),('stale',0))`); n != 2 {
+		t.Fatal("post revisions", n)
 	}
 }

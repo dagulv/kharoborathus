@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/dagulv/kharoborathus/internal/lib/logs"
+	"github.com/dagulv/kharoborathus/internal/core/port"
 	"github.com/dagulv/kharoborathus/internal/lib/pace"
 	"github.com/mmcdole/gofeed"
 )
@@ -186,67 +186,42 @@ type wordpressPost struct {
 	} `json:"_embedded"`
 }
 
-func (r rss) wordpress(ctx context.Context, l *slog.Logger, url string) (<-chan rssDocument, bool, error) {
-	return wordpressArchive(ctx, logs.Client(r.client, l, "wordpress"), r.pacer, l, url)
-}
-
-// wordpressArchive reads every post behind the page or feed at rawURL, newest first.
-// A failed detection counts as no API, which covers a closed API answering 401 or 404.
-func wordpressArchive(ctx context.Context, client *http.Client, pacer *pace.Pacer, l *slog.Logger, rawURL string) (<-chan rssDocument, bool, error) {
+func wordpressArchive(ctx context.Context, client *http.Client, pacer *pace.Pacer, l *slog.Logger, rawURL string, archive port.Archive, save func([]rssDocument, int) error) (bool, error) {
 	if !siteWide(rawURL) {
-		return nil, false, nil
+		return false, nil
 	}
 
 	wp, err := FindWordPress(ctx, client, pacer, rawURL)
 	if err != nil {
 		l.Warn("find wordpress", "url", rawURL, "err", err)
-		return nil, false, nil
+		return false, nil
 	}
 
 	if wp.Posts == "" {
-		return nil, false, nil
+		return false, nil
 	}
 
 	u, err := url.Parse(wp.Posts)
 	if err != nil {
-		return nil, true, fmt.Errorf("err parse posts url: %w", err)
+		return true, fmt.Errorf("err parse posts url: %w", err)
 	}
 
-	first, pages, err := wordpressPage(ctx, client, pacer, u, 1, wp.Lang)
-	if err != nil {
-		return nil, true, fmt.Errorf("err fetch page 1: %w", err)
-	}
-
-	out := make(chan rssDocument)
-
-	go func() {
-		defer close(out)
-
-		docs := first
-
-		for page := 1; ; page++ {
-			if page > 1 {
-				if docs, _, err = wordpressPage(ctx, client, pacer, u, page, wp.Lang); err != nil {
-					l.Error("fetch wordpress page", "url", wp.Posts, "page", page, "err", err)
-					return
-				}
-			}
-
-			for _, doc := range docs {
-				select {
-				case out <- doc:
-				case <-ctx.Done():
-					return
-				}
-			}
-
-			if page >= pages {
-				return
-			}
+	for page := max(1, archive.Page); ; page++ {
+		docs, pages, err := wordpressPage(ctx, client, pacer, u, page, wp.Lang)
+		if err != nil {
+			return true, fmt.Errorf("fetch wordpress page %d: %w", page, err)
 		}
-	}()
-
-	return out, true, nil
+		next := page + 1
+		if page >= pages {
+			next = 0
+		}
+		if err = save(docs, next); err != nil {
+			return true, err
+		}
+		if next == 0 {
+			return true, nil
+		}
+	}
 }
 
 func wordpressPage(ctx context.Context, client *http.Client, pacer *pace.Pacer, posts *url.URL, page int, lang string) ([]rssDocument, int, error) {

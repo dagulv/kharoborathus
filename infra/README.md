@@ -130,10 +130,10 @@ Running containers keep their old env, and CI does not redeploy for a vault chan
 - Redeploy by hand with `infra/secrets.sh prod:app infra/haloy.sh deploy api web`, or `gh workflow run deploy.yml --ref main` for both. Images build where Haloy runs and upload to the server.
 - Logs: `infra/secrets.sh prod:app infra/haloy.sh logs api`. `infra/secrets.sh prod:app infra/haloy.sh rollback-targets api` lists deployment IDs, and `infra/secrets.sh prod:app infra/haloy.sh rollback api -- <id>` rolls back to one.
 - Schema changes go in a new numbered file in `internal/migrations`. Never edit a file that has been applied. `go run ./cmd migrate` applies pending files with tern and records the version in `schema_version`. Tern runs each file through Go's `text/template`, so `{{` in SQL breaks it.
-- A push to `main` that touches `internal/migrations` migrates prod first, through `haloy tunnel` to the db. The running api still has the old code until its deploy finishes, so a migration must work with it. A failed migration stops the deploy.
+- Migration releases run tests, build images and verify an encrypted backup. CI rehearses migration on the restored copy before stopping the old API, migrating and deploying. See [launch and recovery](../docs/kb/launch.md).
 - A dev volume created before the migrations existed has the schema but no `schema_version`, so `migrate` fails on it. Recreate it once with `docker compose down -v`.
 - Add an admin user with `POSTGRES_CONNECTION_STRING=<conn> go run ./cmd user add <email>`. It prints a generated password: the login has no rate limit or lockout, so only its length stops guessing.
-- Every switch starts off. Turn them on in the admin under Switches.
+- Ingestion starts paused after migration 007. Review the enabled sources and budgets before selecting Resume ingestion on the admin overview.
 - `tofu apply` never replaces the server: it has `prevent_destroy`, and edits to `cloud-init.yaml` or the SSH key are ignored for the existing server.
 
 ## Admin

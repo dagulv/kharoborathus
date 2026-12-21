@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"time"
 )
@@ -135,4 +136,28 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// Drain ready work while the schedule is open. An idle worker sleeps briefly,
+// and an outage slows polling without holding any database locks.
+func (s Schedule) Poll(ctx context.Context, l *slog.Logger, work func(context.Context) (bool, error)) error {
+	for ctx.Err() == nil {
+		now := time.Now()
+		wait := s.Next(now).Sub(now)
+		if wait <= 0 {
+			worked, err := work(ctx)
+			if err != nil && ctx.Err() == nil {
+				l.Error("worker", "err", err)
+				wait = time.Minute
+			} else if worked {
+				continue
+			} else {
+				wait = 3 * time.Second
+			}
+		}
+		if !sleep(ctx, wait) {
+			break
+		}
+	}
+	return ctx.Err()
 }

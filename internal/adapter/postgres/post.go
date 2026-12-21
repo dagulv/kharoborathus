@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"strings"
-	"time"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/lib/database"
@@ -24,30 +23,21 @@ func NewPostStore(db *database.Database) PostStore {
 	}
 }
 
-// A post is current when enrich wrote it after its raw post's content arrived. A resync makes it stale.
-func (s *PostStore) PostCurrent(ctx context.Context, url string, contentAt time.Time) (current bool, err error) {
-	if err = s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM posts WHERE url = $1 AND updated_at >= $2)`, url, contentAt).Scan(&current); err != nil {
-		return false, fmt.Errorf("err post current: %w", err)
-	}
-
-	return current, nil
-}
-
 // SavePost inserts the post, or overwrites a stale one in place, keeping its id and created_at.
 // Saved is false when the post is already current, as when another worker stored it first.
-func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, contentAt time.Time) (out domain.Post, saved bool, err error) {
+func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, revision int64) (out domain.Post, saved bool, err error) {
 	var inserted bool
 
 	err = tx.QueryRow(ctx, `
-		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, tags, posted_at, authors, simhash, fetched_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::text[], '{}'), $9, COALESCE($10::text[], '{}'), $11, $13)
+		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, tags, posted_at, authors, simhash, fetched_at, raw_revision)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::text[], '{}'), $9, COALESCE($10::text[], '{}'), $11, $13, $12)
 		ON CONFLICT (url) DO UPDATE SET
 			source_id = EXCLUDED.source_id, lang = EXCLUDED.lang, domain_id = EXCLUDED.domain_id, title = EXCLUDED.title,
 			short_content = EXCLUDED.short_content, content = EXCLUDED.content, tags = EXCLUDED.tags,
-			posted_at = EXCLUDED.posted_at, authors = EXCLUDED.authors, simhash = EXCLUDED.simhash, updated_at = now()
-		WHERE posts.updated_at < $12
+			posted_at = EXCLUDED.posted_at, authors = EXCLUDED.authors, simhash = EXCLUDED.simhash, updated_at = now(), raw_revision = EXCLUDED.raw_revision
+		WHERE posts.raw_revision < EXCLUDED.raw_revision
 		RETURNING id, created_at, fetched_at, (xmax = 0) AS inserted
-		`, p.SourceID, p.URL, p.Lang, p.DomainID, p.Title, p.ShortContent, p.Content, p.Tags, p.PostedAt, p.Authors, p.Simhash, contentAt, p.FetchedAt).Scan(&p.ID, &p.CreatedAt, &p.FetchedAt, &inserted)
+		`, p.SourceID, p.URL, p.Lang, p.DomainID, p.Title, p.ShortContent, p.Content, p.Tags, p.PostedAt, p.Authors, p.Simhash, revision, p.FetchedAt).Scan(&p.ID, &p.CreatedAt, &p.FetchedAt, &inserted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, false, nil
 	}
@@ -276,20 +266,18 @@ const (
 		LEFT JOIN posts p ON p.url = r.url
 		LEFT JOIN sources s ON s.id = r.source_id`
 
-	adminPostStatus = `CASE WHEN p.id IS NOT NULL AND r.status <> 'pending' THEN 'published' ELSE r.status END`
-
 	adminPostColumns = `r.id, p.id, r.source_id, d.base_url, r.url, coalesce(p.lang, r.lang),
 		coalesce(p.title, r.content->>'title', ''),
 		coalesce(p.short_content, ''),
 		coalesce(p.tags, '{}'),
 		coalesce(p.authors, CASE WHEN jsonb_typeof(r.content->'authors') = 'array' THEN ARRAY(SELECT jsonb_array_elements_text(r.content->'authors')) END, '{}'),
 		coalesce(p.posted_at, (r.content->>'posted_at')::timestamptz),
-		` + adminPostStatus + `,
+		r.status, r.revision, r.retry_count, coalesce(r.last_error, ''), r.duplicate_of,
 		r.created_at`
 )
 
 func scanAdminPost(row pgx.Row, extra ...any) (p domain.AdminPost, err error) {
-	dest := []any{&p.ID, &p.PostID, &p.SourceID, &p.DomainURL, &p.URL, &p.Lang, &p.Title, &p.ShortContent, &p.Tags, &p.Authors, &p.PostedAt, &p.Status, &p.CreatedAt}
+	dest := []any{&p.ID, &p.PostID, &p.SourceID, &p.DomainURL, &p.URL, &p.Lang, &p.Title, &p.ShortContent, &p.Tags, &p.Authors, &p.PostedAt, &p.Status, &p.Revision, &p.RetryCount, &p.LastError, &p.DuplicateOf, &p.CreatedAt}
 	err = row.Scan(append(dest, extra...)...)
 
 	return
@@ -323,7 +311,7 @@ func (s *PostStore) ListAdminPosts(ctx context.Context, f domain.AdminPostFilter
 
 	if f.Status != "" {
 		args = append(args, f.Status)
-		conds = append(conds, fmt.Sprintf(adminPostStatus+` = $%d`, len(args)))
+		conds = append(conds, fmt.Sprintf(`r.status = $%d`, len(args)))
 	}
 
 	if f.Search != "" {

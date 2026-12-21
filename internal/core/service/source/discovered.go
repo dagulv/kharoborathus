@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -12,15 +11,10 @@ import (
 	"github.com/PuerkitoBio/goquery"
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
-	"github.com/dagulv/kharoborathus/internal/lib/pipeline"
 )
 
-const (
-	DiscoveredQueue = 100
-	// Older links and pages are stale news.
-	discoveredWindow = 7
-	discoveredBatch  = 20
-)
+// Older links and pages are stale news.
+const discoveredWindow = 7
 
 // Turns discovery_posts into raw posts with step 1's stages.
 type Discovered struct {
@@ -28,127 +22,50 @@ type Discovered struct {
 	Store   *postgres.DiscoveredStore
 }
 
-// One link at a time.
-func (d Discovered) Run(ctx context.Context, ids <-chan string, l *slog.Logger) error {
-	tick := d.Service.Schedule.Tick(ctx, time.Minute)
-
-	for {
-		select {
-		case id := <-ids:
-			if err := d.ingest(ctx, l, id); err != nil && ctx.Err() == nil {
-				l.Error("ingest", "discovery_post", id, "err", err)
-			}
-		case <-tick:
-			if err := d.catchUp(ctx, l); err != nil && ctx.Err() == nil {
-				l.Error("ingest catch up", "err", err)
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
+func (d Discovered) Run(ctx context.Context, l *slog.Logger) error {
+	return d.Service.Schedule.Poll(ctx, l, func(ctx context.Context) (bool, error) { return d.next(ctx, l) })
 }
 
-// Stops at the first error, so an outage costs one call a tick instead of a whole batch.
-func (d Discovered) catchUp(ctx context.Context, l *slog.Logger) error {
-	ids, err := d.Store.ListPending(ctx, discoveredWindow, discoveredBatch)
-	if err != nil {
-		return err
+func (d Discovered) next(ctx context.Context, l *slog.Logger) (bool, error) {
+	link, ok, err := d.Store.EnqueuePending(ctx, discoveredWindow)
+	if err == nil && link.RawID != "" {
+		d.Service.step(ctx, link.RawID, domain.StepFoundBy, domain.OutcomePassed, "", map[string]any{
+			"discoveryPostId": link.ID,
+			"fromPostId":      link.FromPostID,
+			"searchQueryId":   link.QueryID,
+		}, nil)
 	}
-
-	for _, id := range ids {
-		if err := d.ingest(ctx, l, id); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return ok, err
 }
 
-func (d Discovered) ingest(ctx context.Context, l *slog.Logger, id string) error {
-	link, found, err := d.Store.GetPending(ctx, id, discoveredWindow)
-	if err != nil || !found {
-		return err
-	}
-
-	l = l.With("discovery_post", id, "url", link.URL)
-
-	p, status, err := d.rawPost(ctx, l, link)
-	if err != nil {
-		return err
-	}
-
-	if err := d.Store.SetStatus(ctx, id, status); err != nil || status != domain.StatusAccepted {
-		return err
-	}
-
-	p, err = d.Service.checkQuality(ctx, l, p)
-	if errors.Is(err, pipeline.ErrSkip) {
-		return nil
-	}
-
-	if err != nil {
-		return err
-	}
-
-	return d.Service.saveStatus(ctx, l, p)
-}
-
-// An error leaves the link pending for the catch-up. Every status is final.
-// The returned status is the discovery post's.
-func (d Discovered) rawPost(ctx context.Context, l *slog.Logger, link postgres.Discovered) (domain.RawPost, string, error) {
-	s := d.Service
-
-	p, ok, err := s.RawPostStore.ClaimRawPost(ctx, postgres.Claim{URL: link.URL, DiscoveryPostID: link.ID})
-	if err != nil || !ok {
-		return p, domain.StatusDuplicate, err
-	}
-
-	s.step(ctx, p.ID, domain.StepFoundBy, domain.OutcomePassed, "", map[string]any{
-		"discoveryPostId": link.ID,
-		"fromPostId":      link.FromPostID,
-		"searchQueryId":   link.QueryID,
-	}, nil)
-
-	return d.process(ctx, l, p, link.FromPostID)
-}
-
-// process takes a claimed raw post from the domain check to its saved content. fromPostID is the
-// post the link was found in, credited when the link's source is new.
-func (d Discovered) process(ctx context.Context, l *slog.Logger, p domain.RawPost, fromPostID string) (domain.RawPost, string, error) {
-	s := d.Service
-
+func (s *Service) checkDomain(ctx context.Context, p domain.RawPost) (domain.RawPost, error) {
 	// Checked before the fetch, so a blocked domain gets no request.
 	domainIn := map[string]any{"domainId": p.DomainID}
 
 	_, blocked, err := s.SourceStore.DomainSource(ctx, p.DomainID)
 	if err != nil {
-		return p, "", err
+		return p, err
 	}
 
 	if blocked {
-		return d.end(ctx, p, domain.StatusFailed, domain.StepDomainCheck, "domain blocked", domainIn, nil)
+		return s.stop(ctx, p, domain.StatusFailed, domain.StepDomainCheck, "domain blocked", domainIn, nil)
 	}
 
 	s.step(ctx, p.ID, domain.StepDomainCheck, domain.OutcomePassed, "", domainIn, nil)
 
-	p, err = s.fetch(ctx, l, p)
-	if errors.Is(err, pipeline.ErrSkip) {
-		return p, domain.StatusFailed, nil
-	}
+	return p, nil
+}
 
-	if err != nil {
-		return p, "", err
-	}
-
+func (s *Service) resolveLink(ctx context.Context, p domain.RawPost) (domain.RawPost, error) {
 	// The post is published at the url the link led to, which another raw post may already have.
 	if p.FinalURL != "" && p.FinalURL != p.URL {
-		moved, err := s.RawPostStore.MoveURL(ctx, p.ID, p.FinalURL)
+		moved, err := s.RawPostStore.MoveURL(ctx, p, p.FinalURL)
 		if err != nil {
-			return p, "", err
+			return p, err
 		}
 
 		if !moved {
-			return d.end(ctx, p, domain.StatusDuplicate, domain.StepDuplicateCheck, "redirects to an already stored url", map[string]any{"finalUrl": p.FinalURL}, nil)
+			return s.stop(ctx, p, domain.StatusDuplicate, domain.StepDuplicateCheck, "redirects to an already stored url", map[string]any{"finalUrl": p.FinalURL}, nil)
 		}
 
 		p.URL = p.FinalURL
@@ -156,22 +73,17 @@ func (d Discovered) process(ctx context.Context, l *slog.Logger, p domain.RawPos
 
 	p.Lang = normalizeLang(htmlLang([]byte(p.RawContent)))
 
-	p, err = s.Extract(ctx, l, p)
-	if errors.Is(err, pipeline.ErrSkip) {
-		return p, domain.StatusRejected, nil
-	}
+	return p, nil
+}
 
-	if err != nil {
-		return p, "", err
-	}
-
+func (s *Service) matchSource(ctx context.Context, p domain.RawPost, fromPostID string) (domain.RawPost, error) {
 	dateIn := map[string]any{"postedAt": p.PostedAt, "windowDays": discoveredWindow}
 
 	stale := p.PostedAt != nil && p.PostedAt.Before(time.Now().AddDate(0, 0, -discoveredWindow))
 
 	if stale && !p.Override {
 		reason := fmt.Sprintf("posted %s, older than %d days", p.PostedAt.Format(time.DateOnly), discoveredWindow)
-		return d.end(ctx, p, domain.StatusRejected, domain.StepDateWindow, reason, dateIn, nil)
+		return s.stop(ctx, p, domain.StatusRejected, domain.StepDateWindow, reason, dateIn, nil)
 	}
 
 	reason := ""
@@ -181,19 +93,15 @@ func (d Discovered) process(ctx context.Context, l *slog.Logger, p domain.RawPos
 
 	s.step(ctx, p.ID, domain.StepDateWindow, domain.OutcomePassed, reason, dateIn, nil)
 
-	p, _ = SetMarkdown(ctx, l, p)
-	p, _ = SetLang(ctx, l, p)
-	p, _ = SetSimhash(ctx, l, p)
-
 	source, blocked, err := s.SourceStore.DomainSource(ctx, p.DomainID)
 	if err != nil {
-		return p, "", err
+		return p, err
 	}
 
 	matchIn := map[string]any{"domainId": p.DomainID}
 
 	if blocked {
-		return d.end(ctx, p, domain.StatusFailed, domain.StepSourceMatch, "source blocked", matchIn, nil)
+		return s.stop(ctx, p, domain.StatusFailed, domain.StepSourceMatch, "source blocked", matchIn, nil)
 	}
 
 	proposed := source.ID == ""
@@ -201,11 +109,11 @@ func (d Discovered) process(ctx context.Context, l *slog.Logger, p domain.RawPos
 	if proposed {
 		baseURL, err := domain.BaseURL(cmp.Or(p.FinalURL, p.URL))
 		if err != nil {
-			return d.end(ctx, p, domain.StatusFailed, domain.StepSourceMatch, "no base url: "+err.Error(), matchIn, nil)
+			return s.stop(ctx, p, domain.StatusFailed, domain.StepSourceMatch, "no base url: "+err.Error(), matchIn, nil)
 		}
 
 		if source.ID, err = s.SourceStore.CreateProposed(ctx, p.DomainID, baseURL, fromPostID); err != nil {
-			return p, "", err
+			return p, err
 		}
 	}
 
@@ -216,20 +124,7 @@ func (d Discovered) process(ctx context.Context, l *slog.Logger, p domain.RawPos
 
 	s.step(ctx, p.ID, domain.StepSourceMatch, domain.OutcomePassed, "", matchIn, map[string]any{"sourceId": source.ID, "proposed": proposed})
 
-	if p, err = s.saveContent(ctx, l, p); err != nil {
-		return p, "", err
-	}
-
-	return p, domain.StatusAccepted, nil
-}
-
-// end stops the raw post with status and gives the discovery post's matching status.
-func (d Discovered) end(ctx context.Context, p domain.RawPost, status, step, reason string, input, output any) (domain.RawPost, string, error) {
-	if err := d.Service.stop(ctx, p, status, step, reason, input, output); !errors.Is(err, pipeline.ErrSkip) {
-		return p, "", err
-	}
-
-	return p, status, nil
+	return p, nil
 }
 
 func htmlLang(page []byte) string {

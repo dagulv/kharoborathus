@@ -283,6 +283,9 @@ func (s *SourceStore) CreateSource(ctx context.Context, in domain.NewSource) (id
 		return "", err
 	}
 
+	if _, err := tx.Exec(ctx, `INSERT INTO backfill_jobs(source_id) VALUES ($1) ON CONFLICT DO NOTHING`, id); err != nil {
+		return "", err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", fmt.Errorf("err commit source: %w", err)
 	}
@@ -300,6 +303,8 @@ func (s *SourceStore) ReviewSource(ctx context.Context, id string, enabled bool)
 			FROM (SELECT id, status FROM sources WHERE id = $1) old
 			WHERE s.id = old.id AND s.deleted_at IS NULL
 			RETURNING s.id, old.status AS was
+		), queued AS (
+			INSERT INTO backfill_jobs(source_id) SELECT id FROM updated WHERE was='proposed' AND $2 ON CONFLICT DO NOTHING
 		), recorded AS (
 			INSERT INTO changes (kind, op, ref) SELECT 'source', 'updated', id::text FROM updated
 		)
@@ -314,4 +319,13 @@ func (s *SourceStore) ReviewSource(ctx context.Context, id string, enabled bool)
 	}
 
 	return was, nil
+}
+
+// Scheduling must see the whole active set, independent of API page limits.
+func (s *SourceStore) ActiveSources(ctx context.Context) ([]domain.Source, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+sourceColumns+` FROM sources WHERE deleted_at IS NULL AND enabled AND status='active' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Source, error) { return scanSource(row) })
 }

@@ -40,11 +40,12 @@ var outputToolPrompt string
 var outputToolDescription = strings.TrimSpace(outputToolPrompt)
 
 type deepSeek struct {
-	client anthropic.Client
-	l      *slog.Logger
+	transport http.RoundTripper
+	client    anthropic.Client
+	l         *slog.Logger
 }
 
-func NewDeepSeek(env *config.Environment, l *slog.Logger) (port.LLM, error) {
+func NewDeepSeek(env *config.Environment, l *slog.Logger, transport http.RoundTripper) (port.LLM, error) {
 	if env.DeepseekAPIKey == "" {
 		return nil, errors.New("deepseek: no api key")
 	}
@@ -57,8 +58,9 @@ func NewDeepSeek(env *config.Environment, l *slog.Logger) (port.LLM, error) {
 	)
 
 	return deepSeek{
-		client: client,
-		l:      l,
+		transport: transport,
+		client:    client,
+		l:         l,
 	}, nil
 }
 
@@ -130,7 +132,7 @@ func (d deepSeek) send(ctx context.Context, l *slog.Logger, params anthropic.Mes
 	}
 
 	// Each retry is a request of its own, so each gets its own row.
-	msg, err = d.client.Messages.New(ctx, params, option.WithHTTPClient(logs.Client(&http.Client{}, l, "deepseek")))
+	msg, err = d.client.Messages.New(ctx, params, option.WithHTTPClient(logs.Client(&http.Client{Transport: d.transport}, l, "deepseek")))
 
 	if err != nil {
 		return nil, apiError(err)

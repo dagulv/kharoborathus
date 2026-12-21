@@ -48,17 +48,18 @@ func (r rss) Fetch(ctx context.Context, l *slog.Logger, url string) (<-chan doma
 	return r.posts(ctx, items), nil
 }
 
-func (r rss) Backfill(ctx context.Context, l *slog.Logger, url string) (<-chan domain.RawPost, error) {
-	items, ok, err := r.wordpress(ctx, l, url)
-	if err != nil {
-		return nil, err
-	}
-
+func (r rss) Backfill(ctx context.Context, l *slog.Logger, url string, a port.Archive) error {
+	ok, err := wordpressArchive(ctx, logs.Client(r.client, l, "wordpress"), r.pacer, l, url, a, func(docs []rssDocument, next int) error {
+		posts := make([]domain.RawPost, 0, len(docs))
+		for _, doc := range docs {
+			posts = append(posts, doc.rawPost())
+		}
+		return a.Save(posts, next, "")
+	})
 	if !ok {
-		return nil, port.ErrNoArchive
+		return port.ErrNoArchive
 	}
-
-	return r.posts(ctx, items), nil
+	return err
 }
 
 // The pipeline claims and fetches each article, since a feed's content may be cut short.

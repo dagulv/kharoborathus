@@ -7,7 +7,6 @@ import (
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/core/port"
-	"github.com/dagulv/kharoborathus/internal/lib/pipeline"
 )
 
 const (
@@ -38,7 +37,7 @@ func isArticle(ctx context.Context, c port.Classifier, calls *slog.Logger, title
 	return scores["article"], nil
 }
 
-// A failed check leaves the post pending for retryPending. An error never rejects a post.
+// A classifier error schedules a retry instead of a rejection.
 func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
 	duplicate, err := s.RawPostStore.HasDuplicate(ctx, p)
 	if err != nil {
@@ -62,6 +61,9 @@ func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.Raw
 	}
 
 	if s.Classifier == nil {
+		if p.DiscoveryPostID != "" {
+			return p, port.ErrUnavailable
+		}
 		s.step(ctx, p.ID, domain.StepQualityCheck, domain.OutcomePassed, "quality check off", nil, nil)
 		p.Status = domain.StatusAccepted
 		return p, nil
@@ -73,7 +75,7 @@ func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.Raw
 	if err != nil {
 		l.Warn("check quality", "source", p.SourceID, "url", p.URL, "err", err)
 		s.step(ctx, p.ID, domain.StepQualityCheck, domain.OutcomeError, err.Error(), input, nil)
-		return p, fmt.Errorf("%w: %w", pipeline.ErrSkip, err)
+		return p, err
 	}
 
 	output := map[string]any{"score": score, "threshold": articleThreshold}
@@ -88,4 +90,16 @@ func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.Raw
 	p.Status = domain.StatusAccepted
 
 	return p, nil
+}
+
+func (s *Service) evaluate(ctx context.Context, l *slog.Logger, p domain.RawPost) error {
+	p, err := s.checkQuality(ctx, l, p)
+	if err != nil {
+		return err
+	}
+	status, err := s.RawPostStore.FinishQuality(ctx, p)
+	if err == nil && status != p.Status {
+		s.step(ctx, p.ID, domain.StepDuplicateCheck, domain.OutcomeStopped, "another copy was accepted during classification", nil, nil)
+	}
+	return err
 }

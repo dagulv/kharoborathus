@@ -94,6 +94,9 @@ func fetch(ctx context.Context, client *http.Client, url, accept string) (respon
 	}
 	defer res.Body.Close()
 
+	if res.StatusCode == 404 || res.StatusCode == 410 {
+		return response{}, fmt.Errorf("%w: status %s", errPageGone, res.Status)
+	}
 	if res.StatusCode != http.StatusOK {
 		return response{}, fmt.Errorf("status %s", res.Status)
 	}
@@ -107,3 +110,5 @@ func fetch(ctx context.Context, client *http.Client, url, accept string) (respon
 
 	return response{body: b, url: res.Request.URL.String(), mediaType: mt, header: res.Header}, nil
 }
+
+var errPageGone = fmt.Errorf("page gone")

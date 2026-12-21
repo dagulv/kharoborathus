@@ -15,7 +15,7 @@ type sourceLister interface {
 
 // BackfillRuled backfills a domain's page sources once a rule they need is saved.
 // A page backfill without a links rule finds nothing, so a new page source starts here.
-func BackfillRuled(ctx context.Context, s sourceLister, ruled <-chan string, backfills chan<- domain.Source, l *slog.Logger) {
+func BackfillRuled(ctx context.Context, s sourceLister, ruled <-chan string, queue func(context.Context, string) error, l *slog.Logger) {
 	for {
 		var domainID string
 
@@ -41,10 +41,8 @@ func BackfillRuled(ctx context.Context, s sourceLister, ruled <-chan string, bac
 				break
 			}
 
-			select {
-			case backfills <- source:
-			default:
-				l.Warn("backfill queue full", "source", source.ID)
+			if err := queue(ctx, source.ID); err != nil {
+				l.Error("queue ruled backfill", "source", source.ID, "err", err)
 			}
 		}
 	}

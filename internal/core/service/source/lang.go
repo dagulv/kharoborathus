@@ -1,8 +1,6 @@
 package source
 
 import (
-	"context"
-	"log/slog"
 	"strings"
 	"unicode"
 
@@ -38,13 +36,13 @@ func set(words ...string) map[string]bool {
 }
 
 // Many sites declare a theme default like en-US whatever they publish, so the content wins when it is clearly sv or en.
-func SetLang(_ context.Context, _ *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
+func setLang(p *domain.RawPost) {
 	words := strings.FieldsFunc(strings.ToLower(linkTarget.ReplaceAllString(p.Content, "]")), func(r rune) bool {
 		return !unicode.IsLetter(r)
 	})
 
 	if len(words) == 0 {
-		return p, nil
+		return
 	}
 
 	best, hits := "", 0
@@ -63,10 +61,8 @@ func SetLang(_ context.Context, _ *slog.Logger, p domain.RawPost) (domain.RawPos
 	}
 
 	if float64(hits)/float64(len(words)) < minStopwordShare {
-		return p, nil
+		return
 	}
 
 	p.Lang = best
-
-	return p, nil
 }

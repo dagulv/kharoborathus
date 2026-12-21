@@ -23,7 +23,7 @@ func TestAdaptersRefusePrivate(t *testing.T) {
 	}
 
 	// A refused detection counts as no archive. The handler fails the test if it is reached.
-	if _, err := NewRSS(nil).Backfill(context.Background(), slog.New(slog.DiscardHandler), srv.URL); !errors.Is(err, port.ErrNoArchive) {
+	if err := NewRSS(nil).Backfill(context.Background(), slog.New(slog.DiscardHandler), srv.URL, port.Archive{}); !errors.Is(err, port.ErrNoArchive) {
 		t.Errorf("rss backfill: %v", err)
 	}
 

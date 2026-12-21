@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"time"
 
 	"github.com/dagulv/kharoborathus/internal/lib/schedule"
 )
 
 const (
-	SearchQueue  = 100
 	dedupeWindow = 7
 	// $50 a month at $5 per 1k queries, spread over a 31-day month.
 	dailySearchBudget = 322
@@ -22,12 +20,10 @@ const (
 	depthFreshness   = "pm"
 	// More would age out before discovered ingest gets to them.
 	maxPendingResults = 200
-	catchUpBatch      = 10
 )
 
 type searchStore interface {
 	GetQuery(ctx context.Context, id string) (SearchItem, error)
-	ListUnfinished(ctx context.Context, windowDays, limit int) ([]string, error)
 	PendingResults(ctx context.Context, windowDays int) (int, error)
 	SearchesLastDay(ctx context.Context) (int, error)
 	DepthSearchesLastDay(ctx context.Context) (int, error)
@@ -36,63 +32,28 @@ type searchStore interface {
 	SaveKept(ctx context.Context, item SearchItem, kept []int, urls []string) ([]string, error)
 }
 
-// A dropped id keeps searched_at NULL, so catchUp finds it.
-func Enqueue(ids chan<- string, l *slog.Logger, id string) bool {
-	select {
-	case ids <- id:
-		return true
-	default:
-		l.Warn("search queue full", "query", id)
-		return false
-	}
+// Only one instance may check the budget and submit a paid search at a time.
+func RunSearch(ctx context.Context, s *Store, se Searcher, f *ResultFilter, l, calls *slog.Logger) error {
+	return schedule.Always.Poll(ctx, l, func(ctx context.Context) (bool, error) {
+		return s.nextSearch(ctx, se, f, l, calls)
+	})
 }
 
-// A dropped id stays pending, so the ingest catch-up finds it.
-func EnqueueLink(ids chan<- string, l *slog.Logger, id string) {
-	select {
-	case ids <- id:
-	default:
-		l.Warn("discovered queue full", "discovery_post", id)
-	}
-}
-
-// One query at a time, so the budget and pending checks cannot race.
-func RunSearch(ctx context.Context, s searchStore, ids <-chan string, links chan<- string, se Searcher, f *ResultFilter, l, calls *slog.Logger) error {
-	tick := schedule.Always.Tick(ctx, time.Minute)
-
-	for {
-		select {
-		case id := <-ids:
-			if err := searchQuery(ctx, s, id, links, se, f, l, calls); err != nil {
-				l.Error("search query", "query", id, "err", err)
-			}
-		case <-tick:
-			if err := catchUp(ctx, s, links, se, f, l, calls); err != nil && ctx.Err() == nil {
-				l.Error("search catch up", "err", err)
-			}
-		case <-ctx.Done():
-			return ctx.Err()
+func (s *Store) nextSearch(ctx context.Context, se Searcher, f *ResultFilter, l, calls *slog.Logger) (bool, error) {
+	return s.db.Exclusive(ctx, "search", func() (bool, error) {
+		ids, err := s.ListUnfinished(ctx, dedupeWindow, 1)
+		if err != nil || len(ids) == 0 {
+			return false, err
 		}
-	}
-}
-
-// Stops at the first error, so an outage costs one call a tick instead of a whole batch.
-func catchUp(ctx context.Context, s searchStore, links chan<- string, se Searcher, f *ResultFilter, l, calls *slog.Logger) error {
-	ids, err := s.ListUnfinished(ctx, dedupeWindow, catchUpBatch)
-	if err != nil {
-		return err
-	}
-
-	for _, id := range ids {
-		if err := searchQuery(ctx, s, id, links, se, f, l, calls); err != nil {
-			return err
+		// A held or failed query yields its place to the next eligible item.
+		if _, err = s.db.Exec(ctx, `UPDATE discovery_search_queries SET next_attempt_at = now() + interval '1 minute' WHERE id = $1`, ids[0]); err != nil {
+			return false, err
 		}
-	}
-
-	return nil
+		return true, searchQuery(ctx, s, ids[0], se, f, l, calls)
+	})
 }
 
-func searchQuery(ctx context.Context, s searchStore, id string, links chan<- string, se Searcher, f *ResultFilter, l, calls *slog.Logger) error {
+func searchQuery(ctx context.Context, s searchStore, id string, se Searcher, f *ResultFilter, l, calls *slog.Logger) error {
 	item, err := s.GetQuery(ctx, id)
 	if err != nil || item.Done {
 		return err
@@ -125,13 +86,9 @@ func searchQuery(ctx context.Context, s searchStore, id string, links chan<- str
 		kept = []int{}
 	}
 
-	linkIDs, err := s.SaveKept(context.WithoutCancel(ctx), item, kept, filterLinks(urls, item.BaseURL))
+	_, err = s.SaveKept(context.WithoutCancel(ctx), item, kept, filterLinks(urls, item.BaseURL))
 	if err != nil {
 		return fmt.Errorf("err save kept %s: %w", id, err)
-	}
-
-	for _, linkID := range linkIDs {
-		EnqueueLink(links, l, linkID)
 	}
 
 	l.Info("search query", "query", id, "results", len(results), "kept", len(kept))

@@ -2,14 +2,16 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
+
+type resyncFunc func(context.Context, string, bool) (bool, error)
 
 type Stores struct {
 	Stats   *postgres.StatsStore
@@ -23,16 +25,48 @@ type Stores struct {
 	Entities   *postgres.EntityStore
 }
 
-// backfills is the queue source.Routes serves POST /admin/sources/{id}/backfill from.
-func Routes(mux *http.ServeMux, backfills chan<- domain.Source, resyncs chan<- domain.Resync, searchIDs chan<- string, s Stores, l *slog.Logger) {
+func Routes(mux *http.ServeMux, resync resyncFunc, s Stores, l *slog.Logger) {
 	mux.HandleFunc("GET /admin/stats", getStats(s.Stats, l))
+	mux.HandleFunc("PUT /admin/ingestion", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Paused *bool `json:"paused"`
+		}
+		if readJSON(w, r, &in) != nil || in.Paused == nil {
+			http.Error(w, "paused required", 400)
+			return
+		}
+		if err := s.Stats.Pause(r.Context(), *in.Paused); err != nil {
+			serverError(w, l, "update ingestion", err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("PUT /admin/limits/{provider}", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Limit *int `json:"limit"`
+		}
+		provider := r.PathValue("provider")
+		if provider != "jev" && provider != "deepseek" {
+			http.NotFound(w, r)
+			return
+		}
+		if readJSON(w, r, &in) != nil || in.Limit == nil || *in.Limit < 0 || *in.Limit > 10000000 {
+			http.Error(w, "invalid request limit", 400)
+			return
+		}
+		if err := s.Stats.SetLimit(r.Context(), provider, *in.Limit); err != nil {
+			serverError(w, l, "update provider", err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET /admin/sources", listSources(s.Sources, l))
-	mux.HandleFunc("POST /admin/sources", createSource(s.Sources, backfills, l))
-	mux.HandleFunc("POST /admin/sources/{id}/review", reviewSource(s.Sources, backfills, l))
+	mux.HandleFunc("POST /admin/sources", createSource(s.Sources, l))
+	mux.HandleFunc("POST /admin/sources/{id}/review", reviewSource(s.Sources, l))
 	mux.HandleFunc("GET /admin/posts", listPosts(s.Posts, l))
 	mux.HandleFunc("GET /admin/posts/{id}", getPost(s.Posts, l))
 	mux.HandleFunc("GET /admin/posts/{id}/trace", getTrace(s.Traces, l))
-	mux.HandleFunc("POST /admin/posts/{id}/resync", resyncPost(s.Posts, resyncs, l))
+	mux.HandleFunc("POST /admin/posts/{id}/resync", resyncPost(s.Posts, resync, l))
 	mux.HandleFunc("GET /admin/tags", getTags(s.Tags, l))
 	mux.HandleFunc("PATCH /admin/tags/{key}", setTagEnabled(s.Tags, l))
 	mux.HandleFunc("POST /admin/tags/merge", mergeTag(s.Tags, l))
@@ -42,7 +76,7 @@ func Routes(mux *http.ServeMux, backfills chan<- domain.Source, resyncs chan<- d
 	mux.HandleFunc("PATCH /admin/categories/{key}", setCategoryEnabled(s.Categories, l))
 	mux.HandleFunc("GET /admin/entities", listEntities(s.Entities, l))
 	mux.HandleFunc("GET /admin/entities/{key}", getEntity(s.Entities, l))
-	mux.HandleFunc("PATCH /admin/entities/{key}", patchEntity(s.Entities, searchIDs, l))
+	mux.HandleFunc("PATCH /admin/entities/{key}", patchEntity(s.Entities, l))
 	mux.HandleFunc("PUT /admin/entities/{key}/tags", setEntityTags(s.Entities, l))
 	mux.HandleFunc("POST /admin/entities/merge", mergeEntities(s.Entities, l))
 	mux.HandleFunc("GET /admin/logs", listLogs(s.Logs, l))

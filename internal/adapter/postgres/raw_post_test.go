@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
+
 	"testing"
 	"time"
 
@@ -39,7 +39,7 @@ func create(t *testing.T, s RawPostStore, p domain.RawPost, url string, hash int
 
 	ctx := context.Background()
 
-	out, _, err := s.ClaimRawPost(ctx, Claim{URL: url, Lang: p.Lang, SourceID: p.SourceID})
+	out, _, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: url, Lang: p.Lang, SourceID: p.SourceID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +63,10 @@ func TestHasDuplicate(t *testing.T) {
 	ctx := context.Background()
 
 	first := create(t, s, base, "https://a.example/1", 0b1111)
+	first.Status = domain.StatusAccepted
+	if _, err := s.FinishQuality(ctx, first); err != nil {
+		t.Fatal(err)
+	}
 	near := create(t, s, base, "https://a.example/2", 0b1000)
 	far := create(t, s, base, "https://a.example/3", 0b11110000)
 
@@ -82,7 +86,7 @@ func TestHasDuplicate(t *testing.T) {
 		}
 	}
 
-	if _, err := db.Exec(ctx, `UPDATE raw_posts SET created_at = now() - interval '8 days' WHERE id = $1`, first.ID); err != nil {
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET revision_at = now() - interval '8 days' WHERE id = $1`, first.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -91,40 +95,26 @@ func TestHasDuplicate(t *testing.T) {
 	}
 }
 
-func TestHasDuplicateSameInstant(t *testing.T) {
-	db, s, base := rawPostDB(t)
-	ctx := context.Background()
-
-	a := create(t, s, base, "https://a.example/1", 0b1111)
-	b := create(t, s, base, "https://a.example/2", 0b1111)
-
-	at := time.Now().UTC().Truncate(time.Microsecond)
-	if _, err := db.Exec(ctx, `UPDATE raw_posts SET created_at = $1`, at); err != nil {
-		t.Fatal(err)
+func TestConcurrentApproval(t *testing.T) {
+	_, s, base := rawPostDB(t)
+	a := create(t, s, base, "https://a.example/1", 1)
+	b := create(t, s, base, "https://a.example/2", 3)
+	results := make(chan string, 2)
+	for _, p := range []domain.RawPost{a, b} {
+		go func() {
+			p.Status = domain.StatusAccepted
+			status, err := s.FinishQuality(context.Background(), p)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- status
+		}()
 	}
-
-	a.CreatedAt, b.CreatedAt = at, at
-
-	gotA, errA := s.HasDuplicate(ctx, a)
-	gotB, errB := s.HasDuplicate(ctx, b)
-
-	if errA != nil || errB != nil || gotA == gotB {
-		t.Errorf("exactly one must be the duplicate: a %v, b %v, %v %v", gotA, gotB, errA, errB)
-	}
-}
-
-func TestSetStatus(t *testing.T) {
-	db, s, base := rawPostDB(t)
-	ctx := context.Background()
-	p := create(t, s, base, "https://a.example/1", 1)
-
-	if err := s.SetStatus(ctx, p.ID, domain.StatusAccepted); err != nil {
-		t.Fatal(err)
-	}
-
-	var status string
-	if err := db.QueryRow(ctx, `SELECT status FROM raw_posts WHERE id = $1`, p.ID).Scan(&status); err != nil || status != domain.StatusAccepted {
-		t.Errorf("status %q, %v", status, err)
+	counts := map[string]int{}
+	counts[<-results]++
+	counts[<-results]++
+	if counts["accepted"] != 1 || counts["duplicate"] != 1 {
+		t.Fatal(counts)
 	}
 }
 
@@ -138,89 +128,50 @@ func TestGetRawPost(t *testing.T) {
 	}
 }
 
-func TestListPending(t *testing.T) {
-	db, s, base := rawPostDB(t)
-	ctx := context.Background()
-
-	mk := func(url, status, age string) string {
-		p := create(t, s, base, url, 1)
-		if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = $2, created_at = now() - $3::interval WHERE id = $1`, p.ID, status, age); err != nil {
-			t.Fatal(err)
-		}
-		return p.ID
-	}
-
-	pending := mk("https://a.example/pending", domain.StatusPending, "1 hour")
-	older := mk("https://a.example/older", domain.StatusPending, "2 hours")
-	mk("https://a.example/fresh", domain.StatusPending, "1 minute")
-	mk("https://a.example/accepted", domain.StatusAccepted, "1 hour")
-
-	posts, err := s.ListPending(ctx, 20, 5*time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ids := make([]string, len(posts))
-	for i, p := range posts {
-		ids[i] = p.ID
-	}
-
-	if want := []string{older, pending}; !slices.Equal(ids, want) || posts[0].Content != "c" {
-		t.Errorf("got %v, want %v", ids, want)
-	}
-}
-
-func TestListUnenriched(t *testing.T) {
-	db, s, base := rawPostDB(t)
-	ctx := context.Background()
-
-	mk := func(url, status string, retries int, age string) string {
-		p := create(t, s, base, url, 1)
-		if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = $2, retry_count = $3, created_at = now() - $4::interval WHERE id = $1`, p.ID, status, retries, age); err != nil {
-			t.Fatal(err)
-		}
-		return p.ID
-	}
-
-	accepted := mk("https://a.example/accepted", domain.StatusAccepted, 0, "1 hour")
-	older := mk("https://a.example/older", domain.StatusAccepted, 0, "2 hours")
-	retried := mk("https://a.example/retried", domain.StatusFailed, 3, "3 hours")
-	mk("https://a.example/exhausted", domain.StatusFailed, 10, "3 hours")
-	mk("https://a.example/fresh", domain.StatusAccepted, 0, "1 minute")
-	mk("https://a.example/rejected", domain.StatusRejected, 0, "1 hour")
-	posted := mk("https://a.example/posted", domain.StatusAccepted, 0, "1 hour")
-	resynced := mk("https://a.example/resynced", domain.StatusAccepted, 0, "90 minutes")
-
-	for id, updated := range map[string]string{posted: "0 minutes", resynced: "2 hours"} {
-		if _, err := db.Exec(ctx, `
-			INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content, updated_at)
-			SELECT source_id, url, lang, domain_id, 't', 's', 'c', now() - $2::interval FROM raw_posts WHERE id = $1
-			`, id, updated); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	ids, err := s.ListUnenriched(ctx, 20, 5*time.Minute, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if want := []string{older, resynced, accepted, retried}; !slices.Equal(ids, want) {
-		t.Errorf("got %v, want %v", ids, want)
-	}
-}
-
-func TestListUnenrichedRetryCap(t *testing.T) {
+func TestWorkClaim(t *testing.T) {
 	db, s, base := rawPostDB(t)
 	ctx := context.Background()
 	p := create(t, s, base, "https://a.example/1", 1)
-
-	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'failed', retry_count = 10, created_at = now() - interval '1 hour' WHERE id = $1`, p.ID); err != nil {
+	expire := func() {
+		if _, err := db.Exec(ctx, `UPDATE raw_posts SET next_attempt_at=now()`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempt, ok, err := s.ClaimWork(ctx, domain.StatusExtracted)
+	if err != nil || !ok || attempt.ID != p.ID {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	if _, ok, err := s.ClaimWork(ctx, domain.StatusExtracted); err != nil || ok {
+		t.Fatalf("claimed twice %v %v", ok, err)
+	}
+	expire()
+	newer, ok, err := s.ClaimWork(ctx, domain.StatusExtracted)
+	if err != nil || !ok {
+		t.Fatal("did not recover expired lease", err)
+	}
+	attempt.Status = domain.StatusAccepted
+	if _, err := s.FinishQuality(ctx, attempt); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("stale worker %v", err)
+	}
+	newer.Status = domain.StatusAccepted
+	if _, err := s.FinishQuality(ctx, newer); err != nil {
 		t.Fatal(err)
 	}
-
-	if ids, err := s.ListUnenriched(ctx, 20, 5*time.Minute, 10); err != nil || len(ids) != 0 {
-		t.Errorf("got %v, %v", ids, err)
+	for i := range 10 {
+		claimed, ok, err := s.ClaimWork(ctx, domain.StatusAccepted)
+		if err != nil || !ok || claimed.RetryCount != i {
+			t.Fatalf("attempt %d %v %v", i, ok, err)
+		}
+		if err = s.Retry(ctx, claimed, errors.New("bad input"), true); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err = s.ClaimWork(ctx, domain.StatusAccepted); err != nil || ok {
+			t.Fatal("no backoff", err)
+		}
+		expire()
+	}
+	if got, err := s.GetRawPost(ctx, p.ID); err != nil || got.Status != domain.StatusFailed || got.RetryCount != 10 {
+		t.Fatalf("exhausted %+v %v", got, err)
 	}
 }
 
@@ -233,8 +184,8 @@ func TestReclaim(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, ok, err := s.Reclaim(ctx, p.ID)
-	if err != nil || !ok || got.Content != "c" || got.Status != domain.StatusPending {
+	got, ok, err := s.Reclaim(ctx, p.ID, false)
+	if err != nil || !ok || got.Content != "" || got.Status != domain.StatusPending {
 		t.Fatalf("reclaim ok %v, content %q, status %q, %v", ok, got.Content, got.Status, err)
 	}
 
@@ -242,45 +193,20 @@ func TestReclaim(t *testing.T) {
 	var retries int
 
 	if err := db.QueryRow(ctx, `
-		SELECT content IS NULL AND raw_content IS NULL AND simhash IS NULL, created_at > now() - interval '1 minute', retry_count
+		SELECT content->>'content' IS NULL AND raw_content IS NULL AND simhash IS NULL, revision_at > now() - interval '1 minute', retry_count
 		FROM raw_posts WHERE id = $1
 		`, p.ID).Scan(&cleared, &fresh, &retries); err != nil || !cleared || !fresh || retries != 0 {
 		t.Errorf("cleared %v, fresh %v, retries %d, %v", cleared, fresh, retries, err)
 	}
 
-	if _, ok, err := s.Reclaim(ctx, p.ID); err != nil || ok {
+	if _, ok, err := s.Reclaim(ctx, p.ID, false); err != nil || ok {
 		t.Errorf("reclaim in flight: ok %v, %v", ok, err)
 	}
 
-	if _, err := db.Exec(ctx, `UPDATE raw_posts SET created_at = now() - interval '10 minutes' WHERE id = $1`, p.ID); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, ok, err := s.Reclaim(ctx, p.ID); err != nil || !ok {
-		t.Errorf("reclaim stuck: ok %v, %v", ok, err)
-	}
-
 	for _, id := range []string{"00000000-0000-0000-0000-000000000000", "nope"} {
-		if _, ok, err := s.Reclaim(ctx, id); err != nil || ok {
+		if _, ok, err := s.Reclaim(ctx, id, false); err != nil || ok {
 			t.Errorf("%s: ok %v, %v", id, ok, err)
 		}
-	}
-}
-
-func TestFailEnrich(t *testing.T) {
-	_, s, base := rawPostDB(t)
-	ctx := context.Background()
-	p := create(t, s, base, "https://a.example/1", 1)
-
-	for range 2 {
-		if err := s.FailEnrich(ctx, p.ID); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	got, err := s.GetRawPost(ctx, p.ID)
-	if err != nil || got.Status != domain.StatusFailed || got.RetryCount != 2 {
-		t.Errorf("status %q, retries %d, %v", got.Status, got.RetryCount, err)
 	}
 }
 
@@ -295,7 +221,7 @@ func TestGetSourceInvalidID(t *testing.T) {
 	}
 }
 
-func TestClaimRawPost(t *testing.T) {
+func TestEnqueueRawPost(t *testing.T) {
 	db, s, base := rawPostDB(t)
 	ctx := context.Background()
 
@@ -312,13 +238,13 @@ func TestClaimRawPost(t *testing.T) {
 		{"accepted", domain.StatusAccepted, true, "1 hour", false},
 		{"rejected", domain.StatusRejected, true, "1 hour", false},
 		{"fresh pending", domain.StatusPending, false, "1 minute", false},
-		{"stale pending", domain.StatusPending, false, "10 minutes", true},
+		{"stale pending", domain.StatusPending, false, "10 minutes", false},
 	}
 
 	for i, c := range cases {
 		url := fmt.Sprintf("https://a.example/%d", i)
 
-		first, ok, err := s.ClaimRawPost(ctx, Claim{URL: url, Lang: "sv", SourceID: base.SourceID})
+		first, ok, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: url, Lang: "sv", SourceID: base.SourceID})
 		if err != nil || !ok {
 			t.Fatalf("%s: first claim %v, %v", c.name, ok, err)
 		}
@@ -328,11 +254,11 @@ func TestClaimRawPost(t *testing.T) {
 			content = `{"content":"c"}`
 		}
 
-		if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = $2, content = $3::jsonb, created_at = now() - $4::interval WHERE id = $1`, first.ID, c.status, content, c.age); err != nil {
+		if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = $2, content = $3::jsonb, revision_at = now() - $4::interval WHERE id = $1`, first.ID, c.status, content, c.age); err != nil {
 			t.Fatal(err)
 		}
 
-		again, ok, err := s.ClaimRawPost(ctx, Claim{URL: url, Lang: "sv", SourceID: base.SourceID})
+		again, ok, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: url, Lang: "sv", SourceID: base.SourceID})
 		if err != nil || ok != c.want {
 			t.Errorf("%s: claimed %v, %v", c.name, ok, err)
 			continue
@@ -344,11 +270,11 @@ func TestClaimRawPost(t *testing.T) {
 	}
 }
 
-func TestClaimRawPostNew(t *testing.T) {
+func TestEnqueueRawPostNew(t *testing.T) {
 	_, s, base := rawPostDB(t)
 	ctx := context.Background()
 
-	p, ok, err := s.ClaimRawPost(ctx, Claim{URL: "https://b.example/new"})
+	p, ok, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: "https://b.example/new"})
 	if err != nil || !ok {
 		t.Fatalf("claim %v, %v", ok, err)
 	}
@@ -363,16 +289,16 @@ func TestClaimRawPostNew(t *testing.T) {
 	}
 }
 
-func TestClaimRawPostOnce(t *testing.T) {
+func TestEnqueueRawPostOnce(t *testing.T) {
 	_, s, base := rawPostDB(t)
 	ctx := context.Background()
-	c := Claim{URL: "https://a.example/once", SourceID: base.SourceID}
+	c := domain.RawPost{URL: "https://a.example/once", SourceID: base.SourceID}
 
-	if _, ok, err := s.ClaimRawPost(ctx, c); err != nil || !ok {
+	if _, ok, err := s.EnqueueRawPost(ctx, c); err != nil || !ok {
 		t.Fatalf("first %v, %v", ok, err)
 	}
 
-	if _, ok, err := s.ClaimRawPost(ctx, c); err != nil || ok {
+	if _, ok, err := s.EnqueueRawPost(ctx, c); err != nil || ok {
 		t.Errorf("second %v, %v", ok, err)
 	}
 }
@@ -383,7 +309,7 @@ func TestSaveContent(t *testing.T) {
 	posted := time.Date(2026, 11, 8, 8, 0, 0, 0, time.UTC)
 	hash := int64(7)
 
-	p, _, err := s.ClaimRawPost(ctx, Claim{URL: "https://a.example/save"})
+	p, _, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: "https://a.example/save"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,6 +332,10 @@ func TestSaveContent(t *testing.T) {
 		t.Fatalf("got %+v, %v", got, err)
 	}
 
+	p, _, err = s.Reclaim(ctx, p.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	p.SourceID = ""
 	if _, err := s.SaveContent(ctx, p); err != nil {
 		t.Fatal(err)
@@ -421,7 +351,7 @@ func TestListsSkipRowsWithoutContent(t *testing.T) {
 	ctx := context.Background()
 
 	for _, status := range []string{domain.StatusPending, domain.StatusFailed} {
-		p, _, err := s.ClaimRawPost(ctx, Claim{URL: "https://a.example/" + status, SourceID: base.SourceID})
+		p, _, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: "https://a.example/" + status, SourceID: base.SourceID})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -431,18 +361,14 @@ func TestListsSkipRowsWithoutContent(t *testing.T) {
 		}
 	}
 
-	pending, err := s.ListPending(ctx, 20, 5*time.Minute)
-	if err != nil || len(pending) != 0 {
-		t.Errorf("pending %v, %v", pending, err)
-	}
-
-	unenriched, err := s.ListUnenriched(ctx, 20, 5*time.Minute, 10)
-	if err != nil || len(unenriched) != 0 {
-		t.Errorf("unenriched %v, %v", unenriched, err)
+	for _, status := range []string{domain.StatusAccepted, domain.StatusExtracted} {
+		if _, ok, err := s.ClaimWork(ctx, status); err != nil || ok {
+			t.Errorf("%s %v %v", status, ok, err)
+		}
 	}
 }
 
-func TestClaimRawPostSameLinkAgain(t *testing.T) {
+func TestEnqueueRawPostSameLinkAgain(t *testing.T) {
 	db, s, _ := rawPostDB(t)
 	ctx := context.Background()
 
@@ -458,26 +384,26 @@ func TestClaimRawPostSameLinkAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := Claim{URL: "https://b.example/x", DiscoveryPostID: link}
+	c := domain.RawPost{URL: "https://b.example/x", DiscoveryPostID: link}
 
-	first, _, err := s.ClaimRawPost(ctx, c)
+	first, _, err := s.EnqueueRawPost(ctx, c)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// The same link, retried by the catch-up after an error, claims its own pending row again.
-	again, ok, err := s.ClaimRawPost(ctx, c)
-	if err != nil || !ok || again.ID != first.ID {
+	// A second producer cannot steal pending work.
+	again, ok, err := s.EnqueueRawPost(ctx, c)
+	if err != nil || ok || first.ID == "" {
 		t.Errorf("again %v, %v, %+v", ok, err, again)
 	}
 }
 
-func TestClaimRawPostAfterReclaim(t *testing.T) {
+func TestEnqueueRawPostAfterReclaim(t *testing.T) {
 	db, s, base := rawPostDB(t)
 	ctx := context.Background()
-	c := Claim{URL: "https://a.example/again", SourceID: base.SourceID}
+	c := domain.RawPost{URL: "https://a.example/again", SourceID: base.SourceID}
 
-	p, _, err := s.ClaimRawPost(ctx, c)
+	p, _, err := s.EnqueueRawPost(ctx, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,12 +412,12 @@ func TestClaimRawPostAfterReclaim(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, ok, err := s.ClaimRawPost(ctx, c); err != nil || !ok {
+	if _, ok, err := s.EnqueueRawPost(ctx, c); err != nil || !ok {
 		t.Fatalf("reclaim %v, %v", ok, err)
 	}
 
 	// A second lane right after the reclaim must not take the row too.
-	if _, ok, err := s.ClaimRawPost(ctx, c); err != nil || ok {
+	if _, ok, err := s.EnqueueRawPost(ctx, c); err != nil || ok {
 		t.Errorf("second lane claimed %v, %v", ok, err)
 	}
 }
@@ -502,12 +428,12 @@ func TestHasDuplicateByContentTime(t *testing.T) {
 	hash := int64(0b1111)
 
 	// a is claimed first, but b's content arrives and is checked first.
-	a, _, err := s.ClaimRawPost(ctx, Claim{URL: "https://a.example/a", SourceID: base.SourceID})
+	a, _, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: "https://a.example/a", SourceID: base.SourceID})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	b, _, err := s.ClaimRawPost(ctx, Claim{URL: "https://a.example/b", SourceID: base.SourceID})
+	b, _, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: "https://a.example/b", SourceID: base.SourceID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,6 +446,10 @@ func TestHasDuplicateByContentTime(t *testing.T) {
 		}
 	}
 
+	b.Status = domain.StatusAccepted
+	if _, err = s.FinishQuality(ctx, b); err != nil {
+		t.Fatal(err)
+	}
 	if dup, err := s.HasDuplicate(ctx, b); err != nil || dup {
 		t.Errorf("b: %v, %v", dup, err)
 	}
@@ -534,7 +464,7 @@ func TestSaveContentFetchedAt(t *testing.T) {
 	ctx := context.Background()
 	hash := int64(1)
 
-	p, _, err := s.ClaimRawPost(ctx, Claim{URL: "https://a.example/fetched", Lang: base.Lang, SourceID: base.SourceID})
+	p, _, err := s.EnqueueRawPost(ctx, domain.RawPost{URL: "https://a.example/fetched", Lang: base.Lang, SourceID: base.SourceID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +496,7 @@ func TestSaveContentFetchedAt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	re, ok, err := s.Reclaim(ctx, p.ID)
+	re, ok, err := s.Reclaim(ctx, p.ID, false)
 	if err != nil || !ok {
 		t.Fatalf("reclaim ok %v, %v", ok, err)
 	}
@@ -585,7 +515,122 @@ func TestSaveContentFetchedAt(t *testing.T) {
 		t.Errorf("got fetchedAt %v want %v, %v", got.FetchedAt, first, err)
 	}
 
-	if !got.CreatedAt.After(before.CreatedAt) {
-		t.Errorf("createdAt %v did not move past %v", got.CreatedAt, before.CreatedAt)
+	if !got.CreatedAt.Equal(before.CreatedAt) || got.Revision <= before.Revision {
+		t.Errorf("createdAt %v changed from %v", got.CreatedAt, before.CreatedAt)
+	}
+}
+
+func TestFailedRepresentativeReleasesCopy(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+	first := create(t, s, base, "https://a.example/first", 111)
+	copy := create(t, s, base, "https://a.example/second", 111)
+	for _, p := range []domain.RawPost{first, copy} {
+		p.Status = domain.StatusAccepted
+		if _, err := s.FinishQuality(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET retry_count=9 WHERE id=$1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	p, ok, err := s.ClaimWork(ctx, domain.StatusAccepted)
+	if err != nil || !ok || p.ID != first.ID {
+		t.Fatal(p, err)
+	}
+	if err = s.Retry(ctx, p, errors.New("bad article"), true); err != nil {
+		t.Fatal(err)
+	}
+	p, ok, err = s.ClaimWork(ctx, domain.StatusExtracted)
+	if err != nil || !ok || p.ID != copy.ID {
+		t.Fatal("copy not released", p, err)
+	}
+}
+
+func TestPendingRecoveryKeepsFeedAndFencesOldWorker(t *testing.T) {
+	db, s, p := rawPostDB(t)
+	ctx := context.Background()
+	p.URL, p.Title, p.Content = "https://a.example/archive", "Feed title", "Feed body"
+	if _, ok, err := s.EnqueueRawPost(ctx, p); err != nil || !ok {
+		t.Fatal(err)
+	}
+	old, ok, err := s.ClaimWork(ctx, domain.StatusPending)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, `UPDATE raw_posts SET next_attempt_at=now() WHERE id=$1`, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, ok, err := s.ClaimWork(ctx, domain.StatusPending)
+	if err != nil || !ok || current.Title != p.Title || current.Content != p.Content || current.ClaimID == old.ClaimID {
+		t.Fatal(current, err)
+	}
+	if err = s.Stop(ctx, old, domain.StatusFailed, "late"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.SaveContent(ctx, old); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatal("stale write", err)
+	}
+	if _, err = s.SaveContent(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResyncRechecksCopiesAfterDecision(t *testing.T) {
+	for _, outcome := range []string{domain.StatusAccepted, domain.StatusRejected} {
+		t.Run(outcome, func(t *testing.T) {
+
+			_, s, base := rawPostDB(t)
+			ctx := context.Background()
+			first := create(t, s, base, "https://a.example/first", 111)
+			copy := create(t, s, base, "https://a.example/copy", 111)
+			first.Status, copy.Status = domain.StatusAccepted, domain.StatusAccepted
+			if _, err := s.FinishQuality(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			if status, err := s.FinishQuality(ctx, copy); err != nil || status != domain.StatusDuplicate {
+				t.Fatal(status, err)
+			}
+			if _, ok, err := s.Reclaim(ctx, first.ID, false); err != nil || !ok {
+				t.Fatal(err)
+			}
+			re, ok, err := s.ClaimWork(ctx, domain.StatusPending)
+			if err != nil || !ok || re.ID != first.ID {
+				t.Fatal(err)
+			}
+			if _, ok, err := s.ClaimWork(ctx, domain.StatusExtracted); err != nil || ok {
+				t.Fatal("copy raced the replacement", err)
+			}
+			re.Content, re.Simhash = first.Content, first.Simhash
+			if _, err = s.SaveContent(ctx, re); err != nil {
+				t.Fatal(err)
+			}
+			p, ok, err := s.ClaimWork(ctx, domain.StatusExtracted)
+			if err != nil || !ok || p.ID != first.ID {
+				t.Fatal("expected original", p, err)
+			}
+			p.Status = outcome
+			if _, err = s.FinishQuality(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			p, ok, err = s.ClaimWork(ctx, domain.StatusExtracted)
+			if err != nil || !ok || p.ID != copy.ID {
+				t.Fatal("stranded copy", p, err)
+			}
+			p.Status = domain.StatusAccepted
+			if _, err = s.FinishQuality(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			want := first.ID
+			if outcome == domain.StatusRejected {
+				want = copy.ID
+			}
+			if got, ok, err := s.ClaimWork(ctx, domain.StatusAccepted); err != nil || !ok || got.ID != want {
+				t.Fatal("wrong representative", got, err)
+			}
+			if _, ok, err := s.ClaimWork(ctx, domain.StatusAccepted); err != nil || ok {
+				t.Fatal("two representatives", err)
+			}
+		})
 	}
 }

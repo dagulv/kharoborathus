@@ -1,8 +1,6 @@
 package source
 
 import (
-	"context"
-	"log/slog"
 	"math/bits"
 	"strings"
 	"testing"
@@ -84,16 +82,19 @@ func TestSimhashNoWords(t *testing.T) {
 }
 
 func TestSetSimhash(t *testing.T) {
-	p, err := SetSimhash(context.Background(), slog.New(slog.DiscardHandler), domain.RawPost{Content: article})
-	if err != nil || p.Simhash == nil {
-		t.Fatalf("simhash %v, %v", p.Simhash, err)
+	p := domain.RawPost{Content: article}
+	setSimhash(&p)
+	if p.Simhash == nil {
+		t.Fatal("missing simhash")
 	}
 
 	if h, _ := simhash(article); uint64(*p.Simhash) != h {
 		t.Errorf("stored %d, want bits of %d", *p.Simhash, h)
 	}
 
-	if p, _ := SetSimhash(context.Background(), slog.New(slog.DiscardHandler), domain.RawPost{Content: "-- !"}); p.Simhash != nil {
+	p = domain.RawPost{Content: "-- !"}
+	setSimhash(&p)
+	if p.Simhash != nil {
 		t.Errorf("simhash for no words: %d", *p.Simhash)
 	}
 }

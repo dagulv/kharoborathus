@@ -148,7 +148,7 @@ func app(ctx context.Context) (err error) {
 
 	l.Info("reconciled changes", "recorded", recorded)
 
-	llm, err := adapter.NewDeepSeek(env, l.WithGroup("deepseek"))
+	llm, err := adapter.NewDeepSeek(env, l.WithGroup("deepseek"), statsStore.Transport("deepseek"))
 	if err != nil {
 		return fmt.Errorf("err create llm: %w", err)
 	}
@@ -161,7 +161,7 @@ func app(ctx context.Context) (err error) {
 
 	extractor := html.New(llm, &domainStore, pacer, ruled, l.WithGroup("extract"))
 
-	classifier, err := adapter.NewJev(env, l.WithGroup("jev"))
+	classifier, err := adapter.NewJev(env, l.WithGroup("jev"), statsStore.Transport("jev"))
 	if err != nil {
 		l.Warn("quality check off, every post that is not a duplicate is accepted", "err", err)
 		classifier = nil
@@ -173,16 +173,10 @@ func app(ctx context.Context) (err error) {
 	}
 
 	resultFilter := discovery.NewResultFilter(classifier)
-	searcher, searchErr := discovery.NewBrave(env)
-	searchIDs := make(chan string, discovery.SearchQueue)
-	enrichIDs := make(chan string, enrich.Queue)
-	discoveredIDs := make(chan string, source.DiscoveredQueue)
-
+	searcher, searchErr := discovery.NewBrave(env, statsStore.Transport("brave"))
 	syncs := make(chan domain.Source, source.SyncQueue)
-	backfills := make(chan domain.Source, source.BackfillQueue)
-	resyncs := make(chan domain.Resync, source.ResyncQueue)
 
-	sourceService := source.NewService(&sourceStore, &domainStore, &rawPostStore, extractor, classifier, fetcher.NewPages(pacer), enrichIDs, schedule.Always, syncs, calls)
+	sourceService := source.NewService(&sourceStore, &domainStore, &rawPostStore, extractor, classifier, fetcher.NewPages(pacer), schedule.Always, syncs, calls)
 
 	discovered := source.Discovered{
 		Service: &sourceService,
@@ -190,17 +184,15 @@ func app(ctx context.Context) (err error) {
 	}
 
 	enrichService := enrich.Service{
-		DB:            db,
-		RawPosts:      &rawPostStore,
-		Posts:         &postStore,
-		Tags:          &tagStore,
-		Categories:    &categoryStore,
-		Entities:      &entityStore,
-		LLM:           llm,
-		Classifier:    classifier,
-		SearchIDs:     searchIDs,
-		DiscoveredIDs: discoveredIDs,
-		Calls:         calls,
+		DB:         db,
+		RawPosts:   &rawPostStore,
+		Posts:      &postStore,
+		Tags:       &tagStore,
+		Categories: &categoryStore,
+		Entities:   &entityStore,
+		LLM:        llm,
+		Classifier: classifier,
+		Calls:      calls,
 	}
 
 	mux := http.NewServeMux()
@@ -211,9 +203,9 @@ func app(ctx context.Context) (err error) {
 
 	// The port is public, so every admin route but login sits behind the session cookie.
 	protected := http.NewServeMux()
-	source.Routes(protected, &sourceStore, syncs, backfills, fetcher.NewProber(l.WithGroup("probe"), calls), l.WithGroup("source"))
+	source.Routes(protected, &sourceStore, syncs, fetcher.NewProber(l.WithGroup("probe"), calls), l.WithGroup("source"))
 	traceStore := postgres.NewTraceStore(db)
-	admin.Routes(protected, backfills, resyncs, searchIDs, admin.Stores{Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore}, l.WithGroup("admin"))
+	admin.Routes(protected, sourceService.Resync, admin.Stores{Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore}, l.WithGroup("admin"))
 
 	adminMux := http.NewServeMux()
 	auth.Routes(adminMux, protected, &userStore, &sessionStore, l.WithGroup("auth"))
@@ -252,53 +244,64 @@ func app(ctx context.Context) (err error) {
 		return nil
 	})
 
+	g.Go(func() error { logs.Prune(ctx, db, l.WithGroup("prune")); return nil })
 	g.Go(func() error {
-		return source.Run(ctx, &sourceService, fetchers, backfills, l.WithGroup("sourced"), calls)
+		return supervise(ctx, &statsStore, l, func(ctx context.Context) error {
+			g, ctx := errgroup.WithContext(ctx)
+			g.Go(func() error {
+				return source.Run(ctx, &sourceService, fetchers, l.WithGroup("sourced"), calls)
+			})
+
+			g.Go(func() error {
+				source.BackfillRuled(ctx, &sourceStore, ruled, sourceStore.QueueBackfill, l.WithGroup("ruled"))
+				return nil
+			})
+
+			g.Go(func() error {
+				log := l.WithGroup("post_discovery")
+				return schedule.Always.Poll(ctx, log, func(ctx context.Context) (bool, error) { return discoveryStore.DiscoverNext(ctx, log, calls) })
+			})
+
+			g.Go(func() error {
+				return enrichService.Run(ctx, l.WithGroup("enrich"))
+			})
+
+			g.Go(func() error {
+				// Without the quality check every discovered page would be accepted.
+				if classifier == nil {
+					l.Warn("discovered ingest off", "reason", "no classifier")
+					return nil
+				}
+
+				return discovered.Run(ctx, l.WithGroup("discovered"))
+			})
+
+			g.Go(func() error {
+				if searchErr != nil {
+					l.Warn("search discovery off", "err", searchErr)
+					return nil
+				}
+
+				// Jev filters the results, and ingest could not fetch the kept ones anyway.
+				if classifier == nil {
+					l.Warn("search discovery off", "reason", "no classifier")
+					return nil
+				}
+
+				enabled, err := statsStore.Enabled(ctx, "brave")
+				if err != nil {
+					return err
+				}
+				if !enabled {
+					l.Info("search discovery off", "reason", "zero budget")
+					return nil
+				}
+				return discovery.RunSearch(ctx, &discoveryStore, searcher, resultFilter, l.WithGroup("search"), calls)
+			})
+
+			return g.Wait()
+		})
 	})
-
-	g.Go(func() error {
-		source.BackfillRuled(ctx, &sourceStore, ruled, backfills, l.WithGroup("ruled"))
-		return nil
-	})
-
-	g.Go(func() error {
-		return enrichService.Run(ctx, enrichIDs, l.WithGroup("enrich"))
-	})
-
-	g.Go(func() error {
-		logs.Prune(ctx, db, l.WithGroup("prune"))
-		return nil
-	})
-
-	g.Go(func() error {
-		return source.RunResyncs(ctx, discovered, resyncs, l.WithGroup("resync"))
-	})
-
-	g.Go(func() error {
-		// Without the quality check every discovered page would be accepted.
-		if classifier == nil {
-			l.Warn("discovered ingest off", "reason", "no classifier")
-			return nil
-		}
-
-		return discovered.Run(ctx, discoveredIDs, l.WithGroup("discovered"))
-	})
-
-	g.Go(func() error {
-		if searchErr != nil {
-			l.Warn("search discovery off", "err", searchErr)
-			return nil
-		}
-
-		// Jev filters the results, and ingest could not fetch the kept ones anyway.
-		if classifier == nil {
-			l.Warn("search discovery off", "reason", "no classifier")
-			return nil
-		}
-
-		return discovery.RunSearch(ctx, &discoveryStore, searchIDs, discoveredIDs, searcher, resultFilter, l.WithGroup("search"), calls)
-	})
-
 	if err = g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}

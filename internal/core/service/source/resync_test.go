@@ -16,7 +16,7 @@ func (f discoveredFixture) stored(t *testing.T, url, status string) string {
 	var id string
 	if err := f.db.QueryRow(context.Background(), `
 		INSERT INTO raw_posts (source_id, url, lang, domain_id, status, content)
-		SELECT id, $1, 'sv', domain_id, $2, '{"content": "old", "title": "Old title"}' FROM sources LIMIT 1
+		SELECT id, $1, 'en', domain_id, $2, '{"content": "old", "title": "Old title"}' FROM sources LIMIT 1
 		RETURNING id
 		`, url, status).Scan(&id); err != nil {
 		t.Fatal(err)
@@ -28,10 +28,15 @@ func (f discoveredFixture) stored(t *testing.T, url, status string) string {
 func (f discoveredFixture) resync(t *testing.T, id string, override bool) domain.RawPost {
 	t.Helper()
 
-	if err := f.d.Resync(context.Background(), slog.New(slog.DiscardHandler), domain.Resync{RawPostID: id, Override: override}); err != nil {
+	ok, err := f.d.Service.Resync(context.Background(), id, override)
+	if err != nil {
 		t.Fatal(err)
 	}
-
+	if ok {
+		if err := f.process(context.Background(), slog.Default()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	p, err := f.d.Service.RawPostStore.GetRawPost(context.Background(), id)
 	if err != nil {
 		t.Fatal(err)
@@ -50,12 +55,17 @@ func TestResyncSourced(t *testing.T) {
 		t.Errorf("status %q, title %q, content %q", p.Status, p.Title, p.Content)
 	}
 
+	// The stored language is English, but the refetched article is Swedish.
+	if p.Lang != "sv" || p.Simhash == nil {
+		t.Errorf("lang %q, simhash %v", p.Lang, p.Simhash)
+	}
+
 	if want := "resync:passed fetch:passed extract:passed duplicate_check:passed quality_check:passed"; f.rec.stepLine(id) != want {
 		t.Errorf("steps %q, want %q", f.rec.stepLine(id), want)
 	}
 
-	if len(f.enriched) != 1 {
-		t.Errorf("%d enqueued for enrich", len(f.enriched))
+	if got, ok, err := f.d.Service.RawPostStore.ClaimWork(context.Background(), domain.StatusAccepted); err != nil || !ok || got.ID != id {
+		t.Fatal("no enrichment work", err)
 	}
 }
 
@@ -82,7 +92,8 @@ func TestResyncDiscoveredOverride(t *testing.T) {
 	f.ex.postedAt = time.Now().AddDate(0, 0, -30)
 	url := pageServer(t).URL + "/a"
 
-	if err := f.d.ingest(context.Background(), slog.New(slog.DiscardHandler), f.queue(t, url)); err != nil {
+	f.queue(t, url)
+	if _, err := f.next(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 

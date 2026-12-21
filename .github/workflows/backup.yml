@@ -1,0 +1,70 @@
+name: Verified database backup
+on:
+  workflow_call:
+    inputs:
+      rehearse:
+        type: boolean
+        default: false
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * *'
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Prepare database tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y age
+          curl -fsSL -o haloy https://github.com/haloydev/haloy/releases/download/v0.1.0-beta.73/haloy-linux-amd64
+          echo "6f8a8e213f019725e858293ab4be96078c46109eb42b3d4d1185265dab51e9  haloy" | sha256sum -c -
+          sudo install -m 755 haloy /usr/local/bin/haloy
+          docker build -f infra/db/Dockerfile -t kharoborathus-db .
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        if: inputs.rehearse
+        with:
+          go-version-file: go.mod
+      - name: Build migration rehearsal binary
+        if: inputs.rehearse
+        run: |
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/rehearsal" ./cmd
+          echo "REHEARSAL_BINARY=$RUNNER_TEMP/rehearsal" >> "$GITHUB_ENV"
+      - name: Dump, restore and encrypt
+        env:
+          HALOY_API_TOKEN: ${{ secrets.HALOY_API_TOKEN }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          BACKUP_RECIPIENT: age1jmly5a93t2qkv7atpsa6yvylleprgejerpy6dsv96dymuhaerc6qc3zdv3
+        run: |
+          export PGUSER=kharoborathus PGDATABASE=kharoborathus PGPASSWORD="$POSTGRES_PASSWORD"
+          infra/haloy.sh tunnel db &
+          tunnel=$!
+          trap 'kill "$tunnel" || true' EXIT
+          for i in {1..30}; do
+            kill -0 "$tunnel"
+            if (: </dev/tcp/127.0.0.1/5432) 2>/dev/null; then break; fi
+            sleep 1
+          done
+          infra/backup.sh "$RUNNER_TEMP/production.dump.age"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: database-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production.dump.age
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Check database volume
+        env:
+          HALOY_API_TOKEN: ${{ secrets.HALOY_API_TOKEN }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          POSTGRES_USER: kharoborathus
+          POSTGRES_DB: kharoborathus
+        run: |
+          haloy exec -c infra/haloy.yaml -t db -- df -Pk /var/lib/postgresql | tee "$RUNNER_TEMP/volume"
+          used=$(grep -oE '[0-9]+%' "$RUNNER_TEMP/volume" | tail -1 | tr -d '%')
+          if (( used >= 80 )); then echo "::error::Database volume ${used}% full"; exit 1; fi

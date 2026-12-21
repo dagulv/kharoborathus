@@ -38,7 +38,7 @@ func (s *Service) Extract(ctx context.Context, l *slog.Logger, p domain.RawPost)
 
 	if p.Content == "" {
 		l.Debug("no content", "source", p.SourceID, "url", p.URL)
-		return p, s.stop(ctx, p, domain.StatusMissing, domain.StepExtract, "no content found", input, nil)
+		return s.stop(ctx, p, domain.StatusMissing, domain.StepExtract, "no content found", input, nil)
 	}
 
 	s.step(ctx, p.ID, domain.StepExtract, domain.OutcomePassed, "", input, map[string]any{
@@ -95,16 +95,14 @@ func (s *Service) extract(ctx context.Context, l, calls *slog.Logger, d domain.D
 }
 
 // A post that fails to convert keeps its html rather than being dropped.
-func SetMarkdown(_ context.Context, l *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
+func setMarkdown(l *slog.Logger, p *domain.RawPost) {
 	md, err := htmltomarkdown.ConvertString(p.Content, converter.WithDomain(p.URL))
 	if err != nil {
 		l.Error("convert to markdown", "source", p.SourceID, "url", p.URL, "err", err)
-		return p, nil
+		return
 	}
 
 	p.Content = md
-
-	return p, nil
 }
 
 func plainLen(html string) int {

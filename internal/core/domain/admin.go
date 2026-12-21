@@ -9,6 +9,23 @@ import (
 var ErrSourceExists = errors.New("source exists")
 
 type Stats struct {
+	PostsUTC       int              `json:"postsUTC"`
+	NewArticles    int              `json:"newArticles"`
+	Fetched        int              `json:"fetched"`
+	Extracted      int              `json:"extracted"`
+	Accepted       int              `json:"accepted"`
+	Paused         bool             `json:"paused"`
+	Bytes          int64            `json:"bytes"`
+	PreviousBytes  *int64           `json:"previousBytes"`
+	PostsHour      int              `json:"postsHour"`
+	DiscoveryQueue int              `json:"discoveryQueue"`
+	Backfills      int              `json:"backfills"`
+	BackfillErrors int              `json:"backfillErrors"`
+	Failed         int              `json:"failed"`
+	Queues         map[string]Queue `json:"queues"`
+	Providers      []Provider       `json:"providers"`
+	Rates          []SourceRate     `json:"rates"`
+
 	Sources        int            `json:"sources"`
 	EnabledSources int            `json:"enabledSources"`
 	FlaggedSources int            `json:"flaggedSources"`
@@ -45,7 +62,7 @@ type AdminPostFilter struct {
 }
 
 // AdminPostStatuses are the values AdminPostFilter.Status takes.
-var AdminPostStatuses = []string{"published", StatusAccepted, StatusPending, StatusRejected, StatusDuplicate, StatusMissing, StatusFailed}
+var AdminPostStatuses = []string{StatusPublished, StatusExtracted, StatusAccepted, StatusPending, StatusRejected, StatusDuplicate, StatusMissing, StatusFailed}
 
 // A raw post with the post it became, if any.
 type AdminPost struct {
@@ -60,7 +77,11 @@ type AdminPost struct {
 	Tags         []string   `json:"tags"`
 	Authors      []string   `json:"authors"`
 	PostedAt     *time.Time `json:"postedAt"`
-	Status       string     `json:"status"` // published when a post with the same url exists, unless a resync is running
+	Status       string     `json:"status"` // processing status for the current revision
+	Revision     int64      `json:"revision"`
+	RetryCount   int        `json:"retryCount"`
+	LastError    string     `json:"lastError,omitempty"`
+	DuplicateOf  *string    `json:"duplicateOf,omitempty"`
 	CreatedAt    time.Time  `json:"createdAt"`
 	Content      string     `json:"content,omitempty"`
 	SourceURL    string     `json:"sourceUrl,omitempty"`
@@ -172,4 +193,27 @@ type EntityPatch struct {
 	Focus   *bool   `json:"focus"`
 	Kind    *string `json:"kind"`
 	Name    *string `json:"name"`
+}
+
+type Provider struct {
+	Name            string `json:"name"`
+	Limit           int    `json:"limit"`
+	BudgetMicros    int    `json:"budgetMicros"`
+	Used            int    `json:"used"`
+	EstimatedMicros int64  `json:"estimatedMicros"`
+	Errors          int    `json:"errors"`
+}
+
+type Queue struct {
+	Count    int   `json:"count"`
+	Retrying int   `json:"retrying"`
+	Age      int64 `json:"age"`
+}
+
+type SourceRate struct {
+	URL        string `json:"url"`
+	Total      int    `json:"total"`
+	Accepted   int    `json:"accepted"`
+	Duplicates int    `json:"duplicates"`
+	Failed     int    `json:"failed"`
 }

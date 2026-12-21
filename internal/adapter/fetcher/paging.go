@@ -3,6 +3,7 @@ package fetcher
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -19,116 +20,107 @@ import (
 // pager gives the url of listing page n, the page after cur. "" ends the run.
 type pager func(ctx context.Context, l *slog.Logger, d domain.Domain, cur string, body []byte, n int) (string, error)
 
-// history reads a listing's older pages with plain requests, no browser. Each page's article links
-// come from the domain's links rule, so a domain without one has no archive yet.
-func (r page) history(ctx context.Context, l *slog.Logger, rawURL string) (<-chan pageDocument, error) {
-	wp, ok, err := wordpressArchive(ctx, logs.Client(r.client, l, "wordpress"), r.pacer, l, rawURL)
-	if err != nil {
-		return nil, err
+func (r page) Backfill(ctx context.Context, l *slog.Logger, rawURL string, a port.Archive) error {
+	if a.NextURL == "" {
+		ok, err := wordpressArchive(ctx, logs.Client(r.client, l, "wordpress"), r.pacer, l, rawURL, a, func(docs []rssDocument, next int) error {
+			posts := make([]domain.RawPost, 0, len(docs))
+			for _, doc := range docs {
+				posts = append(posts, domain.RawPost{URL: doc.URL, Lang: doc.Lang})
+			}
+			return a.Save(posts, next, "")
+		})
+		if ok || err != nil {
+			return err
+		}
+		if a.Page > 1 {
+			return fmt.Errorf("wordpress archive unavailable")
+		}
 	}
-
-	if ok {
-		return wordpressLinks(ctx, wp), nil
-	}
-
 	client := logs.Client(r.client, l, "page")
 
 	if err := r.pacer.Wait(ctx, rawURL); err != nil {
-		return nil, err
+		return err
 	}
 
 	first, cur, err := FetchPage(ctx, client, rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("err fetch listing: %w", err)
+		return fmt.Errorf("err fetch listing: %w", err)
 	}
 
 	d, err := r.domains.GetOrCreateDomain(ctx, rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("err get domain: %w", err)
+		return fmt.Errorf("err get domain: %w", err)
 	}
 
 	links, err := r.linker.Links(ctx, l, d, cur, first)
 	if err != nil {
-		return nil, fmt.Errorf("err links: %w", err)
+		return fmt.Errorf("err links: %w", err)
 	}
 
 	if len(links) == 0 {
-		return nil, fmt.Errorf("%w: no links on %s", port.ErrNoArchive, rawURL)
+		return fmt.Errorf("%w: no links on %s", port.ErrNoArchive, rawURL)
 	}
 
 	next, more, err := r.pick(ctx, l, d, client, cur, first, links)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	if more == nil {
-		return nil, fmt.Errorf("%w: no next page on %s", port.ErrNoArchive, rawURL)
+		return fmt.Errorf("%w: no next page on %s", port.ErrNoArchive, rawURL)
 	}
 
 	lang := htmlLang(first)
-	out := make(chan pageDocument)
-
-	go func() {
-		defer close(out)
-
-		seen := make(map[string]bool)
-		visited := map[string]bool{cur: true}
-		body := first
-
-		send := func(links []string) (sent int, ok bool) {
-			for _, link := range links {
-				if seen[link] {
-					continue
-				}
-
+	visited := map[string]bool{cur: true}
+	seen := map[string]bool{}
+	save := func(links []string, n int, next string) (bool, error) {
+		var posts []domain.RawPost
+		for _, link := range links {
+			if !seen[link] {
+				posts = append(posts, domain.RawPost{URL: link, Lang: lang})
 				seen[link] = true
-				sent++
-
-				select {
-				case out <- pageDocument{URL: link, Lang: lang}:
-				case <-ctx.Done():
-					return sent, false
-				}
-			}
-
-			return sent, true
-		}
-
-		if _, ok := send(links); !ok {
-			return
-		}
-
-		for n := 2; next != "" && !visited[next]; n++ {
-			visited[next] = true
-			cur = next
-
-			if err := r.pacer.Wait(ctx, cur); err != nil {
-				return
-			}
-
-			if body, _, err = FetchPage(ctx, client, cur); err != nil {
-				l.Info("backfill stopped", "url", cur, "err", err)
-				return
-			}
-
-			links, err := r.linker.Links(ctx, l, d, cur, body)
-			if err != nil {
-				l.Error("links", "url", cur, "err", err)
-				return
-			}
-
-			if sent, ok := send(links); !ok || sent == 0 {
-				return
-			}
-
-			if next, err = more(ctx, l, d, cur, body, n+1); err != nil {
-				l.Error("next page", "url", cur, "err", err)
-				return
 			}
 		}
-	}()
-
-	return out, nil
+		if len(posts) == 0 {
+			return false, nil
+		}
+		if next == "" || visited[next] {
+			n = 0
+		}
+		return n != 0, a.Save(posts, n, next)
+	}
+	// Re-probe the listing to recover its pagination strategy, then jump to the checkpoint.
+	if a.NextURL != "" {
+		next = a.NextURL
+	} else if more, err := save(links, 2, next); err != nil || !more {
+		return err
+	}
+	for n := max(2, a.Page); next != "" && !visited[next]; n++ {
+		visited[next] = true
+		cur = next
+		if err = r.pacer.Wait(ctx, cur); err != nil {
+			return err
+		}
+		body, _, err := FetchPage(ctx, client, cur)
+		if errors.Is(err, errPageGone) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		links, err = r.linker.Links(ctx, l, d, cur, body)
+		if err != nil {
+			return err
+		}
+		next, err = more(ctx, l, d, cur, body, n+1)
+		if err != nil {
+			return err
+		}
+		if proceed, err := save(links, n+1, next); err != nil || !proceed {
+			return err
+		}
+	}
+	return nil
 }
 
 // pick tries rel next, url patterns and the pagination rule in order, and keeps the first that finds page 2.
@@ -244,25 +236,6 @@ func (r page) patterns(client *http.Client, first string, links []string) pager 
 
 func (r page) ruled(ctx context.Context, l *slog.Logger, d domain.Domain, cur string, body []byte, n int) (string, error) {
 	return r.linker.Next(ctx, l, d, cur, body, n)
-}
-
-// A WordPress page source keeps only each post's link and language, and fetches the post like any listing link.
-func wordpressLinks(ctx context.Context, docs <-chan rssDocument) <-chan pageDocument {
-	out := make(chan pageDocument)
-
-	go func() {
-		defer close(out)
-
-		for doc := range docs {
-			select {
-			case out <- pageDocument{URL: doc.URL, Lang: doc.Lang}:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	return out
 }
 
 func htmlLang(page []byte) string {

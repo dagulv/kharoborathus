@@ -57,15 +57,6 @@ func (r page) Fetch(ctx context.Context, l *slog.Logger, rawURL string) (<-chan 
 	return r.posts(ctx, links), nil
 }
 
-func (r page) Backfill(ctx context.Context, l *slog.Logger, rawURL string) (<-chan domain.RawPost, error) {
-	links, err := r.history(ctx, l, rawURL)
-	if err != nil {
-		return nil, err
-	}
-
-	return r.posts(ctx, links), nil
-}
-
 // The pipeline claims and fetches each article.
 func (r page) posts(ctx context.Context, links <-chan pageDocument) <-chan domain.RawPost {
 	out := make(chan domain.RawPost)

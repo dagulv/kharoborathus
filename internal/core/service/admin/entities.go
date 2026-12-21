@@ -94,8 +94,7 @@ func getEntity(s *postgres.EntityStore, l *slog.Logger) http.HandlerFunc {
 	}
 }
 
-// searchIDs gets the depth query that turning focus on creates, once it is committed.
-func patchEntity(s *postgres.EntityStore, searchIDs chan<- string, l *slog.Logger) http.HandlerFunc {
+func patchEntity(s *postgres.EntityStore, l *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := r.PathValue("key")
 		if !validEntityKey(key) {
@@ -109,7 +108,7 @@ func patchEntity(s *postgres.EntityStore, searchIDs chan<- string, l *slog.Logge
 			return
 		}
 
-		id, err := s.PatchEntity(r.Context(), key, in)
+		_, err := s.PatchEntity(r.Context(), key, in)
 		if errors.Is(err, domain.ErrUnknownKind) || errors.Is(err, domain.ErrEntityName) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -123,10 +122,6 @@ func patchEntity(s *postgres.EntityStore, searchIDs chan<- string, l *slog.Logge
 		if err != nil {
 			serverError(w, l, "patch entity", err)
 			return
-		}
-
-		if id != "" {
-			discovery.Enqueue(searchIDs, l, id)
 		}
 
 		w.WriteHeader(http.StatusNoContent)

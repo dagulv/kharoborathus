@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/core/port"
+	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 )
 
 type fakeClassifier struct {
@@ -224,5 +226,53 @@ func TestJevTagsStaleCategory(t *testing.T) {
 	got, err := jevTags(context.Background(), c, slog.New(slog.DiscardHandler), "sv", "t", "a", twoStageCategories[:1], tags)
 	if err != nil || !slices.Equal(got, []string{"ghost"}) {
 		t.Errorf("got %v, %v", got, err)
+	}
+}
+
+func TestClassifierQuestionBudget(t *testing.T) {
+	db := dbtest.Seeded(t)
+	ts := postgres.NewTagStore(db)
+	cs := postgres.NewCategoryStore(db)
+	ctx := context.Background()
+	tags, err := ts.ClassifiableTags(ctx, "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cats, err := cs.EnabledCategories(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		tags      []domain.Tag
+		scope     []string
+		wantCalls int
+	}{
+		{"no tags", nil, nil, 0},
+		{"uncategorized", []domain.Tag{{Key: "misc"}}, nil, 1},
+		{"no matches", tags, nil, 1},
+		{"automotive", tags, []string{"automotive"}, 2},
+		{"all categories", tags, nil, 4},
+	} {
+		c := &fakeClassifier{scores: map[string]float64{}}
+		for _, key := range tc.scope {
+			c.scores[key] = 1
+		}
+		if tc.name == "all categories" {
+			for _, cat := range cats {
+				c.scores[cat.Key] = 1
+			}
+		}
+		if _, err := jevTags(ctx, c, slog.Default(), "en", "Title", article, cats, tc.tags); err != nil {
+			t.Fatal(err)
+		}
+		total := 0
+		for _, req := range c.requests {
+			total += len(req)
+		}
+		t.Logf("%s: %d calls, %d questions", tc.name, len(c.requests), total)
+		if len(c.requests) != tc.wantCalls {
+			t.Errorf("%s: expected %d", tc.name, tc.wantCalls)
+		}
 	}
 }

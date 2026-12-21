@@ -10,6 +10,8 @@ import (
 
 // Shared by raw_posts and discovery_posts.
 const (
+	StatusPublished = "published"
+	StatusExtracted = "extracted"
 	StatusPending   = "pending"
 	StatusAccepted  = "accepted"
 	StatusRejected  = "rejected"
@@ -19,6 +21,10 @@ const (
 )
 
 type RawPost struct {
+	Revision int64 `json:"-"`
+
+	ClaimID int64 `json:"-"`
+
 	ID         string     `json:"id"`
 	SourceID   string     `json:"sourceId"`
 	URL        string     `json:"url"`
@@ -26,8 +32,8 @@ type RawPost struct {
 	DomainID   string     `json:"domainId"`
 	RawContent string     `json:"rawContent"` // Different types depending on type of source, e.g. HTML etc.
 	Content    string     `json:"content"`
-	Simhash    *int64     `json:"-"`      // NULL when the content has no words
-	Status     string     `json:"status"` // pending | accepted | rejected | duplicate | failed | missing
+	Simhash    *int64     `json:"-"` // NULL when the content has no words
+	Status     string     `json:"status"`
 	RetryCount int        `json:"retryCount"`
 	CreatedAt  time.Time  `json:"createdAt"`
 	FetchedAt  *time.Time `json:"fetchedAt"` // First time content arrived, NULL until then
@@ -38,14 +44,8 @@ type RawPost struct {
 	DiscoveryPostID string `json:"discoveryPostId"`
 	// The url after redirects, set by the fetch step and never stored.
 	FinalURL string `json:"-"`
-	// Passes the date window and quality check, for an admin resync of a rejected post. Never stored.
+	// Passes the date window and quality check, for an admin resync of a rejected post. Stored for this revision only.
 	Override bool `json:"-"`
-}
-
-// An admin's request to run a raw post through step 1 again.
-type Resync struct {
-	RawPostID string
-	Override  bool
 }
 
 type PostSource struct {

@@ -32,7 +32,9 @@ const rawPostColumns = `
 	retry_count,
 	created_at,
 	discovery_post_id,
-	fetched_at`
+	fetched_at,
+	revision,
+	claim_id, manual_override`
 
 // The content column, which carries what the fetch and extraction found until the post is created.
 type rawContent struct {
@@ -52,40 +54,39 @@ func NewRawPostStore(db *database.Database) RawPostStore {
 	}
 }
 
-// An empty SourceID or DiscoveryPostID is stored as NULL.
-type Claim struct {
-	URL             string
-	Lang            string
-	SourceID        string
-	DiscoveryPostID string
+// Enqueue once. Only workers recover abandoned pending rows.
+func (s *RawPostStore) EnqueueRawPost(ctx context.Context, c domain.RawPost) (domain.RawPost, bool, error) {
+	return enqueue(ctx, s.db, c)
 }
 
-// ClaimRawPost stores the url as pending before it is fetched, so every step can log against its id.
-// A url already stored is claimed again only when it stopped before it had content, as a link
-// with no row always was, or when the same discovered link retries after an error.
-// claimed is false when another sync owns the url or it is done.
-func (s *RawPostStore) ClaimRawPost(ctx context.Context, c Claim) (p domain.RawPost, claimed bool, err error) {
+func enqueue(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, c domain.RawPost) (p domain.RawPost, claimed bool, err error) {
+	var feed *rawContent
+	if c.Title != "" || c.Content != "" || len(c.Authors) > 0 || c.PostedAt != nil {
+		feed = &rawContent{Title: c.Title, Content: c.Content, Authors: c.Authors, PostedAt: c.PostedAt}
+	}
 	baseURL, err := domain.BaseURL(c.URL)
 	if err != nil {
 		return p, false, fmt.Errorf("err claim raw post %s: %w", c.URL, err)
 	}
 
-	p, err = scanRawPost(s.db.QueryRow(ctx, `
+	p, err = scanRawPost(q.QueryRow(ctx, `
 		WITH d AS (
 			INSERT INTO domains (base_url) VALUES ($1)
 			ON CONFLICT (base_url) DO UPDATE SET base_url = EXCLUDED.base_url
 			RETURNING id
 		)
-		INSERT INTO raw_posts (source_id, discovery_post_id, url, lang, domain_id)
-		SELECT NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4, $5, d.id FROM d
-		ON CONFLICT (url) DO UPDATE SET status = 'pending', created_at = now()
-		WHERE raw_posts.content IS NULL AND (
-			raw_posts.status IN ('failed', 'missing')
-			OR (raw_posts.status = 'pending' AND raw_posts.created_at < now() - interval '5 minutes')
-			OR (raw_posts.status = 'pending' AND raw_posts.discovery_post_id = EXCLUDED.discovery_post_id)
-		)
+		INSERT INTO raw_posts (source_id, discovery_post_id, url, lang, domain_id, content)
+		SELECT NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4, $5, d.id, $6 FROM d
+		ON CONFLICT (url) DO UPDATE
+		SET status = 'pending', revision_at = now(), revision = raw_posts.revision + 1,
+			retry_count = 0, last_error = NULL, next_attempt_at = now(), duplicate_of = NULL,
+			content = EXCLUDED.content, manual_override = false, source_id = EXCLUDED.source_id,
+			discovery_post_id = EXCLUDED.discovery_post_id, lang = EXCLUDED.lang, domain_id = EXCLUDED.domain_id
+		WHERE raw_posts.content IS NULL AND raw_posts.status IN ('failed', 'missing')
 		RETURNING `+rawPostColumns,
-		baseURL, c.SourceID, c.DiscoveryPostID, c.URL, c.Lang,
+		baseURL, c.SourceID, c.DiscoveryPostID, c.URL, c.Lang, feed,
 	), domain.RawPost{})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, false, nil
@@ -98,8 +99,7 @@ func (s *RawPostStore) ClaimRawPost(ctx context.Context, c Claim) (p domain.RawP
 	return p, true, nil
 }
 
-// An empty SourceID keeps the stored one. created_at moves to now, since the duplicate check and
-// the catch-up jobs count a post's age from when its content arrived.
+// SaveContent makes the extracted article immediately eligible for evaluation.
 func (s *RawPostStore) SaveContent(ctx context.Context, p domain.RawPost) (domain.RawPost, error) {
 	content, err := json.Marshal(rawContent{Content: p.Content, Title: p.Title, Authors: p.Authors, PostedAt: p.PostedAt})
 	if err != nil {
@@ -108,10 +108,11 @@ func (s *RawPostStore) SaveContent(ctx context.Context, p domain.RawPost) (domai
 
 	if err := s.db.QueryRow(ctx, `
 		UPDATE raw_posts
-		SET source_id = coalesce(NULLIF($2, '')::uuid, source_id), domain_id = $3, lang = $4, raw_content = $5, content = $6, simhash = $7, created_at = now(), fetched_at = COALESCE(fetched_at, now())
-		WHERE id = $1
-		RETURNING created_at, fetched_at
-		`, p.ID, p.SourceID, p.DomainID, p.Lang, p.RawContent, content, p.Simhash).Scan(&p.CreatedAt, &p.FetchedAt); err != nil {
+		SET source_id = coalesce(NULLIF($2, '')::uuid, source_id), domain_id = $3, lang = $4, raw_content = $5, content = $6, simhash = $7,
+			status = 'extracted', revision_at = now(), next_attempt_at = now(), retry_count = 0, last_error = NULL, fetched_at = COALESCE(fetched_at, now())
+		WHERE id = $1 AND revision = $8 AND claim_id = $9 AND status = 'pending'
+		RETURNING status, fetched_at
+		`, p.ID, p.SourceID, p.DomainID, p.Lang, p.RawContent, content, p.Simhash, p.Revision, p.ClaimID).Scan(&p.Status, &p.FetchedAt); err != nil {
 		return p, fmt.Errorf("err save raw post content %s: %w", p.URL, err)
 	}
 
@@ -119,8 +120,8 @@ func (s *RawPostStore) SaveContent(ctx context.Context, p domain.RawPost) (domai
 }
 
 // MoveURL gives a raw post the url it redirected to. moved is false when another raw post has it.
-func (s *RawPostStore) MoveURL(ctx context.Context, id, url string) (moved bool, err error) {
-	_, err = s.db.Exec(ctx, `UPDATE raw_posts SET url = $2 WHERE id = $1`, id, url)
+func (s *RawPostStore) MoveURL(ctx context.Context, p domain.RawPost, url string) (moved bool, err error) {
+	tag, err := s.db.Exec(ctx, `UPDATE raw_posts SET url = $2 WHERE id = $1 AND revision = $3 AND claim_id = $4 AND status = 'pending'`, p.ID, url, p.Revision, p.ClaimID)
 
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
@@ -128,28 +129,20 @@ func (s *RawPostStore) MoveURL(ctx context.Context, id, url string) (moved bool,
 	}
 
 	if err != nil {
-		return false, fmt.Errorf("err move raw post %s: %w", id, err)
+		return false, fmt.Errorf("err move raw post %s: %w", p.ID, err)
 	}
 
-	return true, nil
+	return tag.RowsAffected() == 1, nil
 }
 
-// Reclaim puts a raw post back to pending for a resync, as a fresh claim with no content. The
-// returned post keeps its old content, which the resync falls back to when the page fails to fetch.
-// claimed is false when the post is unknown or still in the pipeline.
-func (s *RawPostStore) Reclaim(ctx context.Context, id string) (p domain.RawPost, claimed bool, err error) {
+// Reclaim retains feed metadata for the next fetch, never the old article body.
+func (s *RawPostStore) Reclaim(ctx context.Context, id string, override bool) (p domain.RawPost, claimed bool, err error) {
 	p, err = scanRawPost(s.db.QueryRow(ctx, `
-		WITH old AS (
-			SELECT `+rawPostColumns+` FROM raw_posts
-			WHERE id = $1 AND (status <> 'pending' OR created_at < now() - interval '5 minutes')
-			FOR UPDATE
-		), reset AS (
-			UPDATE raw_posts r
-			SET status = 'pending', raw_content = NULL, content = NULL, simhash = NULL, retry_count = 0, created_at = now()
-			FROM old WHERE r.id = old.id
-		)
-		SELECT `+rawPostColumns+` FROM old
-		`, id), domain.RawPost{})
+		UPDATE raw_posts SET status = 'pending', raw_content = NULL, content = content - 'content', simhash = NULL,
+			retry_count = 0, revision_at = now(), revision = revision + 1, last_error = NULL, duplicate_of = NULL,
+			next_attempt_at = now(), manual_override = $2
+		WHERE id = $1 AND status <> 'pending' AND (NOT $2 OR status = 'rejected')
+		RETURNING `+rawPostColumns, id, override), domain.RawPost{})
 	if errors.Is(err, pgx.ErrNoRows) || isInvalidText(err) {
 		return p, false, nil
 	}
@@ -158,99 +151,7 @@ func (s *RawPostStore) Reclaim(ctx context.Context, id string) (p domain.RawPost
 		return p, false, fmt.Errorf("err reclaim raw post %s: %w", id, err)
 	}
 
-	p.Status = domain.StatusPending
-
 	return p, true, nil
-}
-
-// Only earlier rows count, so of two near-identical posts exactly one is the duplicate.
-func (s *RawPostStore) HasDuplicate(ctx context.Context, p domain.RawPost) (exists bool, err error) {
-	if p.Simhash == nil {
-		return false, nil
-	}
-
-	if err = s.db.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM raw_posts
-			WHERE (created_at, id) < ($1, $2)
-				AND created_at > $1 - make_interval(days => $4)
-				AND bit_count((simhash # $3::bigint)::bit(64)) <= $5
-		)
-		`, p.CreatedAt, p.ID, *p.Simhash, duplicateWindowDays, maxDuplicateDistance).Scan(&exists); err != nil {
-		return false, fmt.Errorf("err check duplicate %s: %w", p.URL, err)
-	}
-
-	return exists, nil
-}
-
-func (s *RawPostStore) SetStatus(ctx context.Context, id, status string) error {
-	if _, err := s.db.Exec(ctx, `UPDATE raw_posts SET status = $2 WHERE id = $1`, id, status); err != nil {
-		return fmt.Errorf("err set raw post status: %w", err)
-	}
-
-	return nil
-}
-
-func (s *RawPostStore) GetRawPost(ctx context.Context, id string) (domain.RawPost, error) {
-	p, err := scanRawPost(s.db.QueryRow(ctx, `SELECT `+rawPostColumns+` FROM raw_posts WHERE id = $1`, id), domain.RawPost{})
-	if err != nil {
-		return p, fmt.Errorf("err get raw post %s: %w", id, err)
-	}
-
-	return p, nil
-}
-
-// The age gap keeps the job off posts the live pipeline is handling.
-func (s *RawPostStore) ListPending(ctx context.Context, limit int, minAge time.Duration) ([]domain.RawPost, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT `+rawPostColumns+` FROM raw_posts
-		WHERE status = 'pending' AND content IS NOT NULL AND created_at < now() - $2::interval
-		ORDER BY created_at
-		LIMIT $1
-		`, limit, minAge)
-	if err != nil {
-		return nil, fmt.Errorf("err query pending raw posts: %w", err)
-	}
-
-	posts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.RawPost, error) {
-		return scanRawPost(row, domain.RawPost{})
-	})
-	if err != nil {
-		return nil, fmt.Errorf("err scan pending raw posts: %w", err)
-	}
-
-	return posts, nil
-}
-
-// Posts that keep failing go behind the rest, and the age gap keeps the job off posts the live path is handling.
-func (s *RawPostStore) ListUnenriched(ctx context.Context, limit int, minAge time.Duration, maxRetries int) ([]string, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT r.id FROM raw_posts r
-		WHERE (r.status = 'accepted' OR (r.status = 'failed' AND r.retry_count < $3))
-			AND r.content IS NOT NULL
-			AND r.created_at < now() - $2::interval
-			AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.url = r.url AND p.updated_at >= r.created_at)
-		ORDER BY r.retry_count, r.created_at
-		LIMIT $1
-		`, limit, minAge, maxRetries)
-	if err != nil {
-		return nil, fmt.Errorf("err query unenriched raw posts: %w", err)
-	}
-
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("err scan unenriched raw posts: %w", err)
-	}
-
-	return ids, nil
-}
-
-func (s *RawPostStore) FailEnrich(ctx context.Context, id string) error {
-	if _, err := s.db.Exec(ctx, `UPDATE raw_posts SET status = 'failed', retry_count = retry_count + 1 WHERE id = $1`, id); err != nil {
-		return fmt.Errorf("err fail enrich: %w", err)
-	}
-
-	return nil
 }
 
 func scanRawPost(row pgx.Row, p domain.RawPost) (domain.RawPost, error) {
@@ -270,7 +171,7 @@ func scanRawPost(row pgx.Row, p domain.RawPost) (domain.RawPost, error) {
 		&p.RetryCount,
 		&p.CreatedAt,
 		&discoveryPostID,
-		&p.FetchedAt,
+		&p.FetchedAt, &p.Revision, &p.ClaimID, &p.Override,
 	); err != nil {
 		return p, err
 	}
@@ -284,6 +185,15 @@ func scanRawPost(row pgx.Row, p domain.RawPost) (domain.RawPost, error) {
 	}
 
 	p.Content, p.Title, p.Authors, p.PostedAt = content.Content, content.Title, content.Authors, content.PostedAt
+
+	return p, nil
+}
+
+func (s *RawPostStore) GetRawPost(ctx context.Context, id string) (domain.RawPost, error) {
+	p, err := scanRawPost(s.db.QueryRow(ctx, `SELECT `+rawPostColumns+` FROM raw_posts WHERE id = $1`, id), domain.RawPost{})
+	if err != nil {
+		return p, fmt.Errorf("err get raw post %s: %w", id, err)
+	}
 
 	return p, nil
 }

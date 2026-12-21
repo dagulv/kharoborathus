@@ -13,15 +13,15 @@ import (
 )
 
 const (
-	SyncQueue     = 16
-	BackfillQueue = 16
-	RuledQueue    = 16
+	SyncQueue = 16
+
+	RuledQueue = 16
 )
 
 // The admin group. main guards /admin/ with the session middleware.
-func Routes(mux *http.ServeMux, s *postgres.SourceStore, syncs, backfills chan<- domain.Source, prober port.Prober, l *slog.Logger) {
+func Routes(mux *http.ServeMux, s *postgres.SourceStore, syncs chan<- domain.Source, prober port.Prober, l *slog.Logger) {
 	mux.HandleFunc("POST /admin/sources/{id}/sync", queueSource(s, syncs, "sync", l))
-	mux.HandleFunc("POST /admin/sources/{id}/backfill", queueSource(s, backfills, "backfill", l))
+	mux.HandleFunc("POST /admin/sources/{id}/backfill", queueSource(s, nil, "backfill", l))
 	mux.HandleFunc("GET /admin/listing", listingRoute(prober, l))
 }
 
@@ -67,6 +67,15 @@ func queueSource(s *postgres.SourceStore, queue chan<- domain.Source, name strin
 			return
 		}
 
+		if name == "backfill" {
+			if err := s.QueueBackfill(r.Context(), source.ID); err != nil {
+				l.Error("queue backfill", "err", err)
+				http.Error(w, "queue backfill", 500)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		select {
 		case queue <- source:
 			w.WriteHeader(http.StatusAccepted)

@@ -1,6 +1,30 @@
 // Mirror the Go admin routes' JSON. Dates are ISO strings.
 
 export type Stats = {
+	postsUTC: number;
+	newArticles: number;
+	fetched: number;
+	extracted: number;
+	accepted: number;
+	paused: boolean;
+	bytes: number;
+	previousBytes: number | null;
+	postsHour: number;
+	discoveryQueue: number;
+	backfills: number;
+	backfillErrors: number;
+	failed: number;
+	queues: Record<string, { count: number; retrying: number; age: number }>;
+	providers: {
+		name: string;
+		limit: number;
+		used: number;
+		budgetMicros: number;
+		estimatedMicros: number;
+		errors: number;
+	}[];
+	rates:
+		{ url: string; total: number; accepted: number; duplicates: number; failed: number }[] | null;
 	sources: number;
 	enabledSources: number;
 	flaggedSources: number;
@@ -44,6 +68,7 @@ export type SourceCheck = {
 export const POST_STATUSES = [
 	'published',
 	'accepted',
+	'extracted',
 	'pending',
 	'rejected',
 	'duplicate',
@@ -67,6 +92,10 @@ export type PostSummary = {
 	authors: string[];
 	postedAt: string | null;
 	status: PostStatus;
+	revision: number;
+	retryCount: number;
+	lastError?: string;
+	duplicateOf?: string;
 	createdAt: string;
 };
 

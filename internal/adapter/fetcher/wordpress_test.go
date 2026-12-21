@@ -124,14 +124,10 @@ func TestRSSBackfillWordPress(t *testing.T) {
 
 	start := time.Now()
 
-	docs, ok, err := r.wordpress(context.Background(), l, srv.URL+"/feed")
-	if err != nil || !ok {
-		t.Fatalf("ok %v, err %v", ok, err)
-	}
-
 	var got []rssDocument
-	for doc := range docs {
-		got = append(got, doc)
+	ok, err := wordpressArchive(context.Background(), r.client, r.pacer, l, srv.URL+"/feed", port.Archive{}, func(docs []rssDocument, _ int) error { got = append(got, docs...); return nil })
+	if err != nil || !ok {
+		t.Fatal(err)
 	}
 
 	if len(got) != 3 || got[2].URL != "https://x.example/c" {
@@ -165,7 +161,7 @@ func TestRSSBackfillNone(t *testing.T) {
 
 	r := rss{client: srv.Client(), pacer: pace.New(time.Millisecond)}
 
-	if _, err := r.Backfill(context.Background(), l, srv.URL+"/plain"); !errors.Is(err, port.ErrNoArchive) {
+	if err := r.Backfill(context.Background(), l, srv.URL+"/plain", port.Archive{}); !errors.Is(err, port.ErrNoArchive) {
 		t.Errorf("err %v, want ErrNoArchive", err)
 	}
 }
@@ -177,7 +173,7 @@ func TestRSSBackfillCategoryFeed(t *testing.T) {
 	r := rss{client: srv.Client(), pacer: pace.New(time.Millisecond)}
 
 	// The API lists every post on the site, not only the category's.
-	if _, err := r.Backfill(context.Background(), l, srv.URL+"/category/x/feed"); !errors.Is(err, port.ErrNoArchive) {
+	if err := r.Backfill(context.Background(), l, srv.URL+"/category/x/feed", port.Archive{}); !errors.Is(err, port.ErrNoArchive) {
 		t.Errorf("err %v, want ErrNoArchive", err)
 	}
 }

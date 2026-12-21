@@ -8,31 +8,16 @@ import (
 	"testing"
 
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/core/service/source"
 	"github.com/dagulv/kharoborathus/internal/lib/database"
 	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 )
 
-func newMux(t *testing.T) (*http.ServeMux, *database.Database, chan domain.Source) {
-	mux, db, backfills, _ := newMuxResyncs(t)
-	return mux, db, backfills
-}
-
-func newMuxResyncs(t *testing.T) (*http.ServeMux, *database.Database, chan domain.Source, chan domain.Resync) {
-	t.Helper()
-
+func newMux(t *testing.T) (*http.ServeMux, *database.Database) {
 	return newMuxOn(t, dbtest.New(t))
 }
 
-func newMuxOn(t *testing.T, db *database.Database) (*http.ServeMux, *database.Database, chan domain.Source, chan domain.Resync) {
-	t.Helper()
-
-	mux, backfills, resyncs, _ := newMuxQueues(t, db)
-
-	return mux, db, backfills, resyncs
-}
-
-func newMuxQueues(t *testing.T, db *database.Database) (*http.ServeMux, chan domain.Source, chan domain.Resync, chan string) {
+func newMuxOn(t *testing.T, db *database.Database) (*http.ServeMux, *database.Database) {
 	t.Helper()
 
 	stats := postgres.NewStatsStore(db)
@@ -44,14 +29,13 @@ func newMuxQueues(t *testing.T, db *database.Database) (*http.ServeMux, chan dom
 	categories := postgres.NewCategoryStore(db)
 	entities := postgres.NewEntityStore(db)
 
-	backfills := make(chan domain.Source, 4)
-	resyncs := make(chan domain.Resync, 1)
-	searchIDs := make(chan string, 4)
+	raw := postgres.NewRawPostStore(db)
+	svc := source.Service{RawPostStore: &raw, Calls: slog.New(slog.DiscardHandler)}
 
 	mux := http.NewServeMux()
-	Routes(mux, backfills, resyncs, searchIDs, Stores{Stats: &stats, Sources: &sources, Posts: &posts, Tags: &tags, Logs: &logs, Traces: &traces, Categories: &categories, Entities: &entities}, slog.New(slog.DiscardHandler))
+	Routes(mux, svc.Resync, Stores{Stats: &stats, Sources: &sources, Posts: &posts, Tags: &tags, Logs: &logs, Traces: &traces, Categories: &categories, Entities: &entities}, slog.New(slog.DiscardHandler))
 
-	return mux, backfills, resyncs, searchIDs
+	return mux, db
 }
 
 func do(mux http.Handler, method, path, body string) *httptest.ResponseRecorder {

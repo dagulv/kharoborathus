@@ -87,7 +87,7 @@ func testItem() SearchItem {
 
 func runSearch(ctx context.Context, s *fakeStore, se *fakeSearcher, c *fakeClassifier) error {
 	l := slog.New(slog.DiscardHandler)
-	return searchQuery(ctx, s, "q", make(chan string, 10), se, NewResultFilter(c), l, l)
+	return searchQuery(ctx, s, "q", se, NewResultFilter(c), l, l)
 }
 
 func TestSearchSkipsDone(t *testing.T) {
@@ -171,20 +171,6 @@ func TestSearchFiltered(t *testing.T) {
 	}
 }
 
-func TestSearchEnqueuesKept(t *testing.T) {
-	s := &fakeStore{item: testItem()}
-	links := make(chan string, 10)
-	l := slog.New(slog.DiscardHandler)
-
-	if err := searchQuery(context.Background(), s, "q", links, &fakeSearcher{results: searchResults}, NewResultFilter(keepNorthvolt()), l, l); err != nil {
-		t.Fatal(err)
-	}
-
-	if len(links) != 2 {
-		t.Errorf("enqueued %d links", len(links))
-	}
-}
-
 func TestSearchFiltersSaved(t *testing.T) {
 	now := time.Now()
 	s := &fakeStore{item: testItem()}
@@ -198,30 +184,6 @@ func TestSearchFiltersSaved(t *testing.T) {
 
 	if se.calls != 0 || len(s.saved) != 0 || len(s.kept) != 1 || !slices.Equal(s.urls[0], []string{"https://b.example/2"}) {
 		t.Errorf("calls %d, saved %d, kept %v, urls %v", se.calls, len(s.saved), s.kept, s.urls)
-	}
-}
-
-func TestCatchUp(t *testing.T) {
-	s := &fakeStore{item: testItem(), unfinished: []string{"q", "q"}}
-	se := &fakeSearcher{results: searchResults}
-	l := slog.New(slog.DiscardHandler)
-
-	if err := catchUp(context.Background(), s, make(chan string, 10), se, NewResultFilter(&fakeClassifier{}), l, l); err != nil {
-		t.Fatal(err)
-	}
-
-	if s.listed != catchUpBatch || se.calls != 2 || len(s.kept) != 2 {
-		t.Errorf("listed %d, calls %d, kept %d", s.listed, se.calls, len(s.kept))
-	}
-}
-
-func TestCatchUpStopsOnError(t *testing.T) {
-	s := &fakeStore{item: testItem(), unfinished: []string{"q", "q"}}
-	se := &fakeSearcher{err: port.ErrUnavailable}
-	l := slog.New(slog.DiscardHandler)
-
-	if err := catchUp(context.Background(), s, make(chan string, 10), se, NewResultFilter(&fakeClassifier{}), l, l); err == nil || se.calls != 1 {
-		t.Errorf("err %v, calls %d", err, se.calls)
 	}
 }
 
@@ -258,15 +220,6 @@ func TestSearchSavesOnCancel(t *testing.T) {
 
 	if len(s.saved) != 1 || s.savedCtx != nil {
 		t.Errorf("saved %d, ctx err %v", len(s.saved), s.savedCtx)
-	}
-}
-
-func TestEnqueueFull(t *testing.T) {
-	ids := make(chan string, 1)
-	l := slog.New(slog.DiscardHandler)
-
-	if !Enqueue(ids, l, "a") || Enqueue(ids, l, "b") {
-		t.Error("want true then false")
 	}
 }
 
@@ -444,7 +397,7 @@ func TestSearchHeldBackLogged(t *testing.T) {
 		var buf bytes.Buffer
 		l := slog.New(slog.NewTextHandler(&buf, nil))
 
-		if err := searchQuery(context.Background(), s, "q", nil, &fakeSearcher{}, NewResultFilter(&fakeClassifier{}), l, l); err != nil {
+		if err := searchQuery(context.Background(), s, "q", &fakeSearcher{}, NewResultFilter(&fakeClassifier{}), l, l); err != nil {
 			t.Fatal(err)
 		}
 
@@ -490,7 +443,7 @@ func TestSearchDepthBudget(t *testing.T) {
 	s := &fakeStore{item: depthItem(), depthUsed: 50}
 	se := &fakeSearcher{}
 
-	if err := searchQuery(context.Background(), s, "q", nil, se, NewResultFilter(&fakeClassifier{}), l, l); err != nil || se.calls != 0 || s.writes() != 0 {
+	if err := searchQuery(context.Background(), s, "q", se, NewResultFilter(&fakeClassifier{}), l, l); err != nil || se.calls != 0 || s.writes() != 0 {
 		t.Errorf("err %v, calls %d, writes %d", err, se.calls, s.writes())
 	}
 
@@ -528,11 +481,44 @@ func TestSearchSkipsDisabledEntity(t *testing.T) {
 	se := &fakeSearcher{results: searchResults}
 	l := slog.New(slog.DiscardHandler)
 
-	if err := searchQuery(ctx, &s, id, make(chan string, 10), se, NewResultFilter(&fakeClassifier{}), l, l); err != nil || se.calls != 0 {
+	if err := searchQuery(ctx, &s, id, se, NewResultFilter(&fakeClassifier{}), l, l); err != nil || se.calls != 0 {
 		t.Errorf("err %v, calls %d", err, se.calls)
 	}
 
 	if n := count(t, db, `SELECT count(*) FROM discovery_search_queries WHERE id = $1 AND searched_at IS NULL`, id); n != 1 {
 		t.Errorf("disabled query was marked searched")
+	}
+}
+
+func TestSearchWorkerResumesPaidResults(t *testing.T) {
+	db := discoverDB(t)
+	p := seedPost(t, db, seed{Trusted: true, Content: volvoArticle, Lang: "sv"})
+	ids := discover(t, db, p, []domain.LinkedEntity{volvoLinked}, volvoTakeover)
+	ctx := context.Background()
+	s := NewStore(db)
+	se := &fakeSearcher{results: searchResults}
+	l := slog.New(slog.DiscardHandler)
+	work := func() (bool, error) { return s.nextSearch(ctx, se, NewResultFilter(keepNorthvolt()), l, l) }
+	if _, err := db.Exclusive(ctx, "search", func() (bool, error) {
+		ok, err := work()
+		if ok || err != nil {
+			t.Errorf("concurrent budget check %v %v", ok, err)
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.nextSearch(ctx, se, NewResultFilter(&fakeClassifier{err: port.ErrUnavailable}), l, l); !ok || err == nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := work(); ok || err != nil {
+		t.Fatal("retried too soon", ok, err)
+	}
+	exec(t, db, `UPDATE discovery_search_queries SET next_attempt_at=now()`)
+	if ok, err := work(); !ok || err != nil {
+		t.Fatal("retry", ok, err)
+	}
+	if n := count(t, db, `SELECT count(*) FROM discovery_posts WHERE discovery_search_query_id=$1`, ids[0]); n != 2 || se.calls != 1 {
+		t.Fatalf("links %d searches %d", n, se.calls)
 	}
 }

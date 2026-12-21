@@ -58,10 +58,10 @@ func (f *discoveredExtractor) PostedAt(context.Context, *slog.Logger, domain.Dom
 }
 
 type discoveredFixture struct {
-	d        Discovered
-	db       *database.Database
-	ex       *discoveredExtractor
-	enriched chan string
+	d  Discovered
+	db *database.Database
+	ex *discoveredExtractor
+
 	fromPost string
 	rec      capture
 }
@@ -70,14 +70,11 @@ func discoveredSetup(t *testing.T) discoveredFixture {
 	s, base, db := qualityServiceDB(t, &fakeClassifier{score: 0.9})
 	ex := &discoveredExtractor{postedAt: time.Now()}
 	s.Extractor = ex
-	enriched := make(chan string, 10)
-	s.Enriched = enriched
-
 	rec := newCapture()
 	s.Calls = slog.New(rec)
 	s.Pages = plainPages{}
 
-	f := discoveredFixture{db: db, ex: ex, enriched: enriched, rec: rec}
+	f := discoveredFixture{db: db, ex: ex, rec: rec}
 
 	if err := db.QueryRow(context.Background(), `
 		INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content)
@@ -149,7 +146,7 @@ func TestIngestNewDomain(t *testing.T) {
 	srv := pageServer(t)
 	id := f.queue(t, srv.URL+"/a")
 
-	if err := f.d.ingest(context.Background(), slog.New(slog.DiscardHandler), id); err != nil {
+	if _, err := f.next(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -165,17 +162,17 @@ func TestIngestNewDomain(t *testing.T) {
 		t.Errorf("discovered by post %d", n)
 	}
 
-	if len(f.enriched) != 1 {
-		t.Errorf("sent %d ids", len(f.enriched))
+	if _, ok, err := f.d.Service.RawPostStore.ClaimWork(context.Background(), domain.StatusAccepted); err != nil || !ok {
+		t.Fatal("no enrichment work", err)
 	}
 }
 
 func TestIngestMislabeledLang(t *testing.T) {
 	f := discoveredSetup(t)
 	srv := pageServer(t)
-	id := f.queue(t, srv.URL+"/mislabeled")
+	f.queue(t, srv.URL+"/mislabeled")
 
-	if err := f.d.ingest(context.Background(), slog.New(slog.DiscardHandler), id); err != nil {
+	if _, err := f.next(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -190,9 +187,9 @@ func TestIngestRedirect(t *testing.T) {
 	srv := httptest.NewServer(http.RedirectHandler(target.URL+"/final", http.StatusFound))
 	t.Cleanup(srv.Close)
 
-	id := f.queue(t, srv.URL+"/short")
+	f.queue(t, srv.URL+"/short")
 
-	if err := f.d.ingest(context.Background(), slog.New(slog.DiscardHandler), id); err != nil {
+	if _, err := f.next(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -220,7 +217,7 @@ func TestIngestRedirectToBlocked(t *testing.T) {
 
 	id := f.queue(t, srv.URL+"/short")
 
-	if err := f.d.ingest(ctx, slog.New(slog.DiscardHandler), id); err != nil {
+	if _, err := f.next(ctx, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -250,7 +247,7 @@ func TestIngestFinalStatuses(t *testing.T) {
 		srv := pageServer(t)
 		id := f.queue(t, srv.URL+c.path)
 
-		if err := f.d.ingest(context.Background(), slog.New(slog.DiscardHandler), id); err != nil {
+		if _, err := f.next(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -273,7 +270,7 @@ func TestIngestNoDailyCap(t *testing.T) {
 
 	id := f.queue(t, pageServer(t).URL+"/a")
 
-	if err := f.d.ingest(ctx, slog.New(slog.DiscardHandler), id); err != nil {
+	if _, err := f.next(ctx, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -294,7 +291,7 @@ func TestIngestCatchUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := f.d.catchUp(ctx, slog.New(slog.DiscardHandler)); err != nil {
+	if _, err := f.next(ctx, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -378,7 +375,7 @@ func TestIngestSteps(t *testing.T) {
 
 		id := f.queue(t, url)
 
-		if err := f.d.ingest(context.Background(), slog.New(slog.DiscardHandler), id); err != nil {
+		if _, err := f.next(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 
@@ -408,7 +405,7 @@ func TestIngestAlreadyStored(t *testing.T) {
 
 	id := f.queue(t, url)
 
-	if err := f.d.ingest(context.Background(), slog.New(slog.DiscardHandler), id); err != nil {
+	if _, err := f.next(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -435,7 +432,7 @@ func TestIngestRedirectToStored(t *testing.T) {
 
 	id := f.queue(t, srv.URL+"/short")
 
-	if err := f.d.ingest(ctx, slog.New(slog.DiscardHandler), id); err != nil {
+	if _, err := f.next(ctx, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -446,5 +443,92 @@ func TestIngestRedirectToStored(t *testing.T) {
 	rawID := f.rawPostID(t, srv.URL+"/short")
 	if got := f.rec.stepLine(rawID); got != "found_by:passed domain_check:passed fetch:passed duplicate_check:stopped" {
 		t.Errorf("steps %q", got)
+	}
+}
+
+func TestDiscoveryAndRawStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		empty                 bool
+		linkStatus, rawStatus string
+	}{
+		{"empty extraction", true, domain.StatusRejected, domain.StatusMissing},
+		{"quality rejection", false, domain.StatusAccepted, domain.StatusRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := discoveredSetup(t)
+			f.ex.empty = tc.empty
+			f.d.Service.Classifier = &fakeClassifier{score: 0.1}
+			url := pageServer(t).URL + "/article"
+			id := f.queue(t, url)
+			ctx := context.Background()
+			if _, err := f.next(ctx, slog.New(slog.DiscardHandler)); err != nil {
+				t.Fatal(err)
+			}
+			p, err := f.d.Service.RawPostStore.GetRawPost(ctx, f.rawPostID(t, url))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status := f.status(t, id); status != tc.linkStatus || p.Status != tc.rawStatus {
+				t.Errorf("link %q raw %q", status, p.Status)
+			}
+		})
+	}
+}
+
+func (f discoveredFixture) next(ctx context.Context, l *slog.Logger) (bool, error) {
+	ok, err := f.d.next(ctx, l)
+	if err != nil || !ok {
+		return ok, err
+	}
+	return ok, f.process(ctx, l)
+}
+
+func (f discoveredFixture) process(ctx context.Context, l *slog.Logger) error {
+	for _, w := range f.d.Service.workers() {
+		if _, err := w.Next(ctx, l); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestDiscoverySurvivesInterruptedFetchAndRedirect(t *testing.T) {
+	f := discoveredSetup(t)
+	ctx := context.Background()
+	l := slog.New(slog.DiscardHandler)
+	srv := pageServer(t)
+	link := f.queue(t, srv.URL+"/start")
+	if ok, err := f.d.next(ctx, l); err != nil || !ok {
+		t.Fatal("enqueue", err)
+	}
+	store := f.d.Service.RawPostStore
+	stale, ok, err := store.ClaimWork(ctx, domain.StatusPending)
+	if err != nil || !ok {
+		t.Fatal("claim", err)
+	}
+	if moved, err := store.MoveURL(ctx, stale, srv.URL+"/a"); err != nil || !moved {
+		t.Fatal("redirect", err)
+	}
+	// The process stops after recording the redirect, before saving content.
+	if worked, err := f.d.next(ctx, l); err != nil || worked {
+		t.Fatal("link was queued twice", err)
+	}
+	if _, err = f.db.Exec(ctx, `UPDATE raw_posts SET next_attempt_at=now() WHERE id=$1`, stale.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err = f.d.Service.workers()[0].Next(ctx, l); err != nil || !ok {
+		t.Fatal("recover", err)
+	}
+	// No callback is needed after content commits.
+	if got := f.status(t, link); got != domain.StatusAccepted {
+		t.Fatal("link after recovery", got)
+	}
+	if worked, err := f.d.next(ctx, l); err != nil || worked {
+		t.Fatal("link replay", err)
+	}
+	p, ok, err := store.ClaimWork(ctx, domain.StatusExtracted)
+	if err != nil || !ok || p.ID != stale.ID || p.DiscoveryPostID != link || p.URL != srv.URL+"/a" {
+		t.Fatal("lost article", p, err)
 	}
 }

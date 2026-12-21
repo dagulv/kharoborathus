@@ -3,6 +3,8 @@
 **Status:** in progress
 **Related:** [index](index.md), [architecture](architecture.md), [source-lifecycle](source-lifecycle.md)
 
+See [launch and recovery](launch.md) for deployment, budgets, monitoring and the pilot.
+
 ## Summary
 
 Ships the design in six phases, in build order. Phases 1, 4 and 5 run today, and phase 3 in part. The classifier gate and the source lifecycle jobs are not built. The admin switches that once held features back are gone.
@@ -12,7 +14,7 @@ Ships the design in six phases, in build order. Phases 1, 4 and 5 run today, and
 - Phases 1, 4 and 5 are built. Phase 3 is partly built.
 - Not built: phase 2, the classifier gate, and phase 6, promotion, dormancy and probe.
 - The fold into [001_init.sql](../../internal/migrations/001_init.sql) dropped the `switches` table, and the code reads no switches. [main.go](../../cmd/main.go) guards the paid and risky workers by configuration instead.
-- Migrations are [001_init.sql](../../internal/migrations/001_init.sql) to [004_entities.sql](../../internal/migrations/004_entities.sql). `kharoborathus migrate` runs them with tern.
+- Migrations are [001_init.sql](../../internal/migrations/001_init.sql) to [007_operations.sql](../../internal/migrations/007_operations.sql). `kharoborathus migrate` runs them with tern.
 
 ## Design
 
@@ -36,7 +38,7 @@ Migration rules:
 
 - `001_init.sql` is the baseline. It replaced `schema.sql` and was later folded and reworked.
 - A shipped file is never edited. Every schema change is a new numbered file in `internal/migrations`.
-- CI runs `go run ./cmd migrate` before the api deploys, see [infra](infra.md).
+- CI verifies a backup, stops the API and migrates before deployment, see [infra](infra.md).
 - **Entities, migration 004:** deploy the api right after the migration, outside DeepSeek's off-peak enrich window. A rollback to a pre-entities api needs the steps in [entities](entities.md#deploy-and-rollback).
 
 Monitoring:

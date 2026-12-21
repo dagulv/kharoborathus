@@ -3,62 +3,15 @@ package enrich
 import (
 	"context"
 	"log/slog"
-	"time"
 
-	"golang.org/x/sync/errgroup"
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	work "github.com/dagulv/kharoborathus/internal/core/service/article"
 )
 
-const (
-	Queue   = 100
-	workers = 5
-	// The job only takes raw posts older than this, so it stays off posts the live path is handling.
-	catchUpGap   = 5 * time.Minute
-	catchUpBatch = 20
-)
-
-func (s *Service) Run(ctx context.Context, ids <-chan string, l *slog.Logger) error {
-	g, ctx := errgroup.WithContext(ctx)
-
-	for range workers {
-		g.Go(func() error {
-			for {
-				select {
-				case id := <-ids:
-					if err := s.Enrich(ctx, l, id); err != nil && ctx.Err() == nil {
-						l.Error("enrich", "raw_post", id, "err", err)
-					}
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		})
-	}
-
-	g.Go(func() error {
-		for range s.LLM.Schedule().Tick(ctx, time.Minute) {
-			if err := s.catchUp(ctx, l); err != nil && ctx.Err() == nil {
-				l.Error("enrich catch up", "err", err)
-			}
-		}
-
-		return ctx.Err()
-	})
-
-	return g.Wait()
+func (s *Service) worker() work.Worker {
+	return work.Worker{Store: s.RawPosts, Status: domain.StatusAccepted, Process: s.Enrich}
 }
 
-// Stops at the first error, so an outage costs one call a tick instead of a whole batch.
-func (s *Service) catchUp(ctx context.Context, l *slog.Logger) error {
-	ids, err := s.RawPosts.ListUnenriched(ctx, catchUpBatch, catchUpGap, maxRetries)
-	if err != nil {
-		return err
-	}
-
-	for _, id := range ids {
-		if err := s.Enrich(ctx, l, id); err != nil {
-			return err
-		}
-	}
-
-	return nil
+func (s *Service) Run(ctx context.Context, l *slog.Logger) error {
+	return s.worker().Run(ctx, l, s.LLM.Schedule(), 5)
 }

@@ -65,10 +65,29 @@ jobs:
           echo "migrate=$migrate" >> "$GITHUB_OUTPUT"
           echo "targets=[$(IFS=,; echo "${targets[*]}")]" >> "$GITHUB_OUTPUT"
 
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - run: go test -race ./...
+      - run: go vet ./...
+
+  snapshot:
+    needs: [setup, test]
+    if: needs.setup.outputs.deploy == 'true' && needs.setup.outputs.migrate == 'true'
+    uses: ./.github/workflows/backup.yml
+    with:
+      rehearse: true
+    secrets: inherit
+
   build:
     name: build-${{ matrix.target }}
     needs: setup
-    if: needs.setup.outputs.deploy == 'false' && needs.setup.outputs.targets != '[]'
+    if: needs.setup.outputs.targets != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -87,10 +106,15 @@ jobs:
           docker build -f "infra/$TARGET/Dockerfile" "$context"
 
   migrate:
-    needs: setup
+    needs: [setup, test, build, snapshot]
     if: needs.setup.outputs.deploy == 'true' && needs.setup.outputs.migrate == 'true'
     runs-on: ubuntu-latest
     environment: production
+    env:
+      SOPS_VERSION: v3.13.3
+      SOPS_SHA256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
+      YQ_VERSION: v4.54.3
+      YQ_SHA256: 129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -98,37 +122,49 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install haloy
+      - name: Install haloy, sops and yq
         run: |
           curl -fsSL -o haloy "https://github.com/haloydev/haloy/releases/download/$HALOY_VERSION/haloy-linux-amd64"
-          echo "$HALOY_SHA256  haloy" | sha256sum -c -
-          sudo install -m 755 haloy /usr/local/bin/haloy
+          curl -fsSL -o sops "https://github.com/getsops/sops/releases/download/$SOPS_VERSION/sops-$SOPS_VERSION.linux.amd64"
+          curl -fsSL -o yq "https://github.com/mikefarah/yq/releases/download/$YQ_VERSION/yq_linux_amd64"
+          sha256sum -c - <<EOF
+          $HALOY_SHA256  haloy
+          $SOPS_SHA256  sops
+          $YQ_SHA256  yq
+          EOF
+          sudo install -m 755 haloy sops yq /usr/local/bin/
 
       # The Go config reads infra/db/db.env only beside a root .env.
       - name: Write root env file
         run: touch .env
 
       # The db is only on the server's haloy network, so the tunnel goes through the haloyd API on 443.
-      - name: Migrate
+      - name: Stop and verify old workers, then migrate
         env:
           HALOY_API_TOKEN: ${{ secrets.HALOY_API_TOKEN }}
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
         run: |
+          go build -o "$RUNNER_TEMP/kharo" ./cmd
           infra/haloy.sh tunnel db &
           tunnel=$!
-          trap 'kill $tunnel' EXIT
-          for i in $(seq 1 30); do
-            (: </dev/tcp/127.0.0.1/5432) 2>/dev/null && break
-            kill -0 $tunnel || exit 1
+          trap 'kill "$tunnel" || true' EXIT
+          for i in {1..30}; do
+            kill -0 "$tunnel"
+            if (: </dev/tcp/127.0.0.1/5432) 2>/dev/null; then break; fi
             sleep 1
           done
-          go run ./cmd migrate
+          export PGPASSWORD="$POSTGRES_PASSWORD"
+          docker run --rm --network host -e PGPASSWORD postgres:18-alpine \
+            psql -X -h 127.0.0.1 -U kharoborathus -d kharoborathus -c 'SELECT 1'
+          infra/secrets.sh prod:app infra/stop-api.sh
+          "$RUNNER_TEMP/kharo" migrate
 
   deploy:
     name: deploy-${{ matrix.target }}
-    needs: [setup, migrate]
+    needs: [setup, test, build, migrate]
     # A skipped migrate is fine. A failed one keeps new code off the old schema.
-    if: ${{ !cancelled() && needs.setup.outputs.deploy == 'true' && needs.setup.outputs.targets != '[]' && needs.migrate.result != 'failure' }}
+    if: ${{ !cancelled() && needs.setup.outputs.deploy == 'true' && needs.setup.outputs.targets != '[]' && needs.test.result == 'success' && needs.build.result == 'success' && (needs.setup.outputs.migrate != 'true' || needs.migrate.result == 'success') }}
     runs-on: ubuntu-latest
     environment: production
     strategy:
@@ -187,8 +223,8 @@ jobs:
           pnpm build
 
   admin-deploy:
-    needs: setup
-    if: needs.setup.outputs.deploy == 'true' && needs.setup.outputs.admin == 'true'
+    needs: [setup, test, deploy]
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.setup.outputs.deploy == 'true' && needs.setup.outputs.admin == 'true' && (needs.setup.outputs.targets == '[]' || needs.deploy.result == 'success') }}
     runs-on: ubuntu-latest
     environment: production
     concurrency:

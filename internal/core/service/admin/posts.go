@@ -106,7 +106,7 @@ func getTrace(s *postgres.TraceStore, l *slog.Logger) http.HandlerFunc {
 }
 
 // The resync runs in the background, so a queued post answers 202 and the trace shows its progress.
-func resyncPost(s *postgres.PostStore, resyncs chan<- domain.Resync, l *slog.Logger) http.HandlerFunc {
+func resyncPost(s *postgres.PostStore, resync resyncFunc, l *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Override bool `json:"override"`
@@ -133,15 +133,13 @@ func resyncPost(s *postgres.PostStore, resyncs chan<- domain.Resync, l *slog.Log
 			return
 		}
 
-		if post.Status == domain.StatusPending {
-			http.Error(w, "post is still in the pipeline", http.StatusConflict)
+		ok, err := resync(r.Context(), post.ID, in.Override)
+		if err != nil {
+			serverError(w, l, "queue resync", err)
 			return
 		}
-
-		select {
-		case resyncs <- domain.Resync{RawPostID: post.ID, Override: in.Override}:
-		default:
-			http.Error(w, "resync queue full", http.StatusServiceUnavailable)
+		if !ok {
+			http.Error(w, "post changed or already pending", http.StatusConflict)
 			return
 		}
 

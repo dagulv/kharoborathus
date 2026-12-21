@@ -7,10 +7,11 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/core/port"
+	work "github.com/dagulv/kharoborathus/internal/core/service/article"
 	"github.com/dagulv/kharoborathus/internal/lib/pipeline"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -20,10 +21,11 @@ const (
 
 // Keyed by domain.Source.Adapter. Backfills get their own lane per adapter, so a long archive never
 // holds up live sources. Third-party requests go to calls, one row each in the logs table.
-func Run(ctx context.Context, s *Service, fetchers map[string]port.Fetcher, backfills <-chan domain.Source, l, calls *slog.Logger) error {
+func Run(ctx context.Context, s *Service, fetchers map[string]port.Fetcher, l, calls *slog.Logger) error {
+	g, ctx := errgroup.WithContext(ctx)
 	ins := make(map[string]chan domain.Source, len(fetchers))
-	backIns := make(map[string]chan domain.Source, len(fetchers))
-	posts := make([]<-chan domain.RawPost, 0, 2*len(fetchers))
+
+	posts := make([]<-chan domain.RawPost, 0, len(fetchers))
 
 	for name, f := range fetchers {
 		in := make(chan domain.Source)
@@ -35,26 +37,34 @@ func Run(ctx context.Context, s *Service, fetchers map[string]port.Fetcher, back
 			continue
 		}
 
-		backIn := make(chan domain.Source)
-		backIns[name] = backIn
-		posts = append(posts, lane(ctx, l.With("adapter", name, "backfill", true), calls, backIn, b.Backfill))
+		g.Go(func() error {
+			return s.Schedule.Poll(ctx, l, func(ctx context.Context) (bool, error) {
+				return s.SourceStore.Backfill(ctx, name, func(src domain.Source, a port.Archive) error {
+					return b.Backfill(ctx, calls.With("source_id", src.ID), src.URL, a)
+				})
+			})
+		})
 	}
-
 	go route(ctx, s.sourceStream(ctx, l.WithGroup("sourceStream")), ins, l, "unknown adapter")
-	go route(ctx, backfills, backIns, l, "no backfill strategy")
-	go s.retryPending(ctx, l.WithGroup("retryPending"))
 
-	return pipeline.New[domain.RawPost]().
-		Next(workers, s.claim).
-		Next(workers, s.fetch).
-		Next(workers, s.Extract).
-		Next(workers, SetMarkdown).
-		Next(workers, SetLang).
-		Next(workers, SetSimhash).
-		Next(workers, s.saveContent).
-		Next(workers, s.checkQuality).
-		WithSink(func(ctx context.Context, p domain.RawPost) error { return s.saveStatus(ctx, l, p) }).
-		Run(ctx, l, pipeline.Merge(ctx, posts...))
+	for _, w := range s.workers() {
+		g.Go(func() error { return w.Run(ctx, l, s.Schedule, workers) })
+	}
+	g.Go(func() error {
+		return pipeline.New[domain.RawPost]().
+			Next(workers, func(ctx context.Context, _ *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
+				return s.claim(ctx, p)
+			}).
+			Run(ctx, l, pipeline.Merge(ctx, posts...))
+	})
+	return g.Wait()
+}
+
+func (s *Service) workers() []work.Worker {
+	return []work.Worker{
+		{Store: s.RawPostStore, Status: domain.StatusPending, Process: s.ingest},
+		{Store: s.RawPostStore, Status: domain.StatusExtracted, Process: s.evaluate},
+	}
 }
 
 // lane reads sources, workers at a time, and gives each post its source and language.
@@ -96,7 +106,7 @@ func lane(ctx context.Context, l, calls *slog.Logger, sources <-chan domain.Sour
 		Stream(ctx, l, sources)
 }
 
-// Closing every input ends each plugin's stream, which ends the merge and so Run. The backfill channel is never closed, so ctx ends it.
+// Closing every input ends each plugin's stream, which ends the merge and so Run.
 func route(ctx context.Context, sources <-chan domain.Source, ins map[string]chan domain.Source, l *slog.Logger, missing string) {
 	defer func() {
 		for _, c := range ins {
@@ -134,8 +144,8 @@ func route(ctx context.Context, sources <-chan domain.Source, ins map[string]cha
 
 // Claimed before the fetch, so every step and call logs against the raw post. A url another
 // sync owns, or one already done, is skipped.
-func (s *Service) claim(ctx context.Context, _ *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
-	claimed, ok, err := s.RawPostStore.ClaimRawPost(ctx, postgres.Claim{URL: p.URL, Lang: p.Lang, SourceID: p.SourceID})
+func (s *Service) claim(ctx context.Context, p domain.RawPost) (domain.RawPost, error) {
+	claimed, ok, err := s.RawPostStore.EnqueueRawPost(ctx, p)
 	if err != nil {
 		return p, err
 	}
@@ -144,51 +154,5 @@ func (s *Service) claim(ctx context.Context, _ *slog.Logger, p domain.RawPost) (
 		return p, pipeline.ErrSkip
 	}
 
-	p.ID, p.DomainID, p.CreatedAt, p.Status = claimed.ID, claimed.DomainID, claimed.CreatedAt, claimed.Status
-
-	return p, nil
-}
-
-// A feed item keeps its feed content when its article fails to fetch.
-func (s *Service) fetch(ctx context.Context, _ *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
-	page, finalURL, err := s.Pages.Page(ctx, s.callsFor(p.ID, domain.StepFetch), p.URL)
-	if ctx.Err() != nil {
-		return p, ctx.Err()
-	}
-
-	input := map[string]any{"url": p.URL}
-	output := map[string]any{"bytes": len(page), "finalUrl": finalURL, "feedChars": len(p.Content)}
-
-	if err != nil && p.Content == "" {
-		return p, s.stop(ctx, p, domain.StatusFailed, domain.StepFetch, "fetch failed: "+err.Error(), input, output)
-	}
-
-	reason := ""
-	if err != nil {
-		reason = "article fetch failed, kept feed content: " + err.Error()
-	}
-
-	p.RawContent, p.FinalURL = string(page), finalURL
-	s.step(ctx, p.ID, domain.StepFetch, domain.OutcomePassed, reason, input, output)
-
-	return p, nil
-}
-
-func (s *Service) saveContent(ctx context.Context, _ *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
-	return s.RawPostStore.SaveContent(ctx, p)
-}
-
-// A dropped id is found again by enrich's catch-up job, so a full queue is not a failure.
-func (s *Service) saveStatus(ctx context.Context, l *slog.Logger, p domain.RawPost) error {
-	if err := s.RawPostStore.SetStatus(ctx, p.ID, p.Status); err != nil || p.Status != domain.StatusAccepted {
-		return err
-	}
-
-	select {
-	case s.Enriched <- p.ID:
-	default:
-		l.Warn("enrich queue full", "raw_post", p.ID)
-	}
-
-	return nil
+	return claimed, nil
 }

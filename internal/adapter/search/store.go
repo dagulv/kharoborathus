@@ -22,7 +22,7 @@ func NewStore(db *database.Database) Store {
 }
 
 // The earliest linked post sets the search language and the own host for kept URLs.
-// A disabled entity reads as done, so a queued id or a stale catch-up batch is never searched.
+// Recheck enabled status in case the entity changed after selection.
 func (s *Store) GetQuery(ctx context.Context, id string) (i SearchItem, err error) {
 	var results []byte
 
@@ -63,7 +63,7 @@ func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int) ([]st
 		SELECT q.id FROM discovery_search_queries q
 		LEFT JOIN entities e ON e.key = q.normalized_entity
 		WHERE (q.searched_at IS NULL OR (q.result IS NOT NULL AND NOT q.result ? 'kept'))
-			AND q.created_at > now() - make_interval(days => $1)
+			AND q.next_attempt_at <= now() AND q.created_at > now() - make_interval(days => $1)
 			AND EXISTS (SELECT 1 FROM discovery_search_query_posts qp WHERE qp.query_id = q.id)
 			AND COALESCE(e.enabled, true)
 		ORDER BY q.searched_at IS NULL,

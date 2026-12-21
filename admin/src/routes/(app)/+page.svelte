@@ -1,10 +1,49 @@
 <script lang="ts">
+	import { invalidateAll } from '$app/navigation';
+	import { api, actionError } from '$lib/api.js';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import { toast } from 'svelte-sonner';
+	import { onMount } from 'svelte';
 	import * as Card from '$lib/components/ui/card/index.js';
 	import type { PageProps } from './$types';
+
+	let saving = $state(false);
+	onMount(() => {
+		const timer = setInterval(() => {
+			if (!document.hidden && !saving) void invalidateAll();
+		}, 30000);
+		return () => clearInterval(timer);
+	});
+	async function update(path: string, body: unknown) {
+		saving = true;
+		try {
+			await api('/admin/' + path, { method: 'PUT', body });
+			await invalidateAll();
+			toast.success('Settings saved');
+		} catch (e) {
+			toast.error(actionError(e, 'Could not save settings'));
+		} finally {
+			saving = false;
+		}
+	}
+	function age(seconds: number) {
+		if (seconds < 60) return '<1m';
+		if (seconds < 3600) return Math.floor(seconds / 60) + 'm';
+		return Math.floor(seconds / 3600) + 'h ' + Math.floor((seconds % 3600) / 60) + 'm';
+	}
+	const storage = (bytes: number) =>
+		(bytes / 1048576).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' MiB';
+	const usd = (micros: number) => '$' + (micros / 1000000).toFixed(4);
+	const stages = [
+		['pending', 'Fetch'],
+		['extracted', 'Quality'],
+		['accepted', 'Enrichment']
+	];
 
 	let { data }: PageProps = $props();
 
 	const stats = $derived(data.stats);
+	const spent = $derived(stats.providers.reduce((sum, p) => sum + p.estimatedMicros, 0));
 
 	const LINK_STATUSES = ['pending', 'accepted', 'rejected', 'duplicate', 'failed'];
 
@@ -23,14 +62,147 @@
 	</Card.Root>
 {/snippet}
 
-<h1 class="mb-4 text-lg font-semibold">Overview</h1>
+<div class="mb-5 flex items-center justify-between gap-3">
+	<div>
+		<h1 class="text-lg font-semibold">Ingestion {stats.paused ? 'paused' : 'running'}</h1>
+		<p class="text-xs text-muted-foreground">
+			Refreshes every 30 seconds · Worker changes take a few seconds
+		</p>
+	</div>
+	<Button
+		variant={stats.paused ? 'default' : 'destructive'}
+		disabled={saving}
+		onclick={() => {
+			if (
+				!stats.paused ||
+				confirm(
+					'Start all enabled sources, queued backfills and discovery with the saved daily limits?'
+				)
+			)
+				void update('ingestion', { paused: !stats.paused });
+		}}>{stats.paused ? 'Resume ingestion' : 'Pause ingestion'}</Button
+	>
+</div>
+<div class="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
+	{@render stat('Published · 1h', stats.postsHour)}
+	{@render stat('Failed revisions · 24h', stats.failed)}
+	{@render stat('Discovery jobs', stats.discoveryQueue)}
+	{@render stat('Database', storage(stats.bytes))}
+	{@render stat(
+		'Growth · 24h',
+		stats.previousBytes === null ? 'Collecting' : storage(stats.bytes - stats.previousBytes)
+	)}
+</div>
+<div class="mb-6 rounded-xl border p-4">
+	<table>
+		<thead
+			><tr><th>Article queue</th><th>In progress</th><th>Retrying</th><th>Oldest revision</th></tr
+			></thead
+		>
+		<tbody
+			>{#each stages as [key, label] (key)}
+				{@const q = stats.queues[key]}
+				<tr
+					><td>{label}</td><td>{q?.count ?? 0}</td><td>{q?.retrying ?? 0}</td><td
+						>{q ? age(q.age) : '—'}</td
+					></tr
+				>
+			{/each}</tbody
+		>
+	</table>
+	<p class="mt-3 text-xs text-muted-foreground">
+		{stats.backfills} backfills queued · {stats.backfillErrors} delayed by errors
+	</p>
+</div>
+<h2 class="text-sm font-medium">Activity · last 24 hours</h2>
+<p class="mt-1 mb-3 text-xs text-muted-foreground">
+	Stages include work on earlier arrivals and resyncs.
+</p>
+<div class="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-5">
+	{@render stat('New URLs', stats.newArticles)}
+	{@render stat('Fetched', stats.fetched)}
+	{@render stat('Extracted', stats.extracted)}
+	{@render stat('Accepted', stats.accepted)}
+	{@render stat('Published', stats.postsToday)}
+</div>
+<h2 class="text-sm font-medium">Provider limits · UTC day</h2>
+<p class="mt-2 text-sm tabular-nums">
+	{usd(spent)} estimated · {stats.postsUTC
+		? usd(spent / stats.postsUTC) + ' per new publication'
+		: 'No new publications today'}
+</p>
+<p class="mt-1 mb-3 text-xs text-muted-foreground">
+	$5 daily pilot budget. Estimates include in-flight reservations and use conservative token rates.
+	Retries count. Zero blocks requests.
+</p>
+<div class="mb-6 grid gap-3 lg:grid-cols-3">
+	{#each stats.providers as p (p.name)}
+		{@const formKey = p.name + '-' + p.limit}
+		{#key formKey}
+			<form
+				class="space-y-3 rounded-xl border p-4 text-sm"
+				onsubmit={(e) => {
+					e.preventDefault();
+					const form = new FormData(e.currentTarget);
+					void update('limits/' + p.name, {
+						limit: Number(form.get('limit'))
+					});
+				}}
+			>
+				<div class="flex justify-between">
+					<strong class="capitalize">{p.name}</strong><span
+						class:text-destructive={p.used >= p.limit}>{p.used} / {p.limit}</span
+					>
+				</div>
+				<div class="text-xs text-muted-foreground">
+					{p.errors} errors · {usd(p.estimatedMicros)} of {usd(p.budgetMicros)}
+				</div>
+				{#if p.budgetMicros > 0}<div>
+						<label
+							>Calls per day<input
+								required
+								type="number"
+								min="0"
+								max="10000000"
+								name="limit"
+								value={p.limit}
+							/></label
+						>
+					</div>
+					<Button type="submit" variant="outline" size="sm" disabled={saving}>Save limits</Button
+					>{:else}<span class="text-xs">Disabled during pilot</span>{/if}
+			</form>
+		{/key}
+	{/each}
+</div>
+{#if stats.rates?.length}
+	<h2 class="mb-2 text-sm font-medium">Busiest sources · settled revisions in 24h</h2>
+	<div class="mb-6 overflow-x-auto rounded-xl border px-4">
+		<table>
+			<thead
+				><tr><th>Source</th><th>Decisions</th><th>Accepted</th><th>Duplicate</th><th>Failed</th></tr
+				></thead
+			>
+			<tbody
+				>{#each stats.rates as rate (rate.url)}
+					<tr
+						><td class="max-w-72 truncate" title={rate.url}>{rate.url}</td><td>{rate.total}</td><td
+							>{Math.round((100 * rate.accepted) / rate.total)}%</td
+						><td>{Math.round((100 * rate.duplicates) / rate.total)}%</td><td>{rate.failed}</td></tr
+					>
+				{/each}</tbody
+			>
+		</table>
+	</div>
+{/if}
+<h2 class="mb-2 text-sm font-medium">Overview</h2>
 
 <div class="grid grid-cols-2 gap-3 sm:grid-cols-5">
 	{@render stat('Sources', stats.sources)}
 	{@render stat('Enabled sources', stats.enabledSources)}
 	{@render stat('Flagged sources', stats.flaggedSources)}
 	{@render stat('Posts', stats.posts)}
-	{@render stat('Posts (24h)', stats.postsToday)}
+	{@render stat('Published today · UTC', stats.postsUTC)}
 </div>
 
 <h2 class="mt-8 mb-2 text-sm font-medium">Discovered links</h2>
@@ -51,3 +223,40 @@
 	<a class="text-primary hover:underline" href="/sources">Browse sources →</a>
 	<a class="text-primary hover:underline" href="/posts">Browse posts →</a>
 </div>
+
+<style>
+	table {
+		width: 100%;
+		font-size: 0.875rem;
+		font-variant-numeric: tabular-nums;
+	}
+	th,
+	td {
+		padding: 0.6rem 0.4rem;
+		text-align: right;
+		white-space: nowrap;
+	}
+	th:first-child,
+	td:first-child {
+		text-align: left;
+	}
+	th,
+	label {
+		color: var(--muted-foreground);
+		font-size: 0.75rem;
+		font-weight: 500;
+	}
+	tr + tr,
+	tbody {
+		border-top: 1px solid var(--border);
+	}
+	input {
+		display: block;
+		width: 100%;
+		margin-top: 0.3rem;
+		padding: 0.45rem;
+		border: 1px solid var(--border);
+		border-radius: 0.4rem;
+		color: var(--foreground);
+	}
+</style>

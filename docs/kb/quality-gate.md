@@ -10,37 +10,35 @@ Step 1 asks Jev whether each raw post is an article before enrich sees it. Listi
 ## Current state
 
 - [quality.go](../../internal/core/service/source/quality.go): `checkQuality` runs the near-duplicate check, then the Jev `article` question.
-- [sourced.go](../../internal/core/service/source/sourced.go): the check is the last stage of the source pipeline. `saveStatus` stores the result.
-- [discovered.go](../../internal/core/service/source/discovered.go): discovered links run the same check after their fetch.
-- [resync.go](../../internal/core/service/source/resync.go): an admin resync runs the check again.
-- [retry.go](../../internal/core/service/source/retry.go): `retryPending` rechecks pending posts every minute.
-- [raw_post.go](../../internal/adapter/postgres/raw_post.go): `HasDuplicate`, `ListPending` and `SetStatus`.
+- [worker.go](../../internal/core/service/article/worker.go) handles both first attempts and retries for every input.
+- [article_work.go](../../internal/adapter/postgres/article_work.go) handles claims, retries and final quality decisions.
 
 ## Design
 
-**Status.** `raw_posts.status` is `pending`, `accepted`, `rejected`, `duplicate`, `failed` or `missing`. The check sets `accepted`, `rejected` or `duplicate`. `posts` has no status column. Enrich turns accepted raw posts into posts.
+The [article lifecycle](architecture.md) records the current revision’s progress separately from the visible post.
 
 **Flow**
 
-1. Step 1 claims a raw post as `pending`, then fetches, extracts and saves its content.
-2. A raw post from the last 7 days within simhash distance 3 makes it `duplicate`.
+1. Step 1 claims a raw post as `pending`, then fetches, extracts and saves its content as `extracted`. This immediately makes it eligible for evaluation.
+2. A match against an accepted or published representative from the last seven days sets `duplicate`.
 3. A resync with override accepts the post without asking Jev. Only a rejected post can be resynced this way.
-4. Without a Jev key the check is off. Every post that is not a duplicate is accepted. Discovered ingest and search discovery are off too.
+4. Without a Jev key the check is off. Sourced posts pass after duplicate checks. Discovered articles awaiting classification wait for Jev to return. New discovered ingest and search discovery are off.
 5. Otherwise Jev gets the `article` question on the title and the first 60,000 characters of markdown.
 6. A score of 0.8 or more sets `accepted`. A lower score sets `rejected`.
-7. An accepted id goes to enrich without blocking. A full queue leaves it for enrich's catch-up job.
+7. Enrichment claims accepted rows directly from PostgreSQL.
 
 **Retry**
 
-1. Every minute, `retryPending` takes up to 20 pending posts with content, older than 5 minutes, oldest first.
-2. It stops the batch while Jev is unavailable, so an outage costs one call a tick.
-3. A post Jev fails on is skipped and stays `pending`, so it cannot block the posts behind it.
+1. Workers claim due `extracted` rows in order of eligibility.
+2. During a provider outage each affected worker pauses for one minute. Outages do not consume the article's retry budget.
+3. Individual failures delay only that article. The delay doubles from one minute up to 64 minutes. Ten counted failures stop the revision.
+4. An accepted article that exhausts enrichment retries or completes a resync releases its copies for evaluation.
 
 Rules:
 
-- An error never rejects a post. It leaves the post `pending`.
+- An error never counts as a quality rejection.
 - Each outcome is a trace step, `duplicate_check` and `quality_check`, with the score and threshold.
-- Enrich reads only `accepted` raw posts, and `failed` ones under 10 retries. Junk never gets a summary, tags, entities or events.
+- Only accepted revisions proceed to enrichment.
 
 ## Schema changes
 
@@ -54,8 +52,7 @@ Rules:
 | Article text | 60,000 characters | `maxArticleState`. |
 | Duplicate window | 7 days | `duplicateWindowDays`. |
 | Duplicate distance | 3 bits | `maxDuplicateDistance`. |
-| Retry batch | 20 posts a minute | `retryBatch`. |
-| Retry gap | 5 minutes | `retryGap`. |
+| Attempt lease | 10 minutes | Another worker can recover interrupted work. |
 
 ## Open questions
 

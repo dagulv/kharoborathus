@@ -38,7 +38,7 @@ Layout:
 Server:
 
 - Ubuntu 24.04 LTS template, metadata service on, one public interface.
-- No backups yet. The Postgres volume has no copy outside its disk.
+- The [backup workflow](../../.github/workflows/backup.yml) restores a copy before storing an encrypted snapshot off-host. See the [launch runbook](launch.md).
 - A `deploy` user with your SSH key. Root login and password login are off. Cloud-init copies the Haloy API token to its home.
 - ufw allows SSH, HTTP and HTTPS in and denies the rest. haloy-proxy binds 80 and 443 on the host and no container publishes a port, so ufw's known Docker bypass exposes nothing.
 - Unattended security upgrades are on.
@@ -66,7 +66,7 @@ Deploy:
 2. `haloy server add` registers the server with the token cloud-init left in the deploy user's home.
 3. `secrets.sh prod:app haloy.sh deploy <target>...` builds the images where it runs and uploads them to haloyd, so no registry is needed. The [CI/CD workflow](../../.github/workflows/deploy.yml) runs it for `api` and `web` on pushes to `main` that change them. A manual run deploys both. Pull requests only build those images. It also builds the admin SPA and deploys it with Bunny's `deploy-site` action on pushes that change `admin/` or `bunny.jsonc`. The `db` target is protected and deploys only by name, by hand.
 4. Haloy has no per-target env file, and it only reads files named `.env`. So `haloy.sh` runs Haloy once per target from `infra/<target>/`, with that target's `<target>.env` exported into its env, and each target resolves only its own values. A key already in the env, like a secret from `secrets.sh`, wins. Haloy passes a container only the values `haloy.yaml` names, so `haloy.sh deploy` refuses a target whose `<target>.env` holds a key that `haloy.yaml` does not pass. Every Haloy command that loads the config resolves all its env values, including `logs` and `status`. Haloy also loads `infra/.env` and `.env.local` from the working directory, `infra/` and `~/.config/haloy`, and `.env.local` overrides the vault. `.gitignore` keeps `.env` and every `.env.*` out of git, and none of those files should exist under `infra/`.
-5. The database starts empty. `kharoborathus migrate` applies the numbered files in `internal/migrations` with tern. In prod the CI/CD workflow runs `go run ./cmd migrate` on every push to `main` that touches `internal/migrations`, before `api` and `web` deploy. A failed migration skips the deploy. It reaches the db through `haloy tunnel` over the haloyd API, so it needs no SSH and no published port.
+5. The database starts empty. `kharoborathus migrate` applies the numbered files in `internal/migrations` with tern. In prod the CI/CD workflow rehearses the migrations on a restored snapshot, stops the API and runs the migration binary on every push to `main` that touches `internal/migrations`, before `api` and `web` deploy. A failed migration skips the deploy. It reaches the db through `haloy tunnel` over the haloyd API, so it needs no SSH and no published port.
 
 Build notes:
 
@@ -95,7 +95,7 @@ None.
 | Plan | `STARTER-2xCPU-4GB` | Postgres, two app processes and Haloy fit with headroom. The cheapest current plan with Standard storage. General Purpose plans like `2xCPU-4GB` are discontinued. |
 | Disk | 30 GB | The Starter plan includes 30 GB. Postgres fits for years with 30-day `logs` retention. Grows with `size`, billed per extra GB. |
 | Disk tier | Standard | Half the price of MaxIOPS, up to 10k IOPS. |
-| Backups | None | Not needed yet. A simple Week plan adds 7 daily backups for 20% of the plan price. |
+| Logical backups | Daily and before migrations | Encrypted CI artifacts retained for seven days. |
 | Disk encryption | On | Free, and backups inherit it. Costs about 10-20% of disk speed. It can only be set when the server is created. |
 
 ## Open questions
