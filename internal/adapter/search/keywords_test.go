@@ -12,8 +12,8 @@ const article = `# Volvo investerar i Göteborg
 Volvo Cars investerar 10 miljarder kronor i en ny batterifabrik. Samtidigt tecknar Ericsson ett avtal med Telia om 5G.
 Northvolt, Saab, Scania och ABB nämns också.`
 
-func TestGroundKeywords(t *testing.T) {
-	got := groundKeywords([]Keyword{
+func TestGroundMentions(t *testing.T) {
+	got := groundMentions([]Mention{
 		{Entity: " Volvo  Cars ", Action: "Investment", Query: "Volvo Cars investerar  batterifabrik"},
 		{Entity: "Ericsson", Action: "contract", Query: "Ericsson avtal Telia 5G"},
 		{Entity: "Ericsson", Action: "contract", Query: "ericsson avtal telia 5g"},
@@ -26,7 +26,7 @@ func TestGroundKeywords(t *testing.T) {
 		{Entity: "", Action: "order", Query: "order"},
 	}, article)
 
-	want := []Keyword{
+	want := []Mention{
 		{Entity: "Volvo Cars", Action: "investment", Query: "Volvo Cars investerar batterifabrik"},
 		{Entity: "Ericsson", Action: "contract", Query: "Ericsson avtal Telia 5G"},
 		{Entity: "Northvolt", Action: "new_factory", Query: "Northvolt expansion"},

@@ -34,7 +34,7 @@ const rawPostColumns = `
 	discovery_post_id,
 	fetched_at,
 	revision,
-	claim_id, manual_override`
+	claim_id, manual_override, urgency, rushed_at, duplicate_of`
 
 // The content column, which carries what the fetch and extraction found until the post is created.
 type rawContent struct {
@@ -81,7 +81,7 @@ func enqueue(ctx context.Context, q interface {
 		SELECT NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4, $5, d.id, $6 FROM d
 		ON CONFLICT (url) DO UPDATE
 		SET status = 'pending', revision_at = now(), revision = raw_posts.revision + 1,
-			retry_count = 0, last_error = NULL, next_attempt_at = now(), duplicate_of = NULL,
+			retry_count = 0, last_error = NULL, next_attempt_at = now(), duplicate_of = NULL, urgency = NULL,
 			content = EXCLUDED.content, manual_override = false, source_id = EXCLUDED.source_id,
 			discovery_post_id = EXCLUDED.discovery_post_id, lang = EXCLUDED.lang, domain_id = EXCLUDED.domain_id
 		WHERE raw_posts.content IS NULL AND raw_posts.status IN ('failed', 'missing')
@@ -139,7 +139,7 @@ func (s *RawPostStore) MoveURL(ctx context.Context, p domain.RawPost, url string
 func (s *RawPostStore) Reclaim(ctx context.Context, id string, override bool) (p domain.RawPost, claimed bool, err error) {
 	p, err = scanRawPost(s.db.QueryRow(ctx, `
 		UPDATE raw_posts SET status = 'pending', raw_content = NULL, content = content - 'content', simhash = NULL,
-			retry_count = 0, revision_at = now(), revision = revision + 1, last_error = NULL, duplicate_of = NULL,
+			retry_count = 0, revision_at = now(), revision = revision + 1, last_error = NULL, duplicate_of = NULL, urgency = NULL,
 			next_attempt_at = now(), manual_override = $2
 		WHERE id = $1 AND status <> 'pending' AND (NOT $2 OR status = 'rejected')
 		RETURNING `+rawPostColumns, id, override), domain.RawPost{})
@@ -171,7 +171,7 @@ func scanRawPost(row pgx.Row, p domain.RawPost) (domain.RawPost, error) {
 		&p.RetryCount,
 		&p.CreatedAt,
 		&discoveryPostID,
-		&p.FetchedAt, &p.Revision, &p.ClaimID, &p.Override,
+		&p.FetchedAt, &p.Revision, &p.ClaimID, &p.Override, &p.Urgency, &p.RushedAt, &p.DuplicateOf,
 	); err != nil {
 		return p, err
 	}
@@ -196,4 +196,103 @@ func (s *RawPostStore) GetRawPost(ctx context.Context, id string) (domain.RawPos
 	}
 
 	return p, nil
+}
+
+func (s *RawPostStore) BackfillDuplicates(ctx context.Context) (int, error) {
+	conn, err := lockedConn(ctx, s.db, "raw_posts/backfill_duplicates")
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close(ctx)
+
+	rows, err := conn.Query(ctx, `
+		SELECT id, url, created_at, simhash FROM raw_posts
+		WHERE status = 'duplicate' AND duplicate_of IS NULL
+		ORDER BY created_at, id
+		`)
+	if err != nil {
+		return 0, fmt.Errorf("err query legacy duplicates: %w", err)
+	}
+
+	legacy, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (p domain.RawPost, err error) {
+		err = row.Scan(&p.ID, &p.URL, &p.CreatedAt, &p.Simhash)
+		return
+	})
+	if err != nil {
+		return 0, fmt.Errorf("err scan legacy duplicates: %w", err)
+	}
+
+	n := 0
+
+	for _, p := range legacy {
+		set := false
+		err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			var originalID string
+			err := tx.QueryRow(ctx, `
+ SELECT id FROM raw_posts WHERE status IN ('accepted','published')
+ AND revision_at BETWEEN $1::timestamptz - make_interval(days => $2) AND $1
+ AND bit_count((simhash # $3::bigint)::bit(64)) <= $4
+ ORDER BY revision_at,id LIMIT 1 FOR SHARE
+ `, p.CreatedAt, duplicateWindowDays, p.Simhash, maxDuplicateDistance).Scan(&originalID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			tag, err := tx.Exec(ctx, `UPDATE raw_posts SET duplicate_of = $2 WHERE id = $1 AND status = 'duplicate' AND duplicate_of IS NULL`, p.ID, originalID)
+			if err != nil {
+				return fmt.Errorf("err set original: %w", err)
+			}
+
+			if set = tag.RowsAffected() == 1; !set {
+				return nil
+			}
+
+			return recordDuplicate(ctx, tx, p.ID)
+		})
+		if err != nil {
+			return n, fmt.Errorf("err backfill duplicate %s: %w", p.ID, err)
+		}
+
+		if set {
+			n++
+		}
+	}
+
+	return n, nil
+}
+
+// ClaimPeakSlot gives the post a slot of the current UTC day while fewer than limit are taken.
+// A post that already holds today's slot gets true without being counted again.
+// The advisory lock serializes claims, since under READ COMMITTED concurrent counts would both see room.
+func (s *RawPostStore) ClaimPeakSlot(ctx context.Context, p domain.RawPost, limit int) (claimed bool, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('raw_posts/peak_slot'))`); err != nil {
+			return fmt.Errorf("err lock peak slots: %w", err)
+		}
+
+		if err := tx.QueryRow(ctx, `
+			WITH day AS (
+				SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS start
+			), held AS (
+				SELECT 1 FROM raw_posts, day WHERE id = $1 AND revision=$3 AND claim_id=$4 AND status='accepted' AND rushed_at >= day.start
+			), taken AS (
+				UPDATE raw_posts SET rushed_at = now() FROM day
+				WHERE id = $1 AND revision=$3 AND claim_id=$4 AND status='accepted' AND (rushed_at IS NULL OR rushed_at < day.start)
+					AND (SELECT count(*) FROM raw_posts WHERE rushed_at >= day.start) < $2
+				RETURNING 1
+			)
+			SELECT EXISTS (SELECT 1 FROM held) OR EXISTS (SELECT 1 FROM taken)
+			`, p.ID, limit, p.Revision, p.ClaimID).Scan(&claimed); err != nil {
+			return fmt.Errorf("err claim slot: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("err claim peak slot %s: %w", p.ID, err)
+	}
+
+	return claimed, nil
 }

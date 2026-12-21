@@ -14,7 +14,7 @@ const (
 	maxArticleState  = 60_000
 )
 
-var articleQuestion = map[string]port.NoulQuestion{
+var judgeQuestions = map[string]port.NoulQuestion{
 	"article": {
 		Instructions: "Does this page have substantive content of its own, like a news article, blog post, report, analysis or essay?",
 		Criteria: &port.NoulCriteria{
@@ -22,29 +22,41 @@ var articleQuestion = map[string]port.NoulQuestion{
 			False: "It is a listing, index, category, product, login or error page, or its text is too thin or generic to say anything specific.",
 		},
 	},
+	"urgent": {
+		Instructions: "Is this news a reader would need within the hour: a new event, decision, result or announcement, published while it is still unfolding?",
+		Criteria: &port.NoulCriteria{
+			True:  "A fresh report of something that just happened or was just announced.",
+			False: "Analysis, opinion, background, guides, features, or coverage of something days old.",
+		},
+	},
 }
 
-func isArticle(ctx context.Context, c port.Classifier, calls *slog.Logger, title, markdown string) (float64, error) {
+func judge(ctx context.Context, c port.Classifier, calls *slog.Logger, title, markdown string) (article, urgency float64, err error) {
 	if r := []rune(markdown); len(r) > maxArticleState {
 		markdown = string(r[:maxArticleState])
 	}
 
-	scores, err := c.Noul(ctx, calls, map[string]string{"title": title, "article": markdown}, articleQuestion)
+	scores, err := c.Noul(ctx, calls, map[string]string{"title": title, "article": markdown}, judgeQuestions)
 	if err != nil {
-		return 0, fmt.Errorf("err classify article: %w", err)
+		return 0, 0, fmt.Errorf("err classify article: %w", err)
 	}
 
-	return scores["article"], nil
+	return scores["article"], scores["urgent"], nil
 }
 
 // A classifier error schedules a retry instead of a rejection.
 func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.RawPost) (domain.RawPost, error) {
-	duplicate, err := s.RawPostStore.HasDuplicate(ctx, p)
+	originalID, duplicate, err := s.RawPostStore.FindDuplicate(ctx, p)
 	if err != nil {
 		return p, err
 	}
 
-	dupIn, dupOut := map[string]any{"simhash": p.Simhash}, map[string]any{"duplicate": duplicate}
+	p.DuplicateOf = nil
+	if duplicate {
+		p.DuplicateOf = &originalID
+	}
+
+	dupIn, dupOut := map[string]any{"simhash": p.Simhash}, map[string]any{"duplicate": duplicate, "duplicateOf": p.DuplicateOf}
 
 	if duplicate {
 		s.step(ctx, p.ID, domain.StepDuplicateCheck, domain.OutcomeStopped, "near duplicate of an earlier post", dupIn, dupOut)
@@ -71,14 +83,15 @@ func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.Raw
 
 	input := map[string]any{"title": p.Title, "contentChars": len([]rune(p.Content))}
 
-	score, err := isArticle(ctx, s.Classifier, s.callsFor(p.ID, domain.StepQualityCheck), p.Title, p.Content)
+	score, urgency, err := judge(ctx, s.Classifier, s.callsFor(p.ID, domain.StepQualityCheck), p.Title, p.Content)
 	if err != nil {
 		l.Warn("check quality", "source", p.SourceID, "url", p.URL, "err", err)
 		s.step(ctx, p.ID, domain.StepQualityCheck, domain.OutcomeError, err.Error(), input, nil)
 		return p, err
 	}
 
-	output := map[string]any{"score": score, "threshold": articleThreshold}
+	p.Urgency = &urgency
+	output := map[string]any{"score": score, "threshold": articleThreshold, "urgency": urgency}
 
 	if score < articleThreshold {
 		s.step(ctx, p.ID, domain.StepQualityCheck, domain.OutcomeStopped, fmt.Sprintf("score %.2f, needs %.2f", score, articleThreshold), input, output)

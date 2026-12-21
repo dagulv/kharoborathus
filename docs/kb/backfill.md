@@ -48,7 +48,7 @@ Rules:
 
 ## Schema changes
 
-[007_operations.sql](../../internal/migrations/007_operations.sql) adds one durable job per source in `backfill_jobs`.
+[010_operations.sql](../../internal/migrations/010_operations.sql) adds one durable job per source in `backfill_jobs`.
 
 ## Defaults
 

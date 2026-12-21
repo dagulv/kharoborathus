@@ -26,6 +26,7 @@ type fakeLLM struct {
 	err      error
 	schedule schedule.Schedule
 	calls    int
+	requests []port.Request
 	prompt   string
 	cancel   context.CancelFunc
 	l        *slog.Logger
@@ -40,6 +41,7 @@ func (f *fakeLLM) Prompt(context.Context, *slog.Logger, port.Request) (string, e
 func (f *fakeLLM) Unmarshal(_ context.Context, l *slog.Logger, req port.Request, out any) error {
 	f.calls++
 	f.l = l
+	f.requests = append(f.requests, req)
 	f.prompt = req.Prompt
 
 	if f.cancel != nil {
@@ -68,7 +70,7 @@ const article = "Volvo Cars köper Northvolt. [Läs mer](https://news.example/a)
 var goodAnswer = answer{
 	Summary:  "Volvo Cars köper Northvolt.",
 	Tags:     []postgres.Proposal{{Key: "New Factory", Term: "ny fabrik"}, {Key: "acquisition", Term: "förvärv"}},
-	Events:   []discovery.Keyword{{Entity: "Volvo Cars", Action: "takeover", Query: "Volvo Cars köper Northvolt"}},
+	Events:   []discovery.Mention{{Entity: "Volvo Cars", Action: "takeover", Query: "Volvo Cars köper Northvolt"}},
 	Entities: []postgres.ExtractedEntity{{Key: "Volvo Cars", Name: "Volvo Cars", Term: "volvo cars", Kind: "company"}},
 }
 
@@ -195,7 +197,8 @@ func enrich(f fixture) error {
 func (f fixture) discover(t *testing.T) {
 	t.Helper()
 	store := discovery.NewStore(f.db)
-	if ok, err := store.DiscoverNext(context.Background(), slog.Default(), f.s.Calls); err != nil || !ok {
+	events := postgres.NewEventStore(f.db)
+	if ok, err := store.DiscoverNext(context.Background(), slog.Default(), f.s.Calls, events.Join); err != nil || !ok {
 		t.Fatalf("discover %v %v", ok, err)
 	}
 }
@@ -249,6 +252,31 @@ func TestEnrich(t *testing.T) {
 	check(0)
 	f.discover(t)
 	check(1)
+}
+
+func TestEnrichJoinsEvents(t *testing.T) {
+	f := setup(t)
+	f.activeVolvo(t)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+	f.discover(t)
+
+	var n int
+	if err := f.db.QueryRow(context.Background(), `
+		SELECT count(*) FROM event_posts ep
+		JOIN posts p ON p.id = ep.post_id
+		JOIN events ev ON ev.id = ep.event_id
+		WHERE p.url = $1 AND ev.entity = 'volvo_cars' AND ev.action = 'acquisition'
+		`, raw.URL).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+
+	if n != 1 {
+		t.Errorf("event memberships %d, want 1", n)
+	}
 }
 
 func TestEnrichCategoryMiss(t *testing.T) {
@@ -377,6 +405,36 @@ func TestEnrichEntities(t *testing.T) {
 		`, raw.URL).Scan(&key, &status)
 	if err != nil || key != "volvo_cars" || status != domain.StatusProposed {
 		t.Errorf("entity %q %q, %v", key, status, err)
+	}
+}
+
+func TestEnrichStoresEntityScores(t *testing.T) {
+	f := setup(t)
+	relevance, sentiment := 85, 0.5
+	f.llm.answer = answer{
+		Summary:  goodAnswer.Summary,
+		Entities: []postgres.ExtractedEntity{{Key: "Volvo Cars", Name: "Volvo Cars", Term: "volvo cars", Kind: "company", Relevance: &relevance, Sentiment: &sentiment}},
+	}
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotRelevance *int
+	var gotSentiment *float64
+
+	err := f.db.QueryRow(context.Background(), `
+		SELECT pe.relevance, pe.sentiment FROM post_entities pe
+		JOIN posts p ON p.id = pe.post_id
+		WHERE p.url = $1 AND pe.entity = 'volvo_cars'
+		`, raw.URL).Scan(&gotRelevance, &gotSentiment)
+	if err != nil {
+		t.Fatalf("err get link scores: %v", err)
+	}
+
+	if gotRelevance == nil || *gotRelevance != 85 || gotSentiment == nil || *gotSentiment != 0.5 {
+		t.Errorf("link relevance, sentiment = %v, %v, want 85, 0.5", gotRelevance, gotSentiment)
 	}
 }
 
@@ -699,5 +757,216 @@ func TestEnrichCarriesFetchedAt(t *testing.T) {
 
 	if got := fetchedAt(); !got.Equal(first) {
 		t.Errorf("fetchedAt after resync %v want %v", got, first)
+	}
+}
+
+func (f fixture) score(t *testing.T, id string, urgency *float64, fetchedAgo string) {
+	t.Helper()
+
+	if _, err := f.db.Exec(context.Background(), `UPDATE raw_posts SET urgency = $2, fetched_at = now() - $3::interval WHERE id = $1`, id, urgency, fetchedAgo); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnrichUrgentAtPeak(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	rec := newCapture()
+	f.s.Calls = slog.New(rec)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, new(0.9), "10 minutes")
+
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := f.post(t, raw.URL); !ok {
+		t.Error("post not created")
+	}
+
+	if len(f.llm.requests) != 1 || !f.llm.requests[0].Peak {
+		t.Errorf("llm requests %+v, want one with Peak", f.llm.requests)
+	}
+
+	if f.raw(t, raw.ID).RushedAt == nil {
+		t.Error("rushed_at not set")
+	}
+
+	var out map[string]any
+
+	if steps := rec.steps(raw.ID); len(steps) > 0 {
+		out, _ = steps[0].attrs["response"].(map[string]any)
+	}
+
+	if out["peak"] != true || out["urgency"] == nil {
+		t.Errorf("enrich output %v, want peak true and urgency", out)
+	}
+}
+
+func TestEnrichNotUrgentAtPeak(t *testing.T) {
+	cases := map[string]*float64{"low": new(0.5), "unscored": nil}
+
+	for name, urgency := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.llm.schedule = closed
+			raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+			f.score(t, raw.ID, urgency, "10 minutes")
+
+			if err := enrich(f); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, ok := f.post(t, raw.URL); ok || f.llm.calls != 0 {
+				t.Errorf("post created %v, llm calls %d", ok, f.llm.calls)
+			}
+
+			if got := f.raw(t, raw.ID); got.RushedAt != nil || got.Status != domain.StatusAccepted || got.RetryCount != 0 {
+				t.Errorf("rushedAt %v, status %q, retries %d", got.RushedAt, got.Status, got.RetryCount)
+			}
+		})
+	}
+}
+
+func TestEnrichUrgentTooOld(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, new(0.9), "7 hours")
+
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := f.post(t, raw.URL); ok || f.llm.calls != 0 {
+		t.Errorf("post created %v, llm calls %d", ok, f.llm.calls)
+	}
+
+	if f.raw(t, raw.ID).RushedAt != nil {
+		t.Error("rushed_at set")
+	}
+}
+
+func TestEnrichCapReached(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	rec := newCapture()
+	f.s.Calls = slog.New(rec)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, new(0.9), "10 minutes")
+
+	if _, err := f.db.Exec(context.Background(), `
+		INSERT INTO raw_posts (source_id, url, lang, domain_id, raw_content, content, status, rushed_at)
+		SELECT source_id, 'https://own.example/rushed-' || g, lang, domain_id, raw_content, content, 'rejected', now()
+		FROM raw_posts, generate_series(1, 200) g WHERE id = $1
+		`, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := f.post(t, raw.URL); ok || f.llm.calls != 0 {
+		t.Errorf("post created %v, llm calls %d", ok, f.llm.calls)
+	}
+
+	if got := f.raw(t, raw.ID); got.RushedAt != nil || got.Status != domain.StatusAccepted || got.RetryCount != 0 {
+		t.Errorf("rushedAt %v, status %q, retries %d", got.RushedAt, got.Status, got.RetryCount)
+	}
+
+	if len(rec.steps(raw.ID)) != 0 || len(f.jev.requests) != 0 {
+		t.Error("capped article was processed")
+	}
+}
+
+func TestEnrichJevFailsAtPeak(t *testing.T) {
+	f := setup(t)
+	f.llm.schedule = closed
+	f.jev.err = errors.New("jev 500")
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, new(0.9), "10 minutes")
+
+	if err := enrich(f); err == nil {
+		t.Error("enrich returned no error after jev failed")
+	}
+
+	if f.llm.calls != 0 {
+		t.Errorf("deepseek called %d times after jev failed", f.llm.calls)
+	}
+
+	if got := f.raw(t, raw.ID); got.RushedAt != nil || got.Status != domain.StatusAccepted || got.RetryCount != 1 {
+		t.Errorf("rushedAt %v, status %q, want no slot and one retry", got.RushedAt, got.Status)
+	}
+}
+
+func TestEnrichWindowOpensDuringJev(t *testing.T) {
+	f := setup(t)
+
+	opened := false
+	f.llm.schedule = schedule.Schedule{Closed: closed.Closed, Open: func(time.Time) bool { return opened }}
+	f.jev.onNoul = func() { opened = true }
+
+	rec := newCapture()
+	f.s.Calls = slog.New(rec)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, new(0.9), "10 minutes")
+
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(f.jev.requests) == 0 {
+		t.Fatal("jev not called, so the window never opened")
+	}
+
+	if _, ok := f.post(t, raw.URL); !ok {
+		t.Error("post not created")
+	}
+
+	if len(f.llm.requests) != 1 || f.llm.requests[0].Peak {
+		t.Errorf("llm requests %+v, want one without Peak", f.llm.requests)
+	}
+
+	if f.raw(t, raw.ID).RushedAt != nil {
+		t.Error("slot claimed after the window opened")
+	}
+
+	steps := rec.steps(raw.ID)
+	if len(steps) == 0 {
+		t.Fatal("no steps")
+	}
+
+	if out, _ := steps[0].attrs["response"].(map[string]any); out["peak"] != nil {
+		t.Errorf("enrich output %v has peak after the window opened", out)
+	}
+}
+
+func TestEnrichOpenSchedule(t *testing.T) {
+	f := setup(t)
+	rec := newCapture()
+	f.s.Calls = slog.New(rec)
+	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
+	f.score(t, raw.ID, new(0.9), "10 minutes")
+
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(f.llm.requests) != 1 || f.llm.requests[0].Peak {
+		t.Errorf("llm requests %+v, want one without Peak", f.llm.requests)
+	}
+
+	if f.raw(t, raw.ID).RushedAt != nil {
+		t.Error("rushed_at set while open")
+	}
+
+	steps := rec.steps(raw.ID)
+	if len(steps) == 0 {
+		t.Fatal("no steps")
+	}
+
+	if out, _ := steps[0].attrs["response"].(map[string]any); out["peak"] != nil {
+		t.Errorf("enrich output %v has peak while open", out)
 	}
 }

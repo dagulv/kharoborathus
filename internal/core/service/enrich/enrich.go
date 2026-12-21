@@ -18,6 +18,13 @@ import (
 )
 
 const maxProposals = 5
+const urgencyThreshold = 0.8
+const peakCap = 200
+const urgencyMaxAge = 6 * time.Hour
+
+func urgent(p domain.RawPost) bool {
+	return p.Urgency != nil && *p.Urgency >= urgencyThreshold && p.FetchedAt != nil && time.Since(*p.FetchedAt) < urgencyMaxAge
+}
 
 type Service struct {
 	DB         *database.Database
@@ -38,7 +45,7 @@ type Service struct {
 type answer struct {
 	Summary  string                     `json:"summary"`
 	Tags     []postgres.Proposal        `json:"tags"`
-	Events   []discovery.Keyword        `json:"events"`
+	Events   []discovery.Mention        `json:"events"`
 	Entities []postgres.ExtractedEntity `json:"entities"`
 }
 
@@ -47,21 +54,26 @@ func (s *Service) Enrich(ctx context.Context, l *slog.Logger, p domain.RawPost) 
 	if p.Status != domain.StatusAccepted {
 		return nil
 	}
-	post, err := s.enrich(ctx, l, p)
+	peak := !s.LLM.Schedule().Active(time.Now())
+	post, err := s.enrich(ctx, l, p, &peak)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
-		peak := errors.Is(err, port.ErrPeakHours)
-		if !peak {
+		if !errors.Is(err, port.ErrPeakHours) {
 			domain.LogStep(ctx, s.callsFor(p.ID, domain.StepEnrich), domain.OutcomeError, err.Error(), nil, nil)
 		}
 		return err
 	}
 	if post.ID != "" {
-		domain.LogStep(ctx, s.callsFor(p.ID, domain.StepEnrich), domain.OutcomePassed, "", nil, map[string]any{
+		out := map[string]any{
 			"postId": post.ID, "tags": post.Tags, "summary": post.ShortContent,
-		})
+		}
+		if peak {
+			out["peak"] = true
+			out["urgency"] = *p.Urgency
+		}
+		domain.LogStep(ctx, s.callsFor(p.ID, domain.StepEnrich), domain.OutcomePassed, "", nil, out)
 	}
 	return nil
 }
@@ -71,8 +83,8 @@ func (s *Service) callsFor(rawPostID, step string) *slog.Logger {
 }
 
 // post has no id when enrich skipped the raw post.
-func (s *Service) enrich(ctx context.Context, l *slog.Logger, p domain.RawPost) (domain.Post, error) {
-	if !s.LLM.Schedule().Active(time.Now()) {
+func (s *Service) enrich(ctx context.Context, l *slog.Logger, p domain.RawPost, peak *bool) (domain.Post, error) {
+	if *peak && !urgent(p) {
 		return domain.Post{}, port.ErrPeakHours
 	}
 	l = l.With("raw_post_id", p.ID, "url", p.URL)
@@ -112,11 +124,22 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, p domain.RawPost) 
 		return domain.Post{}, err
 	}
 
+	*peak = *peak && !s.LLM.Schedule().Active(time.Now())
+	if *peak {
+		claimed, err := s.RawPosts.ClaimPeakSlot(ctx, p, peakCap)
+		if err != nil {
+			return domain.Post{}, err
+		}
+		if !claimed {
+			domain.LogStep(ctx, calls, domain.OutcomeStopped, "cap reached", nil, nil)
+			return domain.Post{}, port.ErrPeakHours
+		}
+	}
 	temp := 0.2
 
 	var a answer
 
-	if err := s.LLM.Unmarshal(ctx, calls, port.Request{System: systemPrompt, Prompt: prompt, Temperature: &temp}, &a); err != nil {
+	if err := s.LLM.Unmarshal(ctx, calls, port.Request{System: systemPrompt, Prompt: prompt, Temperature: &temp, Peak: *peak}, &a); err != nil {
 		return domain.Post{}, fmt.Errorf("err enrich answer: %w", err)
 	}
 

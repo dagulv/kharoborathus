@@ -20,10 +20,12 @@ type fakeStore struct {
 	posts  []domain.Post
 	err    error
 	filter domain.PostFilter
+	calls  int
 }
 
 func (f *fakeStore) ListPosts(_ context.Context, filter domain.PostFilter) iter.Seq2[domain.Post, error] {
 	f.filter = filter
+	f.calls++
 
 	return func(yield func(domain.Post, error) bool) {
 		for _, p := range f.posts {
@@ -139,6 +141,37 @@ func TestListPostsEntityLimit(t *testing.T) {
 	}
 }
 
+func TestListPostsMinRelevanceRoute(t *testing.T) {
+	valid := map[string]int{
+		"/posts":                  domain.RelevantThreshold,
+		"/posts?minRelevance=0":   0,
+		"/posts?minRelevance=75":  75,
+		"/posts?minRelevance=100": 100,
+	}
+
+	for target, want := range valid {
+		s := &fakeStore{}
+
+		if w := serve(s, target); w.Code != http.StatusOK || s.calls != 1 || s.filter.MinRelevance != want {
+			t.Errorf("%s: status %d, calls %d, minRelevance %d, want %d", target, w.Code, s.calls, s.filter.MinRelevance, want)
+		}
+	}
+
+	for _, target := range []string{
+		"/posts?minRelevance=abc",
+		"/posts?minRelevance=-1",
+		"/posts?minRelevance=101",
+		"/posts?minRelevance=5.5",
+		"/posts?minRelevance=99999999999999999999",
+	} {
+		s := &fakeStore{}
+
+		if w := serve(s, target); w.Code != http.StatusBadRequest || s.calls != 0 {
+			t.Errorf("%s: status %d, calls %d", target, w.Code, s.calls)
+		}
+	}
+}
+
 func TestListPostsEmpty(t *testing.T) {
 	if w := serve(&fakeStore{}, "/posts"); w.Code != http.StatusOK || w.Body.String() != "[]\n" {
 		t.Errorf("status %d, body %q", w.Code, w.Body)
@@ -177,5 +210,18 @@ func TestListPostsInvalidFilter(t *testing.T) {
 
 	if w := serve(s, "/posts?after=x"); w.Code != http.StatusBadRequest {
 		t.Errorf("status %d", w.Code)
+	}
+}
+
+func TestListPostsEventRoute(t *testing.T) {
+	s := &fakeStore{err: fmt.Errorf("event: %w", domain.ErrInvalidFilter)}
+
+	if w := serve(s, "/posts?event=abc"); w.Code != http.StatusBadRequest {
+		t.Errorf("status %d", w.Code)
+	}
+
+	ok := &fakeStore{}
+	if w := serve(ok, "/posts?event=e1"); w.Code != http.StatusOK || ok.filter.Event != "e1" {
+		t.Errorf("status %d, filter %+v", w.Code, ok.filter)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 
 	"testing"
 	"time"
@@ -632,5 +634,213 @@ func TestResyncRechecksCopiesAfterDecision(t *testing.T) {
 				t.Fatal("two representatives", err)
 			}
 		})
+	}
+}
+
+func TestClaimPeakSlot(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	posts := make([]domain.RawPost, 4)
+	for i := range posts {
+		posts[i] = create(t, s, base, fmt.Sprintf("https://a.example/%d", i), int64(i))
+		if _, err := db.Exec(ctx, "UPDATE raw_posts SET status='accepted' WHERE id=$1", posts[i].ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	claim := func(name string, id domain.RawPost, limit int, want bool) {
+		t.Helper()
+
+		if got, err := s.ClaimPeakSlot(ctx, id, limit); err != nil || got != want {
+			t.Errorf("%s: got %v, %v, want %v", name, got, err, want)
+		}
+	}
+
+	rushed := func() int {
+		t.Helper()
+
+		var n int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM raw_posts WHERE rushed_at IS NOT NULL`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+
+		return n
+	}
+
+	claim("first", posts[0], 2, true)
+	claim("second", posts[1], 2, true)
+	claim("third over the cap", posts[2], 2, false)
+
+	if n := rushed(); n != 2 {
+		t.Errorf("rushed after cap = %d, want 2", n)
+	}
+
+	if got, err := s.GetRawPost(ctx, posts[2].ID); err != nil || got.RushedAt != nil {
+		t.Errorf("refused post rushedAt %v, %v", got.RushedAt, err)
+	}
+
+	first, err := s.GetRawPost(ctx, posts[0].ID)
+	if err != nil || first.RushedAt == nil || time.Since(*first.RushedAt) > time.Minute {
+		t.Fatalf("first rushedAt %v, %v", first.RushedAt, err)
+	}
+
+	claim("first again", posts[0], 2, true)
+
+	if n := rushed(); n != 2 {
+		t.Errorf("rushed after repeat = %d, want 2", n)
+	}
+
+	if again, err := s.GetRawPost(ctx, posts[0].ID); err != nil || again.RushedAt == nil || !again.RushedAt.Equal(*first.RushedAt) {
+		t.Errorf("first again rushedAt %v want %v, %v", again.RushedAt, first.RushedAt, err)
+	}
+
+	claim("zero limit", posts[3], 0, false)
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET rushed_at = date_trunc('day', now() AT TIME ZONE 'utc') AT TIME ZONE 'utc' - interval '1 hour' WHERE id = $1`, posts[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	claim("third after yesterday does not count", posts[2], 2, true)
+	claim("fourth over the cap again", posts[3], 2, false)
+}
+
+func TestClaimPeakSlotConcurrent(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	const workers = 5
+
+	posts := make([]domain.RawPost, workers)
+	for i := range posts {
+		posts[i] = create(t, s, base, fmt.Sprintf("https://a.example/%d", i), int64(i))
+		if _, err := db.Exec(ctx, "UPDATE raw_posts SET status='accepted' WHERE id=$1", posts[i].ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Repeated so a check-then-set race has more than one chance to show.
+	for round := range 20 {
+		if _, err := db.Exec(ctx, `UPDATE raw_posts SET rushed_at = NULL`); err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		granted := make([]bool, workers)
+		errs := make([]error, workers)
+
+		for i, id := range posts {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				<-start
+
+				granted[i], errs[i] = s.ClaimPeakSlot(ctx, id, 1)
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+
+		wins := 0
+		for i := range workers {
+			if errs[i] != nil {
+				t.Fatalf("round %d worker %d: %v", round, i, errs[i])
+			}
+
+			if granted[i] {
+				wins++
+			}
+		}
+
+		var rushed int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM raw_posts WHERE rushed_at IS NOT NULL`).Scan(&rushed); err != nil {
+			t.Fatal(err)
+		}
+
+		if wins != 1 || rushed != 1 {
+			t.Fatalf("round %d: %d granted, %d rushed, want 1 and 1", round, wins, rushed)
+		}
+	}
+}
+
+func sorted(ids []string) []string { out := slices.Clone(ids); slices.Sort(out); return out }
+
+func TestBackfillDuplicates(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+
+	o := create(t, s, base, "https://a.example/o", 0b111)
+	d1 := create(t, s, base, "https://a.example/d1", 0b11111)
+	if _, err := db.Exec(ctx, "UPDATE raw_posts SET status='published' WHERE id=$1", o.ID); err != nil {
+		t.Fatal(err)
+	}
+	d2 := create(t, s, base, "https://a.example/d2", 0b1111)
+	postID := addPost(t, db, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID}, o.URL, []string{}, "0")
+
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status = 'duplicate' WHERE id IN ($1, $2)`, d1.ID, d2.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := s.BackfillDuplicates(ctx); err != nil || n != 2 {
+		t.Fatalf("set %d, %v, want 2", n, err)
+	}
+
+	for _, d := range []domain.RawPost{d1, d2} {
+		got, err := s.GetRawPost(ctx, d.ID)
+		if err != nil || got.DuplicateOf == nil || *got.DuplicateOf != o.ID {
+			t.Errorf("%s duplicateOf %v, %v, want %s", d.URL, got.DuplicateOf, err, o.ID)
+		}
+
+		c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), d.URL)
+		if c.Op != domain.OpCreated || dataOf(t, c)["postId"] != postID {
+			t.Errorf("%s op %s, postId %v, want %s %s", d.URL, c.Op, dataOf(t, c)["postId"], domain.OpCreated, postID)
+		}
+	}
+
+	if n, err := s.BackfillDuplicates(ctx); err != nil || n != 0 {
+		t.Errorf("second run set %d, %v, want 0", n, err)
+	}
+
+	for _, d := range []domain.RawPost{d1, d2} {
+		one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), d.URL+" after second run")
+	}
+}
+
+func TestUrgentClaimAndResync(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := context.Background()
+	a := create(t, s, base, "https://a.example/first", 1)
+	b := create(t, s, base, "https://a.example/second", 2)
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET status='accepted',urgency=0.8,retry_count=CASE WHEN id=$1 THEN 1 ELSE 0 END`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(want string) domain.RawPost {
+		t.Helper()
+		got, ok, err := s.ClaimUrgent(ctx, 6*time.Hour, 0.8, 1)
+		if err != nil || !ok || got.ID != want {
+			t.Fatalf("got %s, %v, want %s", got.ID, err, want)
+		}
+		return got
+	}
+	p := claim(a.ID)
+	if ok, err := s.ClaimPeakSlot(ctx, p, 1); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := db.Exec(ctx, `UPDATE raw_posts SET next_attempt_at=now() WHERE id=$1`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	retry := claim(a.ID)
+	if _, ok, err := s.ClaimUrgent(ctx, 6*time.Hour, 0.8, 1); ok || err != nil {
+		t.Fatal("cap bypass", err)
+	}
+	if got, ok, err := s.Reclaim(ctx, a.ID, false); err != nil || !ok || got.Urgency != nil || got.RushedAt == nil {
+		t.Fatal(got, err)
+	}
+	if ok, err := s.ClaimPeakSlot(ctx, retry, 1); err != nil || ok {
+		t.Fatal("stale claim", err)
 	}
 }

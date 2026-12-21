@@ -109,6 +109,125 @@ func TestSavePostRecords(t *testing.T) {
 	}
 }
 
+func TestSavePostRecordsWaitingDuplicates(t *testing.T) {
+	db, raws, base := rawPostDB(t)
+	ctx := context.Background()
+	s := NewPostStore(db)
+
+	o := create(t, raws, base, "https://a.example/o", 1)
+	o.Status = domain.StatusAccepted
+	if _, err := raws.FinishQuality(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	d := create(t, raws, base, "https://a.example/d", 1)
+	d.Status = domain.StatusDuplicate
+
+	if _, err := raws.FinishQuality(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+
+	p := domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: o.URL, Lang: "sv", Title: "t", ShortContent: "s", Content: "c"}
+
+	save := func(revision int64) domain.Post {
+		t.Helper()
+
+		var out domain.Post
+
+		if err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
+			out, _, err = s.SavePost(ctx, tx, p, revision)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		return out
+	}
+
+	post := save(1)
+
+	c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "after insert")
+	if c.Op != domain.OpCreated || dataOf(t, c)["postId"] != post.ID {
+		t.Errorf("op %s, postId %v, want %s %s", c.Op, dataOf(t, c)["postId"], domain.OpCreated, post.ID)
+	}
+
+	save(2)
+
+	one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "after overwrite")
+}
+
+// Enrich saves o's post while o's duplicate is marked, so each transaction misses the other's write
+// unless one waits for the other.
+func TestSavePostRecordsConcurrentDuplicate(t *testing.T) {
+	db, raws, base := rawPostDB(t)
+	ctx := context.Background()
+	s := NewPostStore(db)
+
+	o := create(t, raws, base, "https://a.example/o", 1)
+	o.Status = domain.StatusAccepted
+	if _, err := raws.FinishQuality(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	d := create(t, raws, base, "https://a.example/d", 1)
+	d.Status = domain.StatusDuplicate
+
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+
+	post, _, err := s.SavePost(ctx, tx, domain.Post{SourceID: base.SourceID, DomainID: base.DomainID, URL: o.URL, Lang: "sv", Title: "t", ShortContent: "s", Content: "c"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { _, err := raws.FinishQuality(ctx, d); done <- err }()
+
+	waiting := func() bool {
+		var n int
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+
+		return n > 0
+	}
+
+	// FinishQuality either waits on the open save or, unserialized, finishes first.
+	var saveErr error
+	finished := false
+	deadline := time.Now().Add(5 * time.Second)
+
+	for !finished && !waiting() {
+		if time.Now().After(deadline) {
+			t.Fatal("FinishQuality neither finished nor waited")
+		}
+
+		select {
+		case saveErr = <-done:
+			finished = true
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if !finished {
+		saveErr = <-done
+	}
+
+	if saveErr != nil {
+		t.Fatal(saveErr)
+	}
+
+	c := one(t, changesOf(t, db, domain.ChangeDuplicate, d.ID), "duplicate")
+	if c.Op != domain.OpCreated || dataOf(t, c)["postId"] != post.ID {
+		t.Errorf("op %s, postId %v, want %s %s", c.Op, dataOf(t, c)["postId"], domain.OpCreated, post.ID)
+	}
+}
+
 func TestTrusted(t *testing.T) {
 	db, _, base := rawPostDB(t)
 	ctx := context.Background()
@@ -354,6 +473,73 @@ func TestListPostsEntity(t *testing.T) {
 
 	if got, err := s.GetPost(context.Background(), volvo.ID); err != nil || !slices.Equal(got.Entities, []string{"northvolt", "volvo_cars"}) {
 		t.Errorf("get: %v, %v", got.Entities, err)
+	}
+}
+
+func TestListPostsMinRelevance(t *testing.T) {
+	db, s, volvo, _ := postsDB(t)
+
+	execAll(t, db, `INSERT INTO entities (key, name, kind, status) VALUES ('volvo_cars', 'Volvo Cars', 'company', 'active')`)
+
+	high := addPost(t, db, volvo, "https://a.example/high", []string{}, "30 minutes")
+	legacy := addPost(t, db, volvo, "https://a.example/legacy", []string{}, "20 minutes")
+	low := addPost(t, db, volvo, "https://a.example/low", []string{}, "10 minutes")
+
+	execAll(t, db,
+		fmt.Sprintf(`INSERT INTO post_entities (post_id, entity, relevance) VALUES
+			('%s', 'volvo_cars', 90), ('%s', 'volvo_cars', NULL), ('%s', 'volvo_cars', 20)`, high, legacy, low),
+	)
+
+	cases := map[string]struct {
+		minRelevance int
+		want         []string
+	}{
+		"default threshold": {domain.RelevantThreshold, []string{legacy, high}},
+		"zero lists all":    {0, []string{low, legacy, high}},
+		"above all scores":  {95, []string{legacy}},
+		"at a score":        {90, []string{legacy, high}},
+		"just above score":  {91, []string{legacy}},
+	}
+
+	for name, c := range cases {
+		f := domain.PostFilter{Entities: []string{"volvo_cars"}, MinRelevance: c.minRelevance}
+		if ids, _ := listIDs(t, s, f); !slices.Equal(ids, c.want) {
+			t.Errorf("%s: got %v, want %v", name, ids, c.want)
+		}
+	}
+}
+
+func TestPostEntitiesRelevantOnly(t *testing.T) {
+	db, s, volvo, ericsson := postsDB(t)
+
+	execAll(t, db,
+		`INSERT INTO entities (key, name, kind, status) VALUES ('volvo_cars', 'Volvo Cars', 'company', 'active'), ('northvolt', 'Northvolt', 'company', 'active'), ('legacy_co', 'Legacy', 'company', 'active')`,
+		fmt.Sprintf(`INSERT INTO post_entities (post_id, entity, relevance) VALUES
+			('%[1]s', 'volvo_cars', 90), ('%[1]s', 'northvolt', 20), ('%[1]s', 'legacy_co', NULL), ('%[2]s', 'northvolt', 20)`, volvo.ID, ericsson.ID),
+	)
+
+	want := []string{"legacy_co", "volvo_cars"}
+
+	got, err := s.GetPost(context.Background(), volvo.ID)
+	if err != nil || !slices.Equal(got.Entities, want) {
+		t.Errorf("get: %v, %v", got.Entities, err)
+	}
+
+	if got, err := s.GetPost(context.Background(), ericsson.ID); err != nil || got.Entities == nil || len(got.Entities) != 0 {
+		t.Errorf("get with only irrelevant links: %v, %v", got.Entities, err)
+	}
+
+	_, posts := listIDs(t, s, domain.PostFilter{MinRelevance: domain.RelevantThreshold, Filter: query.Filter{OrderBy: "createdAt", Order: "asc"}})
+	if len(posts) != 2 {
+		t.Fatalf("posts %d", len(posts))
+	}
+
+	if !slices.Equal(posts[0].Entities, want) {
+		t.Errorf("list volvo entities %v", posts[0].Entities)
+	}
+
+	if posts[1].Entities == nil || len(posts[1].Entities) != 0 {
+		t.Errorf("list ericsson entities %v", posts[1].Entities)
 	}
 }
 
@@ -779,6 +965,127 @@ func TestPostSource(t *testing.T) {
 
 		if byID[c.id] != c.want {
 			t.Errorf("%s: ListPosts source %+v, want %+v", c.name, byID[c.id], c.want)
+		}
+	}
+}
+
+// Events by name: acq and layoffs are public, hidden has a disabled action, off a disabled entity.
+func eventsDB(t *testing.T) (db *database.Database, s PostStore, volvo, ericsson domain.Post, ids map[string]string) {
+	db, s, volvo, ericsson = postsDB(t)
+	ids = map[string]string{}
+
+	execAll(t, db,
+		`INSERT INTO entities (key, name, kind, status) VALUES ('volvo_cars', 'Volvo Cars', 'company', 'active')`,
+		`INSERT INTO entities (key, name, kind, status, enabled) VALUES ('off', 'Off', 'company', 'active', false)`,
+		`INSERT INTO tags (key) VALUES ('layoffs')`,
+		`INSERT INTO tags (key, enabled) VALUES ('hidden_action', false)`,
+	)
+
+	events := []struct{ name, entity, action, started string }{
+		{"acq", "volvo_cars", "acquisition", "2 days"},
+		{"layoffs", "volvo_cars", "layoffs", "1 day"},
+		{"hidden", "volvo_cars", "hidden_action", "1 day"},
+		{"off", "off", "acquisition", "1 day"},
+	}
+
+	for _, e := range events {
+		var id string
+		if err := db.QueryRow(context.Background(),
+			`INSERT INTO events (entity, action, started_at) VALUES ($1, $2, now() - $3::interval) RETURNING id`,
+			e.entity, e.action, e.started).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+
+		ids[e.name] = id
+	}
+
+	return
+}
+
+func addToEvents(t *testing.T, db *database.Database, postID string, eventIDs ...string) {
+	t.Helper()
+
+	for _, id := range eventIDs {
+		execAll(t, db, fmt.Sprintf(`INSERT INTO event_posts (event_id, post_id) VALUES ('%s', '%s')`, id, postID))
+	}
+}
+
+func TestPostEvents(t *testing.T) {
+	db, s, volvo, ericsson, ids := eventsDB(t)
+	addToEvents(t, db, volvo.ID, ids["layoffs"], ids["acq"], ids["hidden"], ids["off"])
+
+	want := []string{ids["acq"], ids["layoffs"]}
+
+	_, posts := listIDs(t, s, domain.PostFilter{Filter: query.Filter{OrderBy: "createdAt", Order: "asc"}})
+	if !slices.Equal(posts[0].Events, want) {
+		t.Errorf("list events %v, want %v", posts[0].Events, want)
+	}
+
+	if posts[1].Events == nil || len(posts[1].Events) != 0 {
+		t.Errorf("ericsson events %v", posts[1].Events)
+	}
+
+	if got, err := s.GetPost(context.Background(), volvo.ID); err != nil || !slices.Equal(got.Events, want) {
+		t.Errorf("get events %v, %v", got.Events, err)
+	}
+
+	if got, err := s.GetPost(context.Background(), ericsson.ID); err != nil || got.Events == nil || len(got.Events) != 0 {
+		t.Errorf("get empty events %v, %v", got.Events, err)
+	}
+}
+
+func TestPostDuplicateCount(t *testing.T) {
+	db, s, volvo, ericsson := postsDB(t)
+	raw := NewRawPostStore(db)
+	base := domain.RawPost{SourceID: volvo.SourceID, Lang: "sv", Content: "c"}
+
+	original := create(t, raw, base, volvo.URL, 1)
+	for i, url := range []string{"https://b.example/1", "https://b.example/2"} {
+		d := create(t, raw, base, url, int64(10+i))
+		execAll(t, db, fmt.Sprintf(`UPDATE raw_posts SET duplicate_of = '%s' WHERE id = '%s'`, original.ID, d.ID))
+	}
+
+	_, posts := listIDs(t, s, domain.PostFilter{Filter: query.Filter{OrderBy: "createdAt", Order: "asc"}})
+	if posts[0].DuplicateCount != 2 || posts[1].DuplicateCount != 0 {
+		t.Errorf("list counts %d, %d", posts[0].DuplicateCount, posts[1].DuplicateCount)
+	}
+
+	if got, err := s.GetPost(context.Background(), volvo.ID); err != nil || got.DuplicateCount != 2 {
+		t.Errorf("get count %d, %v", got.DuplicateCount, err)
+	}
+
+	if got, err := s.GetPost(context.Background(), ericsson.ID); err != nil || got.DuplicateCount != 0 || got.Events == nil {
+		t.Errorf("none: %d, %v, %v", got.DuplicateCount, got.Events, err)
+	}
+}
+
+func TestListPostsByEvent(t *testing.T) {
+	db, s, volvo, ericsson, ids := eventsDB(t)
+	addToEvents(t, db, volvo.ID, ids["acq"], ids["hidden"], ids["off"])
+	addToEvents(t, db, ericsson.ID, ids["layoffs"])
+
+	cases := map[string]struct {
+		event string
+		want  []string
+	}{
+		"acq":     {ids["acq"], []string{volvo.ID}},
+		"layoffs": {ids["layoffs"], []string{ericsson.ID}},
+		"hidden":  {ids["hidden"], nil},
+		"off":     {ids["off"], nil},
+		"unknown": {"00000000-0000-0000-0000-000000000000", nil},
+		"none":    {"", []string{ericsson.ID, volvo.ID}},
+		"urn":     {"urn:uuid:" + ids["acq"], []string{volvo.ID}},
+	}
+
+	for name, c := range cases {
+		if got, _ := listIDs(t, s, domain.PostFilter{Event: c.event}); !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %v, want %v", name, got, c.want)
+		}
+	}
+
+	for _, err := range s.ListPosts(context.Background(), domain.PostFilter{Event: "abc"}) {
+		if !errors.Is(err, domain.ErrInvalidFilter) {
+			t.Errorf("malformed: err %v", err)
 		}
 	}
 }

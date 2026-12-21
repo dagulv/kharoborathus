@@ -28,6 +28,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/core/service/changes"
 	"github.com/dagulv/kharoborathus/internal/core/service/enrich"
 	"github.com/dagulv/kharoborathus/internal/core/service/entities"
+	"github.com/dagulv/kharoborathus/internal/core/service/events"
 	"github.com/dagulv/kharoborathus/internal/core/service/posts"
 	"github.com/dagulv/kharoborathus/internal/core/service/source"
 	"github.com/dagulv/kharoborathus/internal/lib/config"
@@ -134,12 +135,27 @@ func app(ctx context.Context) (err error) {
 	categoryStore := postgres.NewCategoryStore(db)
 	changeStore := postgres.NewChangeStore(db)
 	entityStore := postgres.NewEntityStore(db)
+	eventStore := postgres.NewEventStore(db)
 	sessionStore := postgres.NewSessionStore(db)
 	userStore := postgres.NewUserStore(db)
 	statsStore := postgres.NewStatsStore(db)
 	logStore := postgres.NewLogStore(db)
 	discoveryStore := discovery.NewStore(db)
 	discoveredStore := postgres.NewDiscoveredStore(db)
+
+	duplicates, err := rawPostStore.BackfillDuplicates(ctx)
+	if err != nil {
+		return fmt.Errorf("err backfill duplicates: %w", err)
+	}
+
+	l.Info("backfilled duplicates", "set", duplicates)
+
+	memberships, err := eventStore.Backfill(ctx)
+	if err != nil {
+		return fmt.Errorf("err backfill events: %w", err)
+	}
+
+	l.Info("backfilled events", "memberships", memberships)
 
 	recorded, err := changeStore.Reconcile(ctx)
 	if err != nil {
@@ -200,6 +216,7 @@ func app(ctx context.Context) (err error) {
 	changes.Routes(mux, &changeStore, l.WithGroup("changes"))
 	categories.Routes(mux, &categoryStore, l.WithGroup("categories"))
 	entities.Routes(mux, &entityStore, l.WithGroup("entities"))
+	events.Routes(mux, &eventStore, l.WithGroup("events"))
 
 	// The port is public, so every admin route but login sits behind the session cookie.
 	protected := http.NewServeMux()
@@ -259,7 +276,9 @@ func app(ctx context.Context) (err error) {
 
 			g.Go(func() error {
 				log := l.WithGroup("post_discovery")
-				return schedule.Always.Poll(ctx, log, func(ctx context.Context) (bool, error) { return discoveryStore.DiscoverNext(ctx, log, calls) })
+				return schedule.Always.Poll(ctx, log, func(ctx context.Context) (bool, error) {
+					return discoveryStore.DiscoverNext(ctx, log, calls, eventStore.Join)
+				})
 			})
 
 			g.Go(func() error {

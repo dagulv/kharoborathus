@@ -11,6 +11,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var relevantLink = RelevantLink(domain.RelevantThreshold)
+
+// RelevantLink is a post_entities condition aliased pe; unscored legacy links count.
+func RelevantLink(threshold int) string {
+	return fmt.Sprintf("(pe.relevance IS NULL OR pe.relevance >= %d)", threshold)
+}
+
 type Store struct {
 	db *database.Database
 }
@@ -69,7 +76,7 @@ func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int) ([]st
 		ORDER BY q.searched_at IS NULL,
 			q.action = 'depth',
 			COALESCE(e.focus, false) DESC,
-			(SELECT count(*) FROM post_entities pe WHERE pe.entity = q.normalized_entity AND pe.created_at > now() - interval '30 days') DESC,
+			(SELECT count(*) FROM post_entities pe WHERE pe.entity = q.normalized_entity AND `+relevantLink+` AND pe.created_at > now() - interval '30 days') DESC,
 			q.created_at DESC
 		LIMIT $2
 		`, windowDays, limit)
@@ -248,7 +255,7 @@ func actionKeys(ctx context.Context, tx pgx.Tx) (quality map[string]bool, aliase
 }
 
 // Held until commit, so a concurrent post sees this event's query before deciding to insert its own.
-func lockEvent(ctx context.Context, tx pgx.Tx, entity, action string) error {
+func LockEvent(ctx context.Context, tx pgx.Tx, entity, action string) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1 || '/' || $2))`, entity, action); err != nil {
 		return fmt.Errorf("err lock event: %w", err)
 	}
@@ -298,7 +305,7 @@ func insertQuery(ctx context.Context, tx pgx.Tx, entity, action, query string) (
 
 // Depth text repeats weekly, so no conflict clause.
 func QueueDepth(ctx context.Context, tx pgx.Tx, entity, postID, query string) (id string, created bool, err error) {
-	if err := lockEvent(ctx, tx, entity, DepthAction); err != nil {
+	if err := LockEvent(ctx, tx, entity, DepthAction); err != nil {
 		return "", false, err
 	}
 

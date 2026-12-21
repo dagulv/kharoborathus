@@ -133,7 +133,7 @@ Running containers keep their old env, and CI does not redeploy for a vault chan
 - Migration releases run tests, build images and verify an encrypted backup. CI rehearses migration on the restored copy before stopping the old API, migrating and deploying. See [launch and recovery](../docs/kb/launch.md).
 - A dev volume created before the migrations existed has the schema but no `schema_version`, so `migrate` fails on it. Recreate it once with `docker compose down -v`.
 - Add an admin user with `POSTGRES_CONNECTION_STRING=<conn> go run ./cmd user add <email>`. It prints a generated password: the login has no rate limit or lockout, so only its length stops guessing.
-- Ingestion starts paused after migration 007. Review the enabled sources and budgets before selecting Resume ingestion on the admin overview.
+- Ingestion starts paused after migration 010. Review the enabled sources and budgets before selecting Resume ingestion on the admin overview.
 - `tofu apply` never replaces the server: it has `prevent_destroy`, and edits to `cloud-init.yaml` or the SSH key are ignored for the existing server.
 
 ## Admin

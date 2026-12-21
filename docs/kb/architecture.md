@@ -40,7 +40,7 @@ Rules:
 | Sources | [sourced.go](../../internal/core/service/source/sourced.go) | Fetches each enabled, active source at its `rate`, and runs backfills in their own lane per adapter. |
 | Rule events | [ruled.go](../../internal/core/service/source/ruled.go) | Backfills a domain's page sources when its links or pages rule is saved. |
 | Article workers | [worker.go](../../internal/core/service/article/worker.go) | Claim and retry work for fetch, quality and enrichment. |
-| Enrich | [run.go](../../internal/core/service/enrich/run.go) | Off peak, claims accepted revisions, summarizes and tags them, links entities and publishes. |
+| Enrich | [run.go](../../internal/core/service/enrich/run.go) | Claims accepted revisions off peak and eligible urgent revisions at peak, summarizes and tags them, links entities and publishes. |
 | Discovery | [post.go](../../internal/adapter/search/post.go) | Processes committed events and links independently of publication. |
 | Discovered ingest | [discovered.go](../../internal/core/service/source/discovered.go) | Queues fresh links as pending raw posts. |
 | Search | [search.go](../../internal/adapter/search/search.go) | Searches Brave for events and depth queries, and queues the results Jev keeps. |
@@ -67,13 +67,13 @@ Live feeds, backfills, discovered links and admin resyncs all write a pending ra
 
 ## Schema changes
 
-[006_article_flow.sql](../../internal/migrations/006_article_flow.sql) adds revisions, retry deadlines, duplicate references and pending discovery work. Stop old workers before applying the migration with `kharoborathus migrate`, then start the new binary. Old workers do not understand the new states.
+[009_article_flow.sql](../../internal/migrations/009_article_flow.sql) adds revisions, retry deadlines, duplicate release triggers and pending discovery work. Stop old workers before applying the migration with `kharoborathus migrate`, then start the new binary. Old workers do not understand the new states.
 
 The normal lifecycle is `pending → extracted → accepted → published`. A resync increments the revision and keeps the original creation and first fetch times. The last published version stays visible until its replacement commits. The admin view reports the current revision, including failures.
 
 Workers claim due rows with `FOR UPDATE SKIP LOCKED`. The revision identifies the requested content and `claim_id` identifies the worker attempt. Only the current attempt can change that stage. The `next_attempt_at` timestamp controls eligibility. It moves ten minutes ahead on claim, moves to the retry time after an error and resets immediately on success. Idle workers poll every three seconds. Manual source syncs still use a local channel. [Backfills](backfill.md) persist their cursor in PostgreSQL. [Launch controls](launch.md) pause the workers and cap provider usage.
 
-Two triggers in migration 006 keep related rows consistent within the same transaction. The first records the originating link’s outcome when fetch finishes. The second returns suppressed copies to evaluation when an approved revision fails or a replacement revision gets a decision.
+Two triggers in migration 009 keep related rows consistent within the same transaction. The first records the originating link’s outcome when fetch finishes. The second returns suppressed copies to evaluation when an approved revision fails or a replacement revision gets a decision.
 
 ## Defaults
 

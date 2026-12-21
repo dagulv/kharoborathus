@@ -18,6 +18,25 @@ func TestSystemPrompt(t *testing.T) {
 	}
 }
 
+func TestPromptEntityScores(t *testing.T) {
+	for _, s := range []string{
+		"At most five entities",
+		"90 to 100", "60 to 89", "20 to 59", "0 to 19",
+		"relevance", "sentiment", "-1 to 1",
+		"No sentiment or market direction",
+	} {
+		if !strings.Contains(systemPrompt, s) {
+			t.Errorf("system prompt misses %q", s)
+		}
+	}
+
+	for _, s := range []string{"never ones mentioned in passing", "At most eight entities"} {
+		if strings.Contains(systemPrompt, s) {
+			t.Errorf("system prompt still has %q", s)
+		}
+	}
+}
+
 func TestUserPrompt(t *testing.T) {
 	keys := make([]string, 400)
 	for i := range keys {

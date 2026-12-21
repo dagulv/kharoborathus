@@ -4,8 +4,7 @@ ALTER TABLE raw_posts
     ADD COLUMN revision bigint NOT NULL DEFAULT 1,
     ADD COLUMN revision_at timestamptz,
     ADD COLUMN next_attempt_at timestamptz NOT NULL DEFAULT now(),
-    ADD COLUMN last_error text,
-    ADD COLUMN duplicate_of uuid REFERENCES raw_posts(id) ON DELETE SET NULL;
+    ADD COLUMN last_error text;
 
 -- Only the previous version used created_at as the latest content timestamp.
 UPDATE raw_posts SET revision_at = created_at;
@@ -35,7 +34,9 @@ ALTER TABLE discovery_search_queries ADD COLUMN next_attempt_at timestamptz NOT 
 
 ALTER TABLE posts ADD COLUMN raw_revision bigint NOT NULL DEFAULT 0;
 UPDATE posts p SET raw_revision=r.revision FROM raw_posts r WHERE r.status='published' AND r.url=p.url;
-CREATE INDEX raw_duplicate_parent ON raw_posts(duplicate_of) WHERE duplicate_of IS NOT NULL;
+UPDATE raw_posts r SET status = 'extracted', duplicate_of = NULL
+FROM raw_posts parent WHERE r.duplicate_of = parent.id AND r.status = 'duplicate'
+    AND parent.status NOT IN ('accepted', 'published') AND r.content IS NOT NULL;
 CREATE INDEX discovery_ready ON discovery_posts(created_at DESC) WHERE status = 'pending';
 
 -- Finish the originating link in the same commit as the raw fetch. A later

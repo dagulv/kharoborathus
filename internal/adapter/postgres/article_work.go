@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/jackc/pgx/v5"
@@ -94,12 +95,15 @@ func (s *RawPostStore) FinishQuality(ctx context.Context, p domain.RawPost) (str
 		}
 		tag, err := tx.Exec(ctx, `
 			UPDATE raw_posts
-			SET status = $4, duplicate_of = NULLIF($5, '')::uuid, retry_count = 0,
+			SET status = $4, urgency = $6, duplicate_of = NULLIF($5, '')::uuid, retry_count = 0,
 				last_error = NULL, next_attempt_at = now()
 			WHERE id = $1 AND revision = $2 AND claim_id = $3 AND status = 'extracted'
-			`, p.ID, p.Revision, p.ClaimID, status, parent)
+			`, p.ID, p.Revision, p.ClaimID, status, parent, p.Urgency)
 		if err == nil && tag.RowsAffected() == 0 {
 			return pgx.ErrNoRows
+		}
+		if err == nil && parent != "" {
+			return recordDuplicate(ctx, tx, p.ID)
 		}
 		return err
 	})
@@ -113,4 +117,26 @@ func (s *RawPostStore) MarkPublished(ctx context.Context, tx pgx.Tx, p domain.Ra
 		WHERE id = $1 AND revision = $2 AND claim_id = $3 AND status = 'accepted'
 		`, p.ID, p.Revision, p.ClaimID)
 	return tag.RowsAffected() == 1, err
+}
+
+func (s *RawPostStore) FindDuplicate(ctx context.Context, p domain.RawPost) (string, bool, error) {
+	id, err := representative(ctx, s.db, p)
+	return id, id != "", err
+}
+
+// Check the cap before classification. ClaimPeakSlot serializes the final reservation.
+func (s *RawPostStore) ClaimUrgent(ctx context.Context, age time.Duration, threshold float64, limit int) (domain.RawPost, bool, error) {
+	p, err := scanRawPost(s.db.QueryRow(ctx, `
+ UPDATE raw_posts SET claim_id=claim_id+1,next_attempt_at=now()+interval '10 minutes'
+ WHERE id=(SELECT id FROM raw_posts
+ WHERE status='accepted' AND content IS NOT NULL AND next_attempt_at<=now()
+ AND urgency >= $1::real AND fetched_at>now()-$2::interval
+ AND (rushed_at>=date_trunc('day',now(),'UTC') OR
+ (SELECT count(*) FROM raw_posts WHERE rushed_at>=date_trunc('day',now(),'UTC')) < $3)
+ ORDER BY retry_count,fetched_at DESC,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+ RETURNING `+rawPostColumns, threshold, age, limit), domain.RawPost{})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.RawPost{}, false, nil
+	}
+	return p, err == nil, err
 }

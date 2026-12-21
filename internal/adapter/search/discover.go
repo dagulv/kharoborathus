@@ -11,21 +11,30 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// New rows only, for the steps after commit.
+type ResolvedMention struct {
+	Entity, Action string
+	Relevant       bool
+}
+
+// Queries and Links are new rows only, for the steps after commit.
 type Found struct {
+	trusted bool
 	Queries []string
 	Links   []string
-	// Events whose entity is none of the post's linked entities, so they were dropped.
-	Unmatched []Keyword
+	// Mentions whose entity is none of the post's linked entities, so they were dropped.
+	Unmatched []Mention
+	// Sorted by entity then action, the order they were locked in.
+	Mentions []ResolvedMention
 }
 
 // Untrusted and old posts only join events a trusted, recent post already found.
-func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, events []Keyword, linked []domain.LinkedEntity) (f Found, err error) {
+func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, mentions []Mention, linked []domain.LinkedEntity) (f Found, err error) {
 	trusted, baseURL, err := postSource(ctx, tx, post)
 	if err != nil {
 		return Found{}, err
 	}
 
+	f.trusted = trusted
 	if trusted {
 		if f.Links, err = insertLinks(ctx, tx, post.ID, outboundLinks(post.Content, baseURL)); err != nil {
 			return Found{}, err
@@ -37,14 +46,15 @@ func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, events []Keyword
 		return Found{}, err
 	}
 
-	type event struct {
-		entity, action, query string
-		searchable            bool
+	type mention struct {
+		ResolvedMention
+		query      string
+		searchable bool
 	}
 
-	var resolved []event
+	var resolved []mention
 
-	for _, e := range groundKeywords(events, post.Content) {
+	for _, e := range groundMentions(mentions, post.Content) {
 		action, ok := resolveAction(e.Action, quality, aliases)
 		if !ok {
 			continue
@@ -56,25 +66,26 @@ func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, events []Keyword
 			continue
 		}
 
-		resolved = append(resolved, event{
-			entity:     match.Key,
-			action:     action,
-			query:      e.Query,
-			searchable: match.Status == domain.StatusActive || match.Focus,
+		resolved = append(resolved, mention{
+			ResolvedMention: ResolvedMention{Entity: match.Key, Action: action, Relevant: match.IsRelevant()},
+			query:           e.Query,
+			searchable:      (match.Status == domain.StatusActive || match.Focus) && match.IsRelevant(),
 		})
 	}
 
 	// Locking in key order keeps two posts with the same events from deadlocking.
-	slices.SortStableFunc(resolved, func(a, b event) int {
-		return cmp.Or(cmp.Compare(a.entity, b.entity), cmp.Compare(a.action, b.action))
+	slices.SortStableFunc(resolved, func(a, b mention) int {
+		return cmp.Or(cmp.Compare(a.Entity, b.Entity), cmp.Compare(a.Action, b.Action))
 	})
 
 	for _, e := range resolved {
-		if err := lockEvent(ctx, tx, e.entity, e.action); err != nil {
+		f.Mentions = append(f.Mentions, e.ResolvedMention)
+
+		if err := LockEvent(ctx, tx, e.Entity, e.Action); err != nil {
 			return Found{}, err
 		}
 
-		id, found, err := recentQuery(ctx, tx, e.entity, e.action, dedupeWindow)
+		id, found, err := recentQuery(ctx, tx, e.Entity, e.Action, dedupeWindow)
 		if err != nil {
 			return Found{}, err
 		}
@@ -91,7 +102,7 @@ func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, events []Keyword
 			continue
 		}
 
-		id, created, err := insertQuery(ctx, tx, e.entity, e.action, e.query)
+		id, created, err := insertQuery(ctx, tx, e.Entity, e.Action, e.query)
 		if err != nil {
 			return Found{}, err
 		}
@@ -109,7 +120,7 @@ func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, events []Keyword
 		return f, nil
 	}
 
-	focused := slices.DeleteFunc(slices.Clone(linked), func(l domain.LinkedEntity) bool { return !l.Focus })
+	focused := slices.DeleteFunc(slices.Clone(linked), func(l domain.LinkedEntity) bool { return !l.Focus || !l.IsRelevant() })
 	slices.SortFunc(focused, func(a, b domain.LinkedEntity) int { return cmp.Compare(a.Key, b.Key) })
 
 	for _, l := range focused {

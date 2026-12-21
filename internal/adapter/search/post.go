@@ -11,7 +11,7 @@ import (
 
 // QueuePost persists the model output with publication. Discovery needs no
 // further AI call, even if the process exits immediately after commit.
-func QueuePost(ctx context.Context, tx pgx.Tx, postID, rawID string, events []Keyword, linked []domain.LinkedEntity) error {
+func QueuePost(ctx context.Context, tx pgx.Tx, postID, rawID string, events []Mention, linked []domain.LinkedEntity) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO post_discovery (post_id, raw_post_id, events, linked)
 		VALUES ($1, $2, COALESCE($3::jsonb, '[]'), COALESCE($4::jsonb, '[]'))
@@ -24,20 +24,20 @@ func QueuePost(ctx context.Context, tx pgx.Tx, postID, rawID string, events []Ke
 
 // Discovery only does database work. Hold the job lock through commit and use
 // a savepoint so a failed attempt can still record its retry deadline.
-func (s *Store) DiscoverNext(ctx context.Context, l, calls *slog.Logger) (bool, error) {
+func (s *Store) DiscoverNext(ctx context.Context, l, calls *slog.Logger, join func(context.Context, pgx.Tx, domain.Post, bool, []ResolvedMention) ([]string, error)) (bool, error) {
 	var post domain.Post
 	var rawID string
-	var events []Keyword
+	var events []Mention
 	var linked []domain.LinkedEntity
 	var found Found
 	var failure error
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
-			SELECT j.raw_post_id, j.events, j.linked, p.id, p.source_id, p.domain_id, p.content, p.posted_at
+			SELECT j.raw_post_id, j.events, j.linked, p.id, p.source_id, p.domain_id, p.content, p.posted_at,p.fetched_at
 			FROM post_discovery j JOIN posts p ON p.id = j.post_id
 			WHERE j.next_attempt_at <= now()
 			ORDER BY j.next_attempt_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED
-			`).Scan(&rawID, &events, &linked, &post.ID, &post.SourceID, &post.DomainID, &post.Content, &post.PostedAt)
+			`).Scan(&rawID, &events, &linked, &post.ID, &post.SourceID, &post.DomainID, &post.Content, &post.PostedAt, &post.FetchedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -47,6 +47,10 @@ func (s *Store) DiscoverNext(ctx context.Context, l, calls *slog.Logger) (bool, 
 		failure = pgx.BeginFunc(ctx, tx, func(inner pgx.Tx) error {
 			var e error
 			found, e = Discover(ctx, inner, post, events, linked)
+			if e != nil {
+				return e
+			}
+			_, e = join(ctx, inner, post, found.trusted, found.Mentions)
 			return e
 		})
 		if failure != nil {

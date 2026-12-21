@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -149,7 +150,7 @@ func changesOf(t *testing.T, db *database.Database, kind, ref string) []domain.C
 	t.Helper()
 
 	rows, err := db.Query(context.Background(), `
-		SELECT pos::text, kind, op, created_at, data
+		SELECT pos::text AS id, kind, op, created_at, data
 		FROM changes
 		WHERE kind = $1 AND ref = $2 AND pos IS NOT NULL
 		ORDER BY pos
@@ -483,10 +484,14 @@ func TestSnapshots(t *testing.T) {
 	}
 
 	pe := f.snapshot(`SELECT post_entity_change($1::uuid, $2::uuid)`, f.postID, f.entityID)
-	assertKeys(t, "post_entity", pe, "postId", "entityId", "entityKey", "createdAt")
+	assertKeys(t, "post_entity", pe, "postId", "entityId", "entityKey", "relevance", "sentiment", "createdAt")
 
 	if pe["postId"] != f.postID || pe["entityId"] != f.entityID || pe["entityKey"] != "volvo_cars" {
 		t.Errorf("post_entity postId, entityId, entityKey = %v, %v, %v", pe["postId"], pe["entityId"], pe["entityKey"])
+	}
+
+	if pe["relevance"] != nil || pe["sentiment"] != nil {
+		t.Errorf("post_entity of an old link relevance, sentiment = %v, %v, want null", pe["relevance"], pe["sentiment"])
 	}
 
 	source := f.snapshot(`SELECT source_change($1::uuid)`, f.discoveredID)
@@ -509,6 +514,20 @@ func TestSnapshots(t *testing.T) {
 
 	if got := sortedStrings(t, tag["aliases"]); !slices.Equal(got, []string{"battery"}) {
 		t.Errorf("tag aliases = %v, want [battery]", got)
+	}
+}
+
+func TestPostEntitySnapshotCarriesScores(t *testing.T) {
+	f := changeDB(t)
+
+	if _, err := f.db.Exec(context.Background(), `UPDATE post_entities SET relevance = 80, sentiment = -0.5 WHERE post_id = $1`, f.postID); err != nil {
+		t.Fatalf("err score link: %v", err)
+	}
+
+	pe := f.snapshot(`SELECT post_entity_change($1::uuid, $2::uuid)`, f.postID, f.entityID)
+
+	if pe["relevance"] != float64(80) || pe["sentiment"] != float64(-0.5) {
+		t.Errorf("post_entity relevance, sentiment = %v, %v, want 80, -0.5", pe["relevance"], pe["sentiment"])
 	}
 }
 
@@ -679,6 +698,29 @@ func TestListChanges(t *testing.T) {
 
 	if len(rest) != 0 {
 		t.Errorf("after third = %+v, want none", rest)
+	}
+}
+
+func TestListChangesPastNine(t *testing.T) {
+	f := changeDB(t)
+	ctx := context.Background()
+	store := NewChangeStore(f.db)
+	before := f.clock()
+
+	f.exec(`INSERT INTO changes (kind, op, ref) SELECT 'tag', 'created', 'order_' || g FROM generate_series(1, 12) g`)
+
+	changes, err := store.ListChanges(ctx, before, 5)
+	if err != nil {
+		t.Fatalf("err list changes: %v", err)
+	}
+
+	got := make([]int64, 0, len(changes))
+	for _, c := range changes {
+		got = append(got, posOf(t, c))
+	}
+
+	if want := []int64{before + 1, before + 2, before + 3, before + 4, before + 5}; !slices.Equal(got, want) {
+		t.Errorf("positions = %v, want %v, numeric order", got, want)
 	}
 }
 
@@ -935,4 +977,260 @@ func TestReconcileRemovedLink(t *testing.T) {
 	}
 
 	reconcile(t, store, 0)
+}
+
+func (f *changeFixture) rawPost(sourceID, domainID, url, status string, duplicateOf any) string {
+	f.t.Helper()
+
+	var id string
+	if err := f.db.QueryRow(context.Background(), `
+		INSERT INTO raw_posts (source_id, domain_id, url, lang, status, content, fetched_at, duplicate_of)
+		VALUES ($1, $2, $3, 'sv', $4, '{"content": "c"}', '2026-12-01T10:00:00+01:00', $5)
+		RETURNING id
+		`, sourceID, domainID, url, status, duplicateOf).Scan(&id); err != nil {
+		f.t.Fatalf("err insert raw post %s: %v", url, err)
+	}
+
+	return id
+}
+
+func TestEventSnapshots(t *testing.T) {
+	f := changeDB(t)
+	ctx := context.Background()
+
+	f.exec(`INSERT INTO tags (key) VALUES ('acquisition')`)
+
+	var eventID string
+	if err := f.db.QueryRow(ctx, `INSERT INTO events (entity, action, started_at) VALUES ('volvo_cars', 'acquisition', '2026-11-30T12:00:00+01:00') RETURNING id`).Scan(&eventID); err != nil {
+		t.Fatalf("err insert event: %v", err)
+	}
+
+	if _, err := f.db.Exec(ctx, `INSERT INTO event_posts (event_id, post_id) VALUES ($1, $2)`, eventID, f.postID); err != nil {
+		t.Fatalf("err insert event_posts: %v", err)
+	}
+
+	var copyDomainID, copySourceID string
+	if err := f.db.QueryRow(ctx, `INSERT INTO domains (base_url) VALUES ('https://d.example') RETURNING id`).Scan(&copyDomainID); err != nil {
+		t.Fatalf("err insert copy domain: %v", err)
+	}
+
+	if err := f.db.QueryRow(ctx, `INSERT INTO sources (domain_id, adapter, url) VALUES ($1, 'rss', 'https://d.example/feed') RETURNING id`, copyDomainID).Scan(&copySourceID); err != nil {
+		t.Fatalf("err insert copy source: %v", err)
+	}
+
+	originalID := f.rawPost(f.sourceID, f.domainID, "https://c.example/a", "accepted", nil)
+	duplicateID := f.rawPost(copySourceID, copyDomainID, "https://d.example/a", "duplicate", originalID)
+
+	event := f.snapshot(`SELECT event_change($1::uuid)`, eventID)
+	assertKeys(t, "event", event, "id", "entityId", "entityKey", "action", "startedAt", "createdAt", "updatedAt")
+
+	if event["id"] != eventID || event["entityId"] != f.entityID || event["entityKey"] != "volvo_cars" || event["action"] != "acquisition" {
+		t.Errorf("event id, entityId, entityKey, action = %v, %v, %v, %v", event["id"], event["entityId"], event["entityKey"], event["action"])
+	}
+
+	if event["startedAt"] != "2026-11-30T11:00:00+00:00" {
+		t.Errorf("event startedAt = %v, want 2026-11-30T11:00:00+00:00", event["startedAt"])
+	}
+
+	ep := f.snapshot(`SELECT event_post_change($1::uuid, $2::uuid)`, eventID, f.postID)
+	assertKeys(t, "event_post", ep, "eventId", "postId", "createdAt")
+
+	if ep["eventId"] != eventID || ep["postId"] != f.postID {
+		t.Errorf("event_post eventId, postId = %v, %v", ep["eventId"], ep["postId"])
+	}
+
+	dup := f.snapshot(`SELECT duplicate_change($1::uuid)`, duplicateID)
+	assertKeys(t, "duplicate", dup, "id", "postId", "url", "sourceId", "domainUrl", "fetchedAt", "source")
+
+	if dup["id"] != duplicateID || dup["postId"] != f.postID {
+		t.Errorf("duplicate id, postId = %v, %v, want %s, the original's post %s", dup["id"], dup["postId"], duplicateID, f.postID)
+	}
+
+	if dup["url"] != "https://d.example/a" || dup["sourceId"] != copySourceID || dup["domainUrl"] != "https://d.example" || dup["fetchedAt"] != "2026-12-01T09:00:00+00:00" {
+		t.Errorf("duplicate url, sourceId, domainUrl, fetchedAt = %v, %v, %v, %v, want its own", dup["url"], dup["sourceId"], dup["domainUrl"], dup["fetchedAt"])
+	}
+
+	untrusted := map[string]any{"trusted": false, "status": "active", "origin": "manual"}
+	if !reflect.DeepEqual(dup["source"], untrusted) {
+		t.Errorf("duplicate source = %v, want %v", dup["source"], untrusted)
+	}
+}
+
+func TestDuplicateSnapshotNullWithoutPost(t *testing.T) {
+	f := changeDB(t)
+
+	originalID := f.rawPost(f.sourceID, f.domainID, "https://c.example/pending", "pending", nil)
+	duplicateID := f.rawPost(f.sourceID, f.domainID, "https://c.example/pending-copy", "duplicate", originalID)
+
+	var null bool
+	if err := f.db.QueryRow(context.Background(), `SELECT duplicate_change($1::uuid) IS NULL`, duplicateID).Scan(&null); err != nil {
+		t.Fatalf("err snapshot duplicate: %v", err)
+	}
+
+	if !null {
+		t.Errorf("duplicate of a pending original has a snapshot, want NULL")
+	}
+}
+
+// addEvent gives reconcileDB's post an event and a duplicate, plus a duplicate whose original is still pending.
+func (f *changeFixture) addEvent() (eventID, duplicateID, pendingCopyID string) {
+	f.t.Helper()
+
+	if err := f.db.QueryRow(context.Background(), `INSERT INTO events (entity, action, started_at) VALUES ('volvo_cars', 'batteries', now()) RETURNING id`).Scan(&eventID); err != nil {
+		f.t.Fatalf("err insert event: %v", err)
+	}
+
+	if _, err := f.db.Exec(context.Background(), `INSERT INTO event_posts (event_id, post_id) VALUES ($1, $2)`, eventID, f.postID); err != nil {
+		f.t.Fatalf("err insert event_posts: %v", err)
+	}
+
+	originalID := f.rawPost(f.sourceID, f.domainID, "https://r.example/a", "accepted", nil)
+	duplicateID = f.rawPost(f.sourceID, f.domainID, "https://r.example/copy", "duplicate", originalID)
+
+	pendingID := f.rawPost(f.sourceID, f.domainID, "https://r.example/pending", "pending", nil)
+	pendingCopyID = f.rawPost(f.sourceID, f.domainID, "https://r.example/pending-copy", "duplicate", pendingID)
+
+	return eventID, duplicateID, pendingCopyID
+}
+
+func TestReconcileEvents(t *testing.T) {
+	f := reconcileDB(t)
+	store := NewChangeStore(f.db)
+	eventID, duplicateID, pendingCopyID := f.addEvent()
+
+	reconcile(t, store, 8)
+
+	want := []string{
+		"source created", "tag created", "entity created", "post created", "post_entity created",
+		"event created", "event_post created", "duplicate created",
+	}
+	if got := kindOps(t, store); !slices.Equal(got, want) {
+		t.Fatalf("changes = %v, want %v", got, want)
+	}
+
+	refs := map[string]string{
+		"event":      eventID,
+		"event_post": eventID + ":" + f.postID,
+		"duplicate":  duplicateID,
+	}
+
+	for kind, ref := range refs {
+		if len(dataOf(t, one(t, changesOf(t, f.db, kind, ref), kind))) == 0 {
+			t.Errorf("%s has an empty snapshot", kind)
+		}
+	}
+
+	if got := dataOf(t, one(t, changesOf(t, f.db, "duplicate", duplicateID), "duplicate"))["postId"]; got != f.postID {
+		t.Errorf("duplicate data postId = %v, want %s", got, f.postID)
+	}
+
+	if got := changesOf(t, f.db, "duplicate", pendingCopyID); len(got) != 0 {
+		t.Errorf("duplicate of a pending original changes = %+v, want none", got)
+	}
+
+	reconcile(t, store, 0)
+}
+
+func TestReconcileEventUpdated(t *testing.T) {
+	f := reconcileDB(t)
+	store := NewChangeStore(f.db)
+	_, duplicateID, pendingCopyID := f.addEvent()
+
+	reconcile(t, store, 8)
+
+	f.exec(
+		`UPDATE events SET updated_at = updated_at + interval '1 hour'`,
+		`UPDATE raw_posts SET fetched_at = fetched_at + interval '1 hour' WHERE url IN ('https://r.example/copy', 'https://r.example/pending-copy')`,
+	)
+
+	reconcile(t, store, 2)
+
+	if got := kindOps(t, store)[8:]; !slices.Equal(got, []string{"event updated", "duplicate updated"}) {
+		t.Errorf("new changes = %v, want [event updated duplicate updated]", got)
+	}
+
+	if got := changesOf(t, f.db, "duplicate", pendingCopyID); len(got) != 0 {
+		t.Errorf("duplicate of a pending original changes = %+v, want none", got)
+	}
+
+	// A resync clears the pointer. Without a snapshot there is nothing to update.
+	if _, err := f.db.Exec(context.Background(), `UPDATE raw_posts SET duplicate_of = NULL WHERE id = $1`, duplicateID); err != nil {
+		t.Fatalf("err clear duplicate_of: %v", err)
+	}
+
+	reconcile(t, store, 0)
+}
+
+func TestReconcileEventRemoved(t *testing.T) {
+	f := reconcileDB(t)
+	store := NewChangeStore(f.db)
+	eventID, _, _ := f.addEvent()
+	link := eventID + ":" + f.postID
+
+	reconcile(t, store, 8)
+
+	event := one(t, changesOf(t, f.db, "event", eventID), "event")
+	ep := one(t, changesOf(t, f.db, "event_post", link), "event_post")
+
+	f.exec(`DELETE FROM events`)
+
+	reconcile(t, store, 2)
+
+	if got := kindOps(t, store)[8:]; !slices.Equal(got, []string{"event removed", "event_post removed"}) {
+		t.Fatalf("new changes = %v, want [event removed event_post removed]", got)
+	}
+
+	for _, c := range []struct {
+		kind, ref string
+		last      domain.Change
+	}{
+		{"event", eventID, event},
+		{"event_post", link, ep},
+	} {
+		changes := changesOf(t, f.db, c.kind, c.ref)
+		if len(changes) != 2 || changes[1].Op != "removed" {
+			t.Fatalf("%s changes = %+v, want created then removed", c.kind, changes)
+		}
+
+		if !reflect.DeepEqual(dataOf(t, changes[1]), dataOf(t, c.last)) {
+			t.Errorf("%s removed data = %v, want the last snapshot %v", c.kind, dataOf(t, changes[1]), dataOf(t, c.last))
+		}
+	}
+
+	reconcile(t, store, 0)
+}
+
+func TestReconcileUpdatedDuplicateUsesIndex(t *testing.T) {
+	f := reconcileDB(t)
+	ctx := context.Background()
+
+	i := slices.IndexFunc(reconcileUpdated, func(s reconcileStep) bool { return s.name == "updated duplicate" })
+	if i < 0 {
+		t.Fatal("no updated duplicate step")
+	}
+
+	conn, err := f.db.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SET enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(ctx, `RESET enable_seqscan`)
+
+	rows, err := conn.Query(ctx, `EXPLAIN `+reconcileUpdated[i].sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.ContainsFunc(plan, func(l string) bool { return strings.Contains(l, "raw_posts_duplicate_of_idx") }) {
+		t.Errorf("plan does not use raw_posts_duplicate_of_idx:\n%s", strings.Join(plan, "\n"))
+	}
 }

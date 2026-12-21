@@ -27,12 +27,34 @@ The [article lifecycle](architecture.md) records the current revision’s progre
 6. A score of 0.8 or more sets `accepted`. A lower score sets `rejected`.
 7. Enrichment claims accepted rows directly from PostgreSQL.
 
+**Urgency**
+
+1. The same Jev request carries a second question, `urgent`. It runs on the same title and markdown.
+2. The instructions read: "Is this news a reader would need within the hour: a new event, decision, result or announcement, published while it is still unfolding?"
+3. True means "A fresh report of something that just happened or was just announced."
+4. False means "Analysis, opinion, background, guides, features, or coverage of something days old."
+5. The score is saved as `raw_posts.urgency`, in the same write as the status. A rejected post keeps its score too.
+6. Urgency never decides acceptance. Only the `article` score does.
+7. The score stays NULL when the check did not run. That covers no Jev key, a manual override and a duplicate.
+8. The score is also in the `quality_check` step output as `urgency`. Enrich reads it, see [enrich](enrich.md).
+9. A resync clears the score with `Reclaim`, then the check sets it again.
+10. Jev fails the whole request when any answer is missing. So a missing urgency answer is an error and leaves the article `extracted` for retry.
+
 **Retry**
 
 1. Workers claim due `extracted` rows in order of eligibility.
 2. During a provider outage each affected worker pauses for one minute. Outages do not consume the article's retry budget.
 3. Individual failures delay only that article. The delay doubles from one minute up to 64 minutes. Ten counted failures stop the revision.
 4. An accepted article that exhausts enrichment retries or completes a resync releases its copies for evaluation.
+
+Duplicates:
+
+- The status stays next to `duplicate_of`. Workers and the admin filter read the status, and a duplicate needs a final state that is neither accepted nor rejected.
+- `duplicate_of` can be empty while the status is `duplicate`. That covers rows from before events, and rows whose original was deleted.
+- No constraint ties the two. Resync clears the pointer when it returns a duplicate to `pending`.
+- A duplicate is never enriched and never becomes a post. It is served with the post its original became.
+- `FinishQuality` writes the status, the urgency and the pointer together.
+- The `duplicate_check` step output carries `duplicateOf`.
 
 Rules:
 
@@ -42,13 +64,14 @@ Rules:
 
 ## Schema changes
 
-`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. `posts` has no status column.
+`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. [009_urgency.sql](../../internal/migrations/006_urgency.sql) adds `raw_posts.urgency`. [008_events.sql](../../internal/migrations/008_events.sql) adds `raw_posts.duplicate_of`. `posts` has no status column.
 
 ## Defaults
 
 | Parameter | Value | Why |
 |---|---|---|
 | Article threshold | 0.8 | `articleThreshold`, same as the tag threshold. |
+| Urgency threshold | 0.8 | `urgencyThreshold` in enrich, see [enrich](enrich.md). |
 | Article text | 60,000 characters | `maxArticleState`. |
 | Duplicate window | 7 days | `duplicateWindowDays`. |
 | Duplicate distance | 3 bits | `maxDuplicateDistance`. |

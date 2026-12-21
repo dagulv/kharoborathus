@@ -5,16 +5,16 @@
 
 ## Summary
 
-Relations between two posts are meant to be rows in `discovery_related_posts`. The table exists, but nothing writes or reads it. Today other tables hold what the relations would say, and near duplicates are dropped in step 1.
+Relations between two posts are meant to be rows in `discovery_related_posts`. The table exists, but nothing writes or reads it. Other tables hold what the relations would say. Duplicates keep `raw_posts.duplicate_of` and events group posts, see [events](events.md).
 
 ## Current state
 
 - `discovery_related_posts` is in [001_init.sql](../../internal/migrations/001_init.sql). `DiscoveryRelatedPost` in [post.go](../../internal/core/domain/post.go) is unused.
 - Near duplicates are caught by a simhash check in step 1, see below. The admin view links each new duplicate to its representative raw article.
-- Posts about the same event share a row in `discovery_search_query_posts`. See [search-discovery](search-discovery.md).
+- Event membership is stored in `event_posts`. See [search-discovery](search-discovery.md).
 - A discovered post's origin is `raw_posts.discovery_post_id` and that row's `from_post_id`. See [discovered-ingest](discovered-ingest.md).
 - The feed groups nothing. Every post is listed flat.
-- Not built: writing any relation, and any feed use of them.
+- Not built: writing `discovered` or any other relation to this table.
 
 ## Design
 
@@ -23,7 +23,7 @@ Relations between two posts are meant to be rows in `discovery_related_posts`. T
 Built. Catches wire copies, for example a TT article republished on several sites.
 
 1. `setSimhash` in [simhash.go](../../internal/core/service/source/simhash.go) computes a 64-bit simhash of the content before it is saved.
-2. `checkQuality` in [quality.go](../../internal/core/service/source/quality.go) calls `RawPostStore.HasDuplicate` in [article_work.go](../../internal/adapter/postgres/article_work.go) before Jev's article check.
+2. `checkQuality` in [quality.go](../../internal/core/service/source/quality.go) calls `RawPostStore.FindDuplicate` in [article_work.go](../../internal/adapter/postgres/article_work.go) before Jev's article check.
 3. Compare against accepted and published revisions from the last seven days, using a maximum distance of three bits.
 4. A match sets `duplicate` and stores the representative’s raw ID in `duplicate_of`. If enrichment exhausts its retries, its copies return to quality evaluation.
 
@@ -39,7 +39,7 @@ Rules:
 
 ### Relations
 
-Not built. The planned relations:
+Only `duplicate_of` and `same_event` have an equivalent, and not in this table. The planned relations:
 
 | Relation       | From       | To                                  | Metadata                                       |
 | -------------- | ---------- | ----------------------------------- | ---------------------------------------------- |
@@ -55,7 +55,7 @@ Rules:
 
 ## Schema changes
 
-[006_article_flow.sql](../../internal/migrations/006_article_flow.sql) adds `raw_posts.duplicate_of`. Existing duplicate rows have no stored representative.
+[009_article_flow.sql](../../internal/migrations/009_article_flow.sql) adds `raw_posts.duplicate_of`. Existing duplicate rows have no stored representative.
 
 In [001_init.sql](../../internal/migrations/001_init.sql):
 

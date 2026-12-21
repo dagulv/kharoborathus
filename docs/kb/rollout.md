@@ -14,7 +14,7 @@ Ships the design in six phases, in build order. Phases 1, 4 and 5 run today, and
 - Phases 1, 4 and 5 are built. Phase 3 is partly built.
 - Not built: phase 2, the classifier gate, and phase 6, promotion, dormancy and probe.
 - The fold into [001_init.sql](../../internal/migrations/001_init.sql) dropped the `switches` table, and the code reads no switches. [main.go](../../cmd/main.go) guards the paid and risky workers by configuration instead.
-- Migrations are [001_init.sql](../../internal/migrations/001_init.sql) to [007_operations.sql](../../internal/migrations/007_operations.sql). `kharoborathus migrate` runs them with tern.
+- Migrations are [001_init.sql](../../internal/migrations/001_init.sql) to [010_operations.sql](../../internal/migrations/010_operations.sql). `kharoborathus migrate` runs them with tern.
 
 ## Design
 

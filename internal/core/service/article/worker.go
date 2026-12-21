@@ -15,6 +15,7 @@ import (
 
 type Worker struct {
 	Store   *postgres.RawPostStore
+	Claim   func(context.Context, string) (domain.RawPost, bool, error)
 	Status  string
 	Process func(context.Context, *slog.Logger, domain.RawPost) error
 }
@@ -39,7 +40,11 @@ func (w Worker) Run(ctx context.Context, l *slog.Logger, hours schedule.Schedule
 
 // Only shared outages slow polling. Bad articles wait individually.
 func (w Worker) Next(ctx context.Context, l *slog.Logger) (bool, error) {
-	p, ok, err := w.Store.ClaimWork(ctx, w.Status)
+	claim := w.Claim
+	if claim == nil {
+		claim = w.Store.ClaimWork
+	}
+	p, ok, err := claim(ctx, w.Status)
 	if err != nil || !ok {
 		return false, err
 	}
