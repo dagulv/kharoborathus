@@ -48,7 +48,7 @@ Every write to a post, entity, post-entity link, source, tag, event, event membe
 
 - An event snapshot has no counts, since counts would rewrite the event on every new post. Consumers count `event_post` and `duplicate` changes. A removed event adds `mergedInto`, the survivor's id.
 - A `duplicate` snapshot has the id of its raw post and `postId`, the post its original became. It reaches the feed only once that post exists. Saving the post records `duplicate created` for each duplicate that already points at it. A `duplicate` is created once and then updated. An `updated` follows a new original.
-- An event and its memberships are recorded in the transaction that saves the post, after `post created`. Events are created at that point, so `event created` comes before `event_post created`.
+- An event and its memberships are recorded in the discovery transaction, after the post's own transaction has committed `post created`. `Join` creates events there, so `event created` comes before `event_post created`.
 - An event merge records the events as described in [events](events.md).
 
 **Ops.** `created`, `updated` and `removed`. Only an entity, a tag, a post-entity link, an event and an event membership are ever removed.
