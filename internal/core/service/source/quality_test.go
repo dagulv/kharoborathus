@@ -62,7 +62,7 @@ func TestJudgeQuestions(t *testing.T) {
 	if err != nil || scores["article"] != 0.9 || scores["urgent"] != 0.85 || f.calls != 1 {
 		t.Fatalf("scores %v calls %d err %v", scores, f.calls, err)
 	}
-	for _, key := range []string{"article", "depth", "causal_reasoning", "consequence_analysis", "decision_relevance", "evidence", "information_gain", "originality", "references", "event_significance", "material_information", "urgent"} {
+	for _, key := range []string{"article", "depth", "causal_reasoning", "consequence_analysis", "decision_relevance", "analytical_synthesis", "transferable_insight", "evidence", "information_gain", "originality", "references", "event_significance", "material_information", "urgent"} {
 		if q := f.questions[key]; q.Instructions == "" || q.Criteria == nil || q.Criteria.True == "" || q.Criteria.False == "" {
 			t.Errorf("incomplete question %s", key)
 		}

@@ -15,7 +15,7 @@ import (
 )
 
 // Bump when changing questions, criteria or decision rules. Recorded in the article trace.
-const qualityVersion = 4
+const qualityVersion = 5
 
 func question(instructions, yes, no string) port.NoulQuestion {
 	return port.NoulQuestion{Instructions: instructions, Criteria: &port.NoulCriteria{True: yes, False: no}}
@@ -37,6 +37,12 @@ var judgeQuestions = map[string]port.NoulQuestion{
 	"decision_relevance": question("Does the text establish a concrete reason to revise a decision or expectation?",
 		"Identifies a specific choice, obligation, forecast or assumption and explains what changes it. Binding terms, rates or deadlines can directly change available options.",
 		"A surprising fact, political association, past failure or large number alone. No benchmark or explicit basis for changing expectations or action. Do not invent possible uses."),
+	"transferable_insight": question("Does the article develop a principle, mechanism or framework that helps readers understand situations beyond this case?",
+		"Explains a reusable relationship, when it applies and how to reason about similar cases.",
+		"Isolated facts, anecdotes, generic advice or individual incidents without broader interpretation."),
+	"analytical_synthesis": question("Does the author combine existing knowledge, historical examples, evidence or established theories to derive a meaningful interpretation or conclusion?",
+		"Connects ideas, applies an established theory to a new context or compares competing explanations to derive a specific insight.",
+		"Simply summarizes, paraphrases or lists facts without developing an interpretation."),
 	"evidence": question("How well does the evidence support the central claims?",
 		"Relevant data, calculations, attributable reporting or observations substantiate the claims. Explicit comparisons with measurable outcomes count. An official decision can be direct evidence.",
 		"Unexplained numbers, isolated anecdotes, unsupported generalizations, incidental statistics or citations unrelated to the conclusion."),
@@ -145,6 +151,10 @@ func (q qualityScores) analysisRule() string {
 	if q["depth"] >= .90 && q["information_gain"] >= .80 && q["evidence"] >= .55 && q["originality"] >= .70 {
 		return "strong_reasoning"
 	}
+	if q["depth"] >= .85 && q["causal_reasoning"] >= .70 && q["consequence_analysis"] >= .80 &&
+		q["information_gain"] >= .55 && q["originality"] >= .55 && q["references"] >= .55 && q["evidence"] >= .30 {
+		return "analytical_synthesis"
+	}
 	return ""
 }
 
@@ -174,6 +184,9 @@ func (q qualityScores) decide(primary bool) (string, string) {
 	}
 	if q["depth"] >= .75 && q["information_gain"] >= .75 && q["evidence"] < .70 && q["originality"] < .80 {
 		analysis = append(analysis, "strong reasoning requires depth ≥ 0.90, information gain ≥ 0.80, evidence ≥ 0.55 and originality ≥ 0.70")
+	}
+	if q["depth"] >= .85 {
+		analysis = append(analysis, "synthesis requires causal reasoning ≥ 0.70, consequence analysis ≥ 0.80, information gain, originality and references ≥ 0.55 and evidence ≥ 0.30")
 	}
 	if q["event_significance"] < .80 {
 		news = append(news, "event significance < 0.80")

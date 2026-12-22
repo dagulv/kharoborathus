@@ -155,3 +155,29 @@ func TestDagensPSBankruptciesRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestAnalyticalSynthesis(t *testing.T) {
+	for name, q := range map[string]qualityScores{
+		"AI and economic policy": {"article": .98, "depth": .92, "causal_reasoning": .83, "consequence_analysis": .86, "information_gain": .58, "originality": .71, "references": .59, "evidence": .40},
+		"Global debt crisis":     {"article": .98, "depth": .85, "causal_reasoning": .76, "consequence_analysis": .82, "information_gain": .65, "originality": .59, "references": .66, "evidence": .34},
+		"boundary":               {"article": .80, "depth": .85, "causal_reasoning": .70, "consequence_analysis": .80, "information_gain": .55, "originality": .55, "references": .55, "evidence": .30},
+	} {
+		if path, reason := q.decide(false); path != "analysis" || q.analysisRule() != "analytical_synthesis" {
+			t.Errorf("%s: %s %s", name, path, reason)
+		}
+		if name != "boundary" {
+			continue
+		}
+		q["transferable_insight"], q["analytical_synthesis"] = 1, 1
+		for k, v := range q {
+			if k == "transferable_insight" || k == "analytical_synthesis" {
+				continue
+			}
+			q[k] = math.Nextafter(v, 0)
+			if path, _ := q.decide(false); path != "" {
+				t.Errorf("%s below threshold: %s", k, path)
+			}
+			q[k] = v
+		}
+	}
+}

@@ -1131,3 +1131,34 @@ func TestPublishedReview(t *testing.T) {
 		t.Fatal("rejected article in feed", p, err)
 	}
 }
+
+func TestReviewRestoresCorrectedArticle(t *testing.T) {
+	ctx := t.Context()
+	db := dbtest.New(t)
+	d, s := seedSource(t, db, "https://a.example", "https://a.example/feed")
+	store := NewPostStore(db)
+	id := seedPost(t, db, s, d, "https://a.example/essay", "sv", "Old", nil, "0", "0")
+	if _, err := db.Exec(ctx, `UPDATE posts SET raw_revision=1,editorial_review='{"version":4,"path":""}';
+ UPDATE raw_posts SET revision=2,status='extracted',content='{"title":"Essay","content":"Full text"}'`); err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.NextReview(ctx, 5, "2100-01-01T00:00:00Z")
+	if err != nil || p.Revision != 2 || p.Content != "Full text" || p.Title != "Essay" {
+		t.Fatal(p, err)
+	}
+	out := map[string]any{"version": 5, "path": "analysis"}
+	if err = store.SaveReview(ctx, p, 5, out, false); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := store.GetPost(ctx, id)
+	if err != nil || restored.Content != p.Content || restored.Title != p.Title {
+		t.Fatal(restored, err)
+	}
+	var status string
+	if err = db.QueryRow(ctx, "SELECT status FROM raw_posts WHERE id=$1", p.ID).Scan(&status); err != nil || status != "published" {
+		t.Fatal(status, err)
+	}
+	if _, err = store.NextReview(ctx, 5, "2100-01-01T00:00:00Z"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatal("requeued", err)
+	}
+}
