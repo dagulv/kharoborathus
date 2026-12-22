@@ -181,3 +181,18 @@ func TestAnalyticalSynthesis(t *testing.T) {
 		}
 	}
 }
+
+func TestSynthesisReferenceFloor(t *testing.T) {
+	q := qualityScores{"article": .98, "depth": .90, "causal_reasoning": .83, "consequence_analysis": .86, "information_gain": .58, "originality": .70, "references": .50, "evidence": .41}
+	if q.analysisRule() != "analytical_synthesis" {
+		t.Fatal("strong synthesis rejected")
+	}
+	for _, key := range []string{"depth", "originality", "references"} {
+		v := q[key]
+		q[key] = math.Nextafter(v, 0)
+		if path, _ := q.decide(false); path != "" {
+			t.Errorf("%s below floor accepted", key)
+		}
+		q[key] = v
+	}
+}

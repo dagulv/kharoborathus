@@ -84,7 +84,20 @@ func (s *Service) assess(ctx context.Context, l *slog.Logger, p domain.RawPost, 
 			input[key] = value
 		}
 	}
-	scores, err := judge(ctx, s.Classifier, s.callsFor(p.ID, domain.StepQualityCheck), state)
+	var scores qualityScores
+	// v6 only changes thresholds. Reuse v5 answers for the identical input.
+	if review != nil && qualityVersion == 6 {
+		scores, err = review.ReviewScores(ctx, p, 5)
+		if err != nil {
+			return p, err
+		}
+	}
+	if scores != nil {
+		input["scoresFromVersion"] = 5
+		scores, err = validateScores(scores)
+	} else {
+		scores, err = judge(ctx, s.Classifier, s.callsFor(p.ID, domain.StepQualityCheck), state)
+	}
 	if err != nil {
 		l.Warn("check quality", "source", p.SourceID, "url", p.URL, "err", err)
 		s.step(ctx, p.ID, domain.StepQualityCheck, domain.OutcomeError, err.Error(), input, nil)

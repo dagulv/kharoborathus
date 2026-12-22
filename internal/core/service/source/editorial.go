@@ -15,7 +15,7 @@ import (
 )
 
 // Bump when changing questions, criteria or decision rules. Recorded in the article trace.
-const qualityVersion = 5
+const qualityVersion = 6
 
 func question(instructions, yes, no string) port.NoulQuestion {
 	return port.NoulQuestion{Instructions: instructions, Criteria: &port.NoulCriteria{True: yes, False: no}}
@@ -109,6 +109,10 @@ func judge(ctx context.Context, c port.Classifier, l *slog.Logger, state map[str
 	if err != nil {
 		return nil, fmt.Errorf("err classify article: %w", err)
 	}
+	return validateScores(scores)
+}
+
+func validateScores(scores qualityScores) (qualityScores, error) {
 	for key := range judgeQuestions {
 		if v, ok := scores[key]; !ok || math.IsNaN(v) || v < 0 || v > 1 {
 			return nil, fmt.Errorf("%w: invalid quality score for %s", port.ErrIncomplete, key)
@@ -151,8 +155,11 @@ func (q qualityScores) analysisRule() string {
 	if q["depth"] >= .90 && q["information_gain"] >= .80 && q["evidence"] >= .55 && q["originality"] >= .70 {
 		return "strong_reasoning"
 	}
+	// Allow slightly weaker references only at the strong reasoning
+	// thresholds for depth and originality.
+	references := q["references"] >= .55 || (q["references"] >= .50 && q["depth"] >= .90 && q["originality"] >= .70)
 	if q["depth"] >= .85 && q["causal_reasoning"] >= .70 && q["consequence_analysis"] >= .80 &&
-		q["information_gain"] >= .55 && q["originality"] >= .55 && q["references"] >= .55 && q["evidence"] >= .30 {
+		q["information_gain"] >= .55 && q["originality"] >= .55 && references && q["evidence"] >= .30 {
 		return "analytical_synthesis"
 	}
 	return ""
@@ -186,7 +193,7 @@ func (q qualityScores) decide(primary bool) (string, string) {
 		analysis = append(analysis, "strong reasoning requires depth ≥ 0.90, information gain ≥ 0.80, evidence ≥ 0.55 and originality ≥ 0.70")
 	}
 	if q["depth"] >= .85 {
-		analysis = append(analysis, "synthesis requires causal reasoning ≥ 0.70, consequence analysis ≥ 0.80, information gain, originality and references ≥ 0.55 and evidence ≥ 0.30")
+		analysis = append(analysis, "synthesis requires causal reasoning ≥ 0.70, consequence analysis ≥ 0.80, information gain, originality and references ≥ 0.55 (references ≥ 0.50 with depth ≥ 0.90 and originality ≥ 0.70) and evidence ≥ 0.30")
 	}
 	if q["event_significance"] < .80 {
 		news = append(news, "event significance < 0.80")

@@ -27,7 +27,7 @@ The [article lifecycle](architecture.md) records the current revision’s progre
 6. The article score must reach 0.80 and at least one path below must pass. Otherwise the worker sets `rejected`.
 7. Enrichment claims accepted rows directly from PostgreSQL.
 
-### Editorial policy v5
+### Editorial policy v6
 
 | Path | Minimum scores |
 |---|---|
@@ -36,6 +36,8 @@ The [article lifecycle](architecture.md) records the current revision’s progre
 | Analytical synthesis | Depth ≥ 0.85, causal reasoning ≥ 0.70, consequence analysis ≥ 0.80, information gain, originality and references each ≥ 0.55 and evidence ≥ 0.30 |
 | News | Event significance ≥ 0.80, information gain ≥ 0.70 and evidence ≥ 0.65 |
 | Primary | Verified feed and material information ≥ 0.75 |
+
+For analytical synthesis the reference minimum drops to 0.50 when depth reaches 0.90 and originality reaches 0.70. These are the depth and originality thresholds for strong reasoning.
 
 The standard and strong reasoning paths also require at least 0.75 on causal reasoning, consequence analysis or decision relevance. News requires at least 0.75 on consequence analysis or decision relevance. A mechanism can explain a historical trend. News must explain what changes for someone or establish a specific basis for revising a decision or expectation. Counts of past losses alone fall short.
 
@@ -48,6 +50,8 @@ The admin quality step records the policy version, structural signals, verified 
 ### Reviewing published posts
 
 Run `kharoborathus review <published-through RFC3339> <batch-size> <extra-daily-jev-calls>` with a fixed publication cutoff. Use zero extra calls unless an operator approves a temporary allowance. This raises the daily call ceiling only for the review process. Repeating the same allowance on the same UTC day keeps the same ceiling. The normal spend cap, pause switch and zero limits still apply.
+
+Version 6 reuses version 5 scores for the same URL, revision, title and body because the questions are identical. The trace records the original score version.
 
 The command includes previously rejected publications and skips completed reviews of this policy version. It scores the stored article body, preferring a newer extracted revision with nonempty Markdown. It saves the reviewed title and body with the decision and preserves existing summaries and tags. A provider failure stops the batch for retry. The review stays with the published revision. A rejection hides the post from public reads while retaining admin history. A newly published replacement clears the old review.
 

@@ -1146,9 +1146,20 @@ func TestReviewRestoresCorrectedArticle(t *testing.T) {
 	if err != nil || p.Revision != 2 || p.Content != "Full text" || p.Title != "Essay" {
 		t.Fatal(p, err)
 	}
-	out := map[string]any{"version": 5, "path": "analysis"}
+	out := map[string]any{"version": 5, "path": "analysis", "scores": map[string]float64{"article": .98}}
 	if err = store.SaveReview(ctx, p, 5, out, false); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := store.ReviewScores(ctx, p, 5); err != nil || got["article"] != .98 {
+		t.Fatal(got, err)
+	}
+	changed := p
+	changed.Content = "different"
+	if got, err := store.ReviewScores(ctx, changed, 5); err != nil || got != nil {
+		t.Fatal(got, err)
+	}
+	if got, err := store.ReviewScores(ctx, p, 4); err != nil || got != nil {
+		t.Fatal(got, err)
 	}
 	restored, err := store.GetPost(ctx, id)
 	if err != nil || restored.Content != p.Content || restored.Title != p.Title {

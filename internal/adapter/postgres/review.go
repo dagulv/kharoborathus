@@ -58,3 +58,12 @@ func (s *PostStore) SaveReview(ctx context.Context, p domain.RawPost, version in
 		return record(ctx, tx, domain.ChangePost, domain.OpUpdated, id)
 	})
 }
+
+// ReviewScores returns nil for a new revision or a different question set.
+func (s *PostStore) ReviewScores(ctx context.Context, p domain.RawPost, version int) (map[string]float64, error) {
+	var scores map[string]float64
+	err := s.db.QueryRow(ctx, `SELECT CASE WHEN raw_revision=$2 AND title=$3 AND content=$4
+ AND (editorial_review->>'version')::int=$5 THEN editorial_review->'scores' END
+ FROM posts WHERE url=$1`, p.URL, p.Revision, p.Title, p.Content, version).Scan(&scores)
+	return scores, err
+}
