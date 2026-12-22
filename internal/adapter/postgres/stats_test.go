@@ -188,3 +188,30 @@ func TestLiveBudgetChange(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestReviewAllowance(t *testing.T) {
+	db := dbtest.New(t)
+	ctx := t.Context()
+	s := NewStatsStore(db)
+	if err := s.Pause(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLimits(ctx, "jev", new(1), new(300)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reserve(ctx, "jev", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reserveWithAllowance(ctx, "jev", 201, 1); !errors.Is(err, port.ErrUnavailable) {
+		t.Fatal("money cap", err)
+	}
+	if _, err := s.reserveWithAllowance(ctx, "jev", 100, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reserveWithAllowance(ctx, "jev", 100, 1); !errors.Is(err, port.ErrUnavailable) {
+		t.Fatal("extra calls exceeded", err)
+	}
+	if _, err := s.reserve(ctx, "jev", 100); !errors.Is(err, port.ErrUnavailable) {
+		t.Fatal("normal traffic", err)
+	}
+}

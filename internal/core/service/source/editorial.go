@@ -15,7 +15,7 @@ import (
 )
 
 // Bump when changing questions, criteria or decision rules. Recorded in the article trace.
-const qualityVersion = 3
+const qualityVersion = 4
 
 func question(instructions, yes, no string) port.NoulQuestion {
 	return port.NoulQuestion{Instructions: instructions, Criteria: &port.NoulCriteria{True: yes, False: no}}
@@ -28,6 +28,15 @@ var judgeQuestions = map[string]port.NoulQuestion{
 	"depth": question("Does the author develop substantial reasoning about why or how something happens?",
 		"Connects premises to conclusions through mechanisms, comparisons, trade-offs or interpretation of evidence. A reader can follow and assess the argument.",
 		"Introduces a textbook concept, briefly illustrates it with an anecdote, speculates in passing, or lists figures without examining them."),
+	"causal_reasoning": question("Does the author explain why an outcome occurs?",
+		"Traces a supported mechanism from causes to outcomes, tests an explanation against alternatives or explains how changing one factor changes another.",
+		"Chronology, correlation, blame, generic speculation or a list of outcomes without explaining the mechanism."),
+	"consequence_analysis": question("Does the text explain a further consequence and how it follows for a specific affected group?",
+		"Shows how a development changes constraints, incentives, costs or risks for identifiable people or institutions, beyond the immediate reported result.",
+		"Only counts past losses, layoffs or other direct outcomes, names affected parties, or leaves readers to infer further implications."),
+	"decision_relevance": question("Does the text establish a concrete reason to revise a decision or expectation?",
+		"Identifies a specific choice, obligation, forecast or assumption and explains what changes it. Binding terms, rates or deadlines can directly change available options.",
+		"A surprising fact, political association, past failure or large number alone. No benchmark or explicit basis for changing expectations or action. Do not invent possible uses."),
 	"evidence": question("How well does the evidence support the central claims?",
 		"Relevant data, calculations, attributable reporting or observations substantiate the claims. Explicit comparisons with measurable outcomes count. An official decision can be direct evidence.",
 		"Unexplained numbers, isolated anecdotes, unsupported generalizations, incidental statistics or citations unrelated to the conclusion."),
@@ -117,8 +126,19 @@ func (s *Service) verifiedPrimary(ctx context.Context, p domain.RawPost) (bool, 
 	return s.SourceStore.ActiveFeed(ctx, p.SourceID, feed)
 }
 
+func (q qualityScores) usefulNews() bool {
+	return q["consequence_analysis"] >= .75 || q["decision_relevance"] >= .75
+}
+
+func (q qualityScores) explains() bool {
+	return q["causal_reasoning"] >= .75 || q.usefulNews()
+}
+
 // Record which analysis rule qualified a post without changing the public path.
 func (q qualityScores) analysisRule() string {
+	if !q.explains() {
+		return ""
+	}
 	if q["depth"] >= .75 && q["information_gain"] >= .75 && (q["evidence"] >= .70 || q["originality"] >= .80) {
 		return "standard"
 	}
@@ -137,6 +157,12 @@ func (q qualityScores) decide(primary bool) (string, string) {
 		return "analysis", ""
 	}
 	var analysis, news []string
+	if !q.explains() {
+		analysis = append(analysis, "causal reasoning, consequence analysis and decision relevance all < 0.75")
+	}
+	if !q.usefulNews() {
+		news = append(news, "consequence analysis and decision relevance both < 0.75")
+	}
 	if q["depth"] < .75 {
 		analysis = append(analysis, "depth < 0.75")
 	}
@@ -146,7 +172,7 @@ func (q qualityScores) decide(primary bool) (string, string) {
 	if q["evidence"] < .70 && q["originality"] < .80 {
 		analysis = append(analysis, "evidence < 0.70 and originality < 0.80")
 	}
-	if q["depth"] >= .75 && q["information_gain"] >= .75 {
+	if q["depth"] >= .75 && q["information_gain"] >= .75 && q["evidence"] < .70 && q["originality"] < .80 {
 		analysis = append(analysis, "strong reasoning requires depth ≥ 0.90, information gain ≥ 0.80, evidence ≥ 0.55 and originality ≥ 0.70")
 	}
 	if q["event_significance"] < .80 {

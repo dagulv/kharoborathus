@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/core/port"
 )
@@ -50,6 +51,21 @@ func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.Raw
 		return p, nil
 	}
 
+	return s.assess(ctx, l, p, nil)
+}
+
+// ReviewPublished skips ingestion, duplicate matching and enrichment. The post
+// itself would otherwise be a duplicate candidate.
+func (s *Service) ReviewPublished(ctx context.Context, l *slog.Logger, posts *postgres.PostStore, before string) error {
+	p, err := posts.NextReview(ctx, qualityVersion, before)
+	if err != nil {
+		return err
+	}
+	_, err = s.assess(ctx, l, p, posts)
+	return err
+}
+
+func (s *Service) assess(ctx context.Context, l *slog.Logger, p domain.RawPost, review *postgres.PostStore) (domain.RawPost, error) {
 	primary, err := s.verifiedPrimary(ctx, p)
 	if err != nil {
 		return p, err
@@ -59,6 +75,9 @@ func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.Raw
 		"contentChars":    len([]rune(p.Content)),
 		"version":         qualityVersion,
 		"verifiedPrimary": primary,
+	}
+	if review != nil {
+		input["publishedRevision"] = p.Revision
 	}
 	for key, value := range state {
 		if key != "article" {
@@ -82,6 +101,13 @@ func (s *Service) checkQuality(ctx context.Context, l *slog.Logger, p domain.Raw
 
 	if path == "analysis" {
 		output["analysisRule"] = scores.analysisRule()
+	}
+	if review != nil {
+		output["reason"] = reason
+		output["verifiedPrimary"] = primary
+		if err := review.SaveReview(ctx, p, qualityVersion, output, path == ""); err != nil {
+			return p, err
+		}
 	}
 	if path == "" {
 		s.step(ctx, p.ID, domain.StepQualityCheck, domain.OutcomeStopped, reason, input, output)

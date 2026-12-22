@@ -47,6 +47,9 @@ func main() {
 	defer cancel()
 
 	run := app
+	if len(os.Args) > 1 && os.Args[1] == "review" {
+		run = review
+	}
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
 		run = migrate
 	}

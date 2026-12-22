@@ -1089,3 +1089,45 @@ func TestListPostsByEvent(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishedReview(t *testing.T) {
+	ctx := t.Context()
+	db := dbtest.New(t)
+	d, s := seedSource(t, db, "https://a.example", "https://a.example/feed")
+	store := NewPostStore(db)
+	for _, draft := range []bool{false, true} {
+		url := fmt.Sprintf("https://a.example/%t", draft)
+		id := seedPost(t, db, s, d, url, "sv", "Published", nil, "0", "0")
+		if !draft {
+			if _, err := db.Exec(ctx, "UPDATE posts SET raw_revision=1 WHERE id=$1", id); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := db.Exec(ctx, "UPDATE raw_posts SET status='extracted' WHERE url=$1", url); err != nil {
+			t.Fatal(err)
+		}
+		p, err := store.NextReview(ctx, 4, "2100-01-01T00:00:00Z")
+		if err != nil || p.Title != "Published" || p.Content != "body" {
+			t.Fatal(p, err)
+		}
+		out := map[string]any{"version": 4, "path": ""}
+		if err = store.SaveReview(ctx, p, 4, out, true); err != nil {
+			t.Fatal(err)
+		}
+		if err = store.SaveReview(ctx, p, 4, out, true); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal("double review", err)
+		}
+		if _, err = store.NextReview(ctx, 4, "2100-01-01T00:00:00Z"); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal("requeued", err)
+		}
+		if _, err = store.GetPost(ctx, id); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal("visible", err)
+		}
+		var status string
+		if err = db.QueryRow(ctx, "SELECT status FROM raw_posts WHERE id=$1", p.ID).Scan(&status); err != nil || draft && status != "extracted" || !draft && status != "rejected" {
+			t.Fatal(status, err)
+		}
+	}
+	for p, err := range store.ListPosts(ctx, domain.PostFilter{}) {
+		t.Fatal("rejected article in feed", p, err)
+	}
+}

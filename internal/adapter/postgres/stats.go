@@ -24,8 +24,8 @@ func (s *StatsStore) Stats(ctx context.Context) (st domain.Stats, err error) {
 			(SELECT count(*) FROM sources WHERE deleted_at IS NULL),
 			(SELECT count(*) FROM sources WHERE deleted_at IS NULL AND enabled),
 			(SELECT count(*) FROM sources WHERE deleted_at IS NULL AND status = 'flagged'),
-			(SELECT count(*) FROM posts),
-			(SELECT count(*) FROM posts WHERE created_at > now() - interval '24 hours'),
+			(SELECT count(*) FROM public_posts),
+			(SELECT count(*) FROM public_posts WHERE created_at > now() - interval '24 hours'),
 			(SELECT count(*) FROM discovery_search_queries WHERE searched_at > now() - interval '24 hours' AND result IS NOT NULL)
 		`).Scan(&st.Sources, &st.EnabledSources, &st.FlaggedSources, &st.Posts, &st.PostsToday, &st.SearchesToday); err != nil {
 		return st, fmt.Errorf("err get stats: %w", err)

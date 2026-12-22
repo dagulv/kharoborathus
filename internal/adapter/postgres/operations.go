@@ -37,6 +37,10 @@ func (s *StatsStore) SetLimits(ctx context.Context, provider string, limit, budg
 // Reserve the full request before dispatch. The returned date belongs to the
 // reservation even when the response arrives after UTC midnight.
 func (s *StatsStore) reserve(ctx context.Context, provider string, amount int64) (time.Time, error) {
+	return s.reserveWithAllowance(ctx, provider, amount, 0)
+}
+
+func (s *StatsStore) reserveWithAllowance(ctx context.Context, provider string, amount int64, extra int) (time.Time, error) {
 	var day time.Time
 	err := s.db.QueryRow(ctx, `
 		WITH budget AS (
@@ -47,9 +51,9 @@ func (s *StatsStore) reserve(ctx context.Context, provider string, amount int64)
 		SELECT provider,(now() AT TIME ZONE 'UTC')::date,1,$2 FROM budget
 		ON CONFLICT(provider,day) DO UPDATE SET attempts=provider_usage.attempts+1,
 			estimated_micros=provider_usage.estimated_micros+excluded.estimated_micros
-		WHERE provider_usage.attempts < (SELECT daily_limit FROM budget)
+		WHERE provider_usage.attempts < (SELECT daily_limit::bigint + $3 FROM budget)
 			AND provider_usage.estimated_micros+excluded.estimated_micros <= (SELECT budget_micros FROM budget)
-		RETURNING day`, provider, amount).Scan(&day)
+		RETURNING day`, provider, amount, extra).Scan(&day)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return day, fmt.Errorf("%w: %s paused or at daily limit", port.ErrUnavailable, provider)
 	}
@@ -62,10 +66,17 @@ func (s *StatsStore) reserve(ctx context.Context, provider string, amount int64)
 type limitedTransport struct {
 	store    *StatsStore
 	provider string
+	extra    int
 }
 
 func (s *StatsStore) Transport(provider string) http.RoundTripper {
-	return limitedTransport{s, provider}
+	return limitedTransport{store: s, provider: provider}
+}
+
+// Only the explicit review process sees this allowance. The saved limits,
+// pause switch and spending cap still apply to normal workers.
+func (s *StatsStore) ReviewTransport(extra int) http.RoundTripper {
+	return limitedTransport{store: s, provider: "jev", extra: extra}
 }
 
 // Peak, uncached prices rounded up in microdollars. Unknown usage keeps
@@ -122,7 +133,7 @@ func (t limitedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, fmt.Errorf("jev request exceeds pilot size limit")
 		}
 	}
-	day, err := t.store.reserve(r.Context(), t.provider, hold)
+	day, err := t.store.reserveWithAllowance(r.Context(), t.provider, hold, t.extra)
 	if err != nil {
 		if r.Body != nil {
 			r.Body.Close()
@@ -156,14 +167,14 @@ func (s *StatsStore) SampleSize(ctx context.Context) error {
 func (s *StatsStore) operations(ctx context.Context, st *domain.Stats) error {
 	err := s.db.QueryRow(ctx, `
  SELECT
-		(SELECT count(*) FROM posts WHERE created_at>=date_trunc('day',now(),'UTC')),
+		(SELECT count(*) FROM public_posts WHERE created_at>=date_trunc('day',now(),'UTC')),
 		(SELECT count(*) FROM raw_posts WHERE created_at>now()-interval '24 hours'),
 		(SELECT count(DISTINCT metadata->>'raw_post_id') FROM logs WHERE type='step' AND metadata->>'step'='fetch' AND metadata->>'outcome'='passed' AND created_at>now()-interval '24 hours'),
 		(SELECT count(*) FROM raw_posts WHERE revision_at>now()-interval '24 hours' AND status<>'pending' AND content IS NOT NULL),
 		(SELECT count(*) FROM raw_posts WHERE revision_at>now()-interval '24 hours' AND status IN ('accepted','published')),
 		paused,pg_database_size(current_database()),
 		(SELECT bytes FROM database_samples WHERE sampled_at BETWEEN now()-interval '26 hours' AND now()-interval '24 hours' ORDER BY sampled_at DESC LIMIT 1),
-		(SELECT count(*) FROM posts WHERE created_at>now()-interval '1 hour'),
+		(SELECT count(*) FROM public_posts WHERE created_at>now()-interval '1 hour'),
 		(SELECT count(*) FROM post_discovery),
 		(SELECT count(*) FROM backfill_jobs),
 		(SELECT count(*) FROM backfill_jobs WHERE last_error IS NOT NULL),

@@ -35,7 +35,7 @@ func (s *PostStore) SavePost(ctx context.Context, tx pgx.Tx, p domain.Post, revi
 		ON CONFLICT (url) DO UPDATE SET
 			source_id = EXCLUDED.source_id, lang = EXCLUDED.lang, domain_id = EXCLUDED.domain_id, title = EXCLUDED.title,
 			short_content = EXCLUDED.short_content, content = EXCLUDED.content, tags = EXCLUDED.tags,
-			posted_at = EXCLUDED.posted_at, authors = EXCLUDED.authors, simhash = EXCLUDED.simhash, updated_at = now(), raw_revision = EXCLUDED.raw_revision
+			posted_at = EXCLUDED.posted_at, authors = EXCLUDED.authors, simhash = EXCLUDED.simhash, updated_at = now(), raw_revision = EXCLUDED.raw_revision, editorial_review = NULL
 		WHERE posts.raw_revision < EXCLUDED.raw_revision
 		RETURNING id, created_at, fetched_at, (xmax = 0) AS inserted
 		`, p.SourceID, p.URL, p.Lang, p.DomainID, p.Title, p.ShortContent, p.Content, p.Tags, p.PostedAt, p.Authors, p.Simhash, revision, p.FetchedAt).Scan(&p.ID, &p.CreatedAt, &p.FetchedAt, &inserted)
@@ -118,7 +118,7 @@ const publicEvent = `
 // Only enabled, active tag keys are public. Proposed keys stay on the row for promotion to count.
 var postsQuery = `
 	SELECT p.id, p.source_id, p.domain_id, d.base_url, p.url, p.lang, p.title, p.short_content, %s, v.tags, ev.keys, evs.ids, dup.n, p.authors, p.posted_at, p.created_at, p.fetched_at, source_trust(p.source_id)
-	FROM posts p
+	FROM public_posts p
 	JOIN domains d ON d.id = p.domain_id
 	CROSS JOIN LATERAL (
 		SELECT COALESCE(array_agg(u.key ORDER BY u.ord), '{}') AS tags

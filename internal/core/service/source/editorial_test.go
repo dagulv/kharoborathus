@@ -21,22 +21,25 @@ func TestEditorialDecision(t *testing.T) {
 	}{
 		{"Jag kan flyga", qualityScores{"article": .97, "depth": .54, "information_gain": .43, "evidence": .45, "originality": .25, "references": .11, "event_significance": .06}, false, ""},
 		{"Tillämpad spelteori", qualityScores{"article": .86, "depth": .20, "information_gain": .28, "evidence": .30, "originality": .26, "references": .62, "event_significance": .12}, false, ""},
-		{"small-cap comparison", qualityScores{"article": .97, "depth": .89, "information_gain": .85, "evidence": .56, "originality": .80}, false, "analysis"},
-		{"income tax", qualityScores{"article": 0.98, "depth": 0.94, "information_gain": 0.92, "evidence": 0.75, "originality": 0.81}, false, "analysis"},
-		{"energy dependence", qualityScores{"article": 0.98, "depth": 0.93, "information_gain": 0.75, "evidence": 0.36, "originality": 0.81}, false, "analysis"},
-		{"household solvency", qualityScores{"article": 0.98, "depth": 0.94, "information_gain": 0.91, "evidence": 0.66, "originality": 0.91}, false, "analysis"},
-		{"capital gains tax", qualityScores{"article": 0.99, "depth": 0.94, "information_gain": 0.86, "evidence": 0.71, "originality": 0.84}, false, "analysis"},
-		{"equal weighting", qualityScores{"article": 0.98, "depth": 0.92, "information_gain": 0.84, "evidence": 0.49, "originality": 0.82}, false, "analysis"},
-		{"housing and interest rates", qualityScores{"article": 0.98, "depth": 0.91, "information_gain": 0.84, "evidence": 0.56, "originality": 0.85}, false, "analysis"},
-		{"Swedish capital flows", qualityScores{"article": 0.98, "depth": 0.92, "information_gain": 0.87, "evidence": 0.58, "originality": 0.83}, false, "analysis"},
-		{"US earnings mean reversion", qualityScores{"article": .98, "depth": .93, "information_gain": .84, "evidence": .60, "originality": .76}, false, "analysis"},
-		{"supported analysis", qualityScores{"article": .8, "depth": .75, "information_gain": .75, "evidence": .7}, false, "analysis"},
+		{"small-cap comparison", qualityScores{"causal_reasoning": .75, "article": .97, "depth": .89, "information_gain": .85, "evidence": .56, "originality": .80}, false, "analysis"},
+		{"income tax", qualityScores{"article": 0.98, "depth": 0.95, "information_gain": 0.92, "evidence": 0.74, "originality": 0.81, "causal_reasoning": 0.88, "consequence_analysis": 0.89, "decision_relevance": 0.48}, false, "analysis"},
+		{"energy dependence", qualityScores{"article": 0.98, "depth": 0.93, "information_gain": 0.75, "evidence": 0.37, "originality": 0.81, "causal_reasoning": 0.9, "consequence_analysis": 0.89, "decision_relevance": 0.59}, false, "analysis"},
+		{"household solvency", qualityScores{"article": 0.98, "depth": 0.94, "information_gain": 0.9, "evidence": 0.67, "originality": 0.91, "causal_reasoning": 0.86, "consequence_analysis": 0.81, "decision_relevance": 0.62}, false, "analysis"},
+		{"capital gains tax", qualityScores{"article": 0.98, "depth": 0.94, "information_gain": 0.86, "evidence": 0.71, "originality": 0.84, "causal_reasoning": 0.87, "consequence_analysis": 0.84, "decision_relevance": 0.68}, false, "analysis"},
+		{"equal weighting", qualityScores{"article": 0.98, "depth": 0.92, "information_gain": 0.84, "evidence": 0.48, "originality": 0.83, "causal_reasoning": 0.83, "consequence_analysis": 0.8, "decision_relevance": 0.74}, false, "analysis"},
+		{"housing and interest rates", qualityScores{"article": 0.98, "depth": 0.91, "information_gain": 0.85, "evidence": 0.56, "originality": 0.87, "causal_reasoning": 0.89, "consequence_analysis": 0.79, "decision_relevance": 0.68}, false, "analysis"},
+		{"Swedish capital flows", qualityScores{"article": 0.98, "depth": 0.92, "information_gain": 0.88, "evidence": 0.57, "originality": 0.83, "causal_reasoning": 0.86, "consequence_analysis": 0.85, "decision_relevance": 0.67}, false, "analysis"},
+		{"US earnings mean reversion", qualityScores{"article": 0.98, "depth": 0.92, "information_gain": 0.83, "evidence": 0.62, "originality": 0.76, "causal_reasoning": 0.85, "consequence_analysis": 0.78, "decision_relevance": 0.76}, false, "analysis"},
+		{"supported analysis", qualityScores{"causal_reasoning": .75, "article": .8, "depth": .75, "information_gain": .75, "evidence": .7}, false, "analysis"},
 		{"thin but linked and urgent", qualityScores{"article": 1, "depth": .74, "information_gain": 1, "references": 1, "evidence": 1, "urgent": 1}, false, ""},
-		{"strong reasoning below standard support", qualityScores{"article": 1, "depth": 1, "information_gain": 1, "evidence": .69, "originality": .79}, false, "analysis"},
-		{"unsupported commentary", qualityScores{"article": 1, "depth": 1, "information_gain": 1, "evidence": .54, "originality": .79}, false, ""},
-		{"obvious conclusion", qualityScores{"article": 1, "depth": 1, "evidence": 1, "information_gain": .74}, false, ""},
-		{"short acquisition report", qualityScores{"article": .8, "event_significance": .8, "information_gain": .7, "evidence": .65}, false, "news"},
-		{"unsubstantiated event", qualityScores{"article": 1, "event_significance": 1, "information_gain": 1, "evidence": .64}, false, ""},
+		{"strong reasoning below standard support", qualityScores{"causal_reasoning": .75, "article": 1, "depth": 1, "information_gain": 1, "evidence": .69, "originality": .79}, false, "analysis"},
+		{"unsupported commentary", qualityScores{"causal_reasoning": 1, "article": 1, "depth": 1, "information_gain": 1, "evidence": .54, "originality": .79}, false, ""},
+		{"obvious conclusion", qualityScores{"causal_reasoning": 1, "article": 1, "depth": 1, "evidence": 1, "information_gain": .74}, false, ""},
+		{"short acquisition report", qualityScores{"consequence_analysis": .75, "article": .8, "event_significance": .8, "information_gain": .7, "evidence": .65}, false, "news"},
+		{"binding rate change", qualityScores{"article": 1, "event_significance": 1, "information_gain": 1, "evidence": 1, "decision_relevance": .75}, false, "news"},
+		{"causal news without implications", qualityScores{"article": 1, "event_significance": 1, "information_gain": 1, "evidence": 1, "causal_reasoning": 1, "decision_relevance": .749, "consequence_analysis": .749}, false, ""},
+		{"high depth without explanation", qualityScores{"article": 1, "depth": 1, "information_gain": 1, "evidence": 1, "originality": 1}, false, ""},
+		{"unsubstantiated event", qualityScores{"decision_relevance": 1, "article": 1, "event_significance": 1, "information_gain": 1, "evidence": .64}, false, ""},
 		{"official decision", qualityScores{"article": .8, "material_information": .75}, true, "primary"},
 		{"routine notice", qualityScores{"article": 1, "material_information": .74}, true, ""},
 		{"unverified publisher", qualityScores{"article": 1, "material_information": 1}, false, ""},
@@ -129,7 +132,7 @@ func TestPrimaryRequiresReviewedFeed(t *testing.T) {
 }
 
 func TestStrongReasoningThresholds(t *testing.T) {
-	q := qualityScores{"article": .80, "depth": .90, "information_gain": .80, "evidence": .55, "originality": .70}
+	q := qualityScores{"causal_reasoning": .75, "article": .80, "depth": .90, "information_gain": .80, "evidence": .55, "originality": .70}
 	if path, reason := q.decide(false); path != "analysis" || q.analysisRule() != "strong_reasoning" {
 		t.Fatalf("boundary: %s %s", path, reason)
 	}
@@ -139,5 +142,16 @@ func TestStrongReasoningThresholds(t *testing.T) {
 			t.Errorf("%s below threshold: %s %s", key, path, reason)
 		}
 		q[key] = score
+	}
+}
+
+// https://www.dagensps.se/bors-finans/naringsministern-investerade-bolag-gick-i-konkurs/
+func TestDagensPSBankruptciesRejected(t *testing.T) {
+	q := qualityScores{"article": .97, "causal_reasoning": .09, "consequence_analysis": .14, "decision_relevance": .14, "depth": .11, "event_significance": .90, "evidence": .61, "information_gain": .89, "material_information": .04, "originality": .16, "references": .61, "urgent": .39}
+	for _, evidence := range []float64{.61, 1} {
+		q["evidence"] = evidence
+		if path, reason := q.decide(false); path != "" || !strings.Contains(reason, "consequence analysis and decision relevance both") {
+			t.Fatalf("evidence %v: %s %s", evidence, path, reason)
+		}
 	}
 }

@@ -365,18 +365,18 @@ func publicEventQuery(page string) string {
 	return `
 	WITH page AS (
 		SELECT ev.id, ev.entity, ev.action, ev.started_at FROM events ev
-		WHERE ` + publicEvent + page + `
+		WHERE (SELECT true FROM event_posts ep JOIN public_posts p ON p.id=ep.post_id WHERE ep.event_id=ev.id LIMIT 1) AND ` + publicEvent + page + `
 	), reports AS (
 		SELECT ep.event_id, p.url, p.source_id, p.domain_id, p.fetched_at, false AS duplicate,
 			CASE WHEN p.posted_at IS NULL OR p.posted_at > p.fetched_at THEN p.fetched_at ELSE p.posted_at END AS t
 		FROM page ev
 		JOIN event_posts ep ON ep.event_id = ev.id
-		JOIN posts p ON p.id = ep.post_id
+		JOIN public_posts p ON p.id = ep.post_id
 		UNION ALL
 		SELECT ep.event_id, d.url, d.source_id, d.domain_id, d.fetched_at, true, NULL
 		FROM page ev
 		JOIN event_posts ep ON ep.event_id = ev.id
-		JOIN posts p ON p.id = ep.post_id
+		JOIN public_posts p ON p.id = ep.post_id
 		JOIN raw_posts o ON o.url = p.url
 		JOIN raw_posts d ON d.duplicate_of = o.id
 	), counts AS (
@@ -397,6 +397,7 @@ func publicEventQuery(page string) string {
 		fr.url, fr.source_id, fd.base_url, fr.fetched_at, fr.duplicate,
 		(
 			SELECT avg(pe.sentiment) FROM event_posts ep
+			JOIN public_posts visible ON visible.id = ep.post_id
 			JOIN post_entities pe ON pe.post_id = ep.post_id AND pe.entity = ev.entity
 			WHERE ep.event_id = ev.id
 		)
@@ -499,7 +500,7 @@ func (s *EventStore) GetPublic(ctx context.Context, id string) (d domain.EventDe
 		rows, err = tx.Query(ctx, `
 			SELECT d.id, p.id, d.url, d.source_id, dd.base_url, d.fetched_at, source_trust(d.source_id)
 			FROM event_posts ep
-			JOIN posts p ON p.id = ep.post_id
+			JOIN public_posts p ON p.id = ep.post_id
 			JOIN raw_posts o ON o.url = p.url
 			JOIN raw_posts d ON d.duplicate_of = o.id
 			JOIN domains dd ON dd.id = d.domain_id

@@ -23,11 +23,11 @@ The [article lifecycle](architecture.md) records the current revision’s progre
 2. A match against an accepted or published representative from the last seven days sets `duplicate`.
 3. A resync with override accepts the post without asking Jev. Only a rejected post can be resynced this way.
 4. Without a Jev key the check is off. Sourced posts pass after duplicate checks. Discovered articles awaiting classification wait for Jev to return. New discovered ingest and search discovery are off.
-5. Otherwise Jev receives nine questions in one request covering the title and first 60,000 characters of Markdown. The request includes approximate word and paragraph counts, Markdown table detection, DOI mentions, external PDF links, and counts of distinct outbound links and hosts using the [discovery filters](link-extraction.md).
+5. Otherwise Jev receives twelve questions in one request covering the title and first 60,000 characters of Markdown. The request includes approximate word and paragraph counts, Markdown table detection, DOI mentions, external PDF links, and counts of distinct outbound links and hosts using the [discovery filters](link-extraction.md).
 6. The article score must reach 0.80 and at least one path below must pass. Otherwise the worker sets `rejected`.
 7. Enrichment claims accepted rows directly from PostgreSQL.
 
-### Editorial policy v3
+### Editorial policy v4
 
 | Path | Minimum scores |
 |---|---|
@@ -36,11 +36,19 @@ The [article lifecycle](architecture.md) records the current revision’s progre
 | News | Event significance ≥ 0.80, information gain ≥ 0.70 and evidence ≥ 0.65 |
 | Primary | Verified feed and material information ≥ 0.75 |
 
+Both analysis paths also require at least 0.75 on causal reasoning, consequence analysis or decision relevance. News requires at least 0.75 on consequence analysis or decision relevance. A mechanism can explain a historical trend. News must explain what changes for someone or establish a specific basis for revising a decision or expectation. Counts of past losses alone fall short.
+
 The primary path is limited to direct articles from the active Riksbank press release and ECB press feeds in `primaryFeeds`. The article's HTTPS host must match, ignoring a leading www. Discovered links and other enabled sources may still qualify through analysis or news.
 
 References measure meaningful use of sources. They provide a diagnostic score. Links alone cannot qualify a post, and original work can pass without links. A strong urgency score cannot rescue weak content.
 
-The admin quality step records the policy version, structural signals, verified feed status, scores and first matching path. The rejection reason lists unmet requirements. The legacy `score` and `threshold` fields refer to the article question only. Changes affect subsequent evaluations. Existing decisions remain until resync.
+The admin quality step records the policy version, structural signals, verified feed status, scores and first matching path. The rejection reason lists unmet requirements. The legacy `score` and `threshold` fields refer to the article question only. Changes affect subsequent evaluations. Existing decisions remain until resync or explicit review.
+
+### Reviewing published posts
+
+Run `kharoborathus review <published-through RFC3339> <batch-size> <extra-daily-jev-calls>` with a fixed publication cutoff. Use zero extra calls unless an operator approves a temporary allowance. This raises the daily call ceiling only for the review process. Repeating the same allowance on the same UTC day keeps the same ceiling. The normal spend cap, pause switch and zero limits still apply.
+
+The command scores stored publication text, skipping completed reviews of this policy version. A provider failure stops the batch for retry. The review stays with the published revision. A rejection hides the post from public reads while retaining admin history and any newer queued revision. A newly published replacement clears the old review.
 
 ### Calibration
 
@@ -58,7 +66,7 @@ For ten longer articles from Ekonomistas and Investerarfysikern, generate the la
 python3 internal/core/service/source/testdata/long_analysis.py > /tmp/long-analysis.json
 ```
 
-The initial v2 run accepted seven of ten. The AI policy, global debt crisis and US earnings articles missed the criteria. The v3 strong reasoning rule admits the US earnings example while preserving minimum scores on all four dimensions. All ten remain positive examples so future calibration can measure these misses. The offline decision tests freeze the passing scores and run without network access to Jev.
+The initial v2 run accepted seven of ten. The AI policy, global debt crisis and US earnings articles missed the criteria. The v3 strong reasoning rule admits the US earnings example while preserving minimum scores on all four dimensions. The v4 run retained those eight and missed the same AI and debt articles on information gain and support. All ten remain positive examples so future calibration can measure these misses. The offline decision tests freeze the passing scores and run without network access to Jev.
 
 **Urgency**
 
