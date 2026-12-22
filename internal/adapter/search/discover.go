@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/lib/links"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -36,7 +37,7 @@ func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, mentions []Menti
 
 	f.trusted = trusted
 	if trusted {
-		if f.Links, err = insertLinks(ctx, tx, post.ID, outboundLinks(post.Content, baseURL)); err != nil {
+		if f.Links, err = insertLinks(ctx, tx, post.ID, links.Outbound(post.Content, baseURL)); err != nil {
 			return Found{}, err
 		}
 	}

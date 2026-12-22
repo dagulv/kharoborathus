@@ -1,4 +1,4 @@
-package discovery
+package links
 
 import (
 	"net/url"
@@ -22,7 +22,7 @@ var blockedHosts = []string{
 	"flickr.com", "imgur.com", "giphy.com",
 }
 
-func outboundLinks(markdown, ownBaseURL string) []string {
+func Outbound(markdown, ownBaseURL string) []string {
 	var raw []string
 
 	for _, m := range markdownLink.FindAllStringSubmatch(markdown, -1) {
@@ -33,11 +33,11 @@ func outboundLinks(markdown, ownBaseURL string) []string {
 		raw = append(raw, m[2])
 	}
 
-	return filterLinks(raw, ownBaseURL)
+	return Filter(raw, ownBaseURL)
 }
 
-func filterLinks(raw []string, ownBaseURL string) []string {
-	own := hostOf(ownBaseURL)
+func Filter(raw []string, ownBaseURL string) []string {
+	own := Host(ownBaseURL)
 
 	var out []string
 
@@ -47,7 +47,7 @@ func filterLinks(raw []string, ownBaseURL string) []string {
 			continue
 		}
 
-		if host := hostOf(link); host == own || blocked(host) {
+		if host := Host(link); host == own || blocked(host) {
 			continue
 		}
 
@@ -87,7 +87,7 @@ func normalizeLink(raw string) (string, bool) {
 	return link, true
 }
 
-func hostOf(rawURL string) string {
+func Host(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return ""

@@ -20,6 +20,8 @@ import (
 // scores answers each question id it is asked, so a test sets article and urgent apart.
 type fakeClassifier struct {
 	score     float64
+	overrides map[string]float64
+	omit      string
 	urgent    float64
 	err       error
 	calls     int
@@ -42,39 +44,29 @@ func (f *fakeClassifier) Noul(_ context.Context, l *slog.Logger, state any, ques
 			scores[id] = f.score
 		case "urgent":
 			scores[id] = f.urgent
+		default:
+			scores[id] = 0.9
 		}
 	}
 
+	for k, v := range f.overrides {
+		scores[k] = v
+	}
+	delete(scores, f.omit)
 	return scores, f.err
 }
 
-func TestJudge(t *testing.T) {
-	for _, c := range []struct{ article, urgent float64 }{{0.8, 0.1}, {0.95, 0.85}, {0.79, 0.99}, {0, 0}} {
-		f := &fakeClassifier{score: c.article, urgent: c.urgent}
-
-		article, urgency, err := judge(context.Background(), f, slog.New(slog.DiscardHandler), "Volvo köper Northvolt", "text")
-		if err != nil || article != c.article || urgency != c.urgent {
-			t.Errorf("%+v: got %v, %v, %v", c, article, urgency, err)
+func TestJudgeQuestions(t *testing.T) {
+	f := &fakeClassifier{score: 0.9, urgent: 0.85}
+	scores, err := judge(context.Background(), f, slog.New(slog.DiscardHandler), qualityState(domain.RawPost{Title: "Title", Content: "text"}))
+	if err != nil || scores["article"] != 0.9 || scores["urgent"] != 0.85 || f.calls != 1 {
+		t.Fatalf("scores %v calls %d err %v", scores, f.calls, err)
+	}
+	for _, key := range []string{"article", "depth", "evidence", "information_gain", "originality", "references", "event_significance", "material_information", "urgent"} {
+		if q := f.questions[key]; q.Instructions == "" || q.Criteria == nil || q.Criteria.True == "" || q.Criteria.False == "" {
+			t.Errorf("incomplete question %s", key)
 		}
 	}
-}
-
-func TestJudgeAsksArticleAndUrgent(t *testing.T) {
-	f := &fakeClassifier{score: 0.9, urgent: 0.85}
-
-	article, urgency, err := judge(context.Background(), f, slog.New(slog.DiscardHandler), "Title", "text")
-	if err != nil || article != 0.9 || urgency != 0.85 {
-		t.Fatalf("got %v, %v, %v", article, urgency, err)
-	}
-
-	if f.calls != 1 {
-		t.Errorf("calls %d, want 1", f.calls)
-	}
-
-	if len(f.questions) != 2 {
-		t.Errorf("questions %+v, want article and urgent only", f.questions)
-	}
-
 	want := port.NoulQuestion{
 		Instructions: "Is this news a reader would need within the hour: a new event, decision, result or announcement, published while it is still unfolding?",
 		Criteria: &port.NoulCriteria{
@@ -96,7 +88,7 @@ func TestJudgeAsksArticleAndUrgent(t *testing.T) {
 func TestJudgeRequest(t *testing.T) {
 	c := &fakeClassifier{score: 1}
 
-	if _, _, err := judge(context.Background(), c, slog.New(slog.DiscardHandler), "Title", strings.Repeat("å", 70_000)); err != nil {
+	if _, err := judge(context.Background(), c, slog.New(slog.DiscardHandler), qualityState(domain.RawPost{Title: "Title", Content: strings.Repeat("å", 70_000)})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -113,7 +105,7 @@ func TestJudgeError(t *testing.T) {
 	for _, err := range []error{port.ErrUnavailable, port.ErrIncomplete} {
 		c := &fakeClassifier{score: 0.9, urgent: 0.9, err: err}
 
-		if _, _, got := judge(context.Background(), c, slog.New(slog.DiscardHandler), "t", "a"); !errors.Is(got, err) {
+		if _, got := judge(context.Background(), c, slog.New(slog.DiscardHandler), nil); !errors.Is(got, err) {
 			t.Errorf("err %v, want %v", got, err)
 		}
 	}

@@ -1,4 +1,4 @@
-package discovery
+package links
 
 import (
 	"slices"
@@ -15,14 +15,14 @@ func TestHostOf(t *testing.T) {
 	}
 
 	for in, want := range cases {
-		if got := hostOf(in); got != want {
+		if got := Host(in); got != want {
 			t.Errorf("%q: got %q", in, got)
 		}
 	}
 }
 
 func TestFilterLinks(t *testing.T) {
-	got := filterLinks([]string{
+	got := Filter([]string{
 		"https://news.example/a?utm_source=x#top",
 		"https://www.own.example/x",
 		"https://www.youtube.com/watch?v=1",
@@ -39,7 +39,7 @@ func TestFilterLinks(t *testing.T) {
 func TestFilterLinksTooLong(t *testing.T) {
 	long := "https://news.example/a?" + strings.Repeat("x", 3000)
 
-	if got := filterLinks([]string{long, "https://news.example/b"}, "https://own.example"); !slices.Equal(got, []string{"https://news.example/b"}) {
+	if got := Filter([]string{long, "https://news.example/b"}, "https://own.example"); !slices.Equal(got, []string{"https://news.example/b"}) {
 		t.Errorf("got %v", got)
 	}
 }
@@ -48,7 +48,7 @@ func TestOutboundLinks(t *testing.T) {
 	md := `[a](https://news.example/a?utm_source=x) ![img](https://img.example/i.png)
 [own](https://own.example/x) [t](<https://other.example/b> "title")`
 
-	if got, want := outboundLinks(md, "https://own.example"), []string{"https://news.example/a", "https://other.example/b"}; !slices.Equal(got, want) {
+	if got, want := Outbound(md, "https://own.example"), []string{"https://news.example/a", "https://other.example/b"}; !slices.Equal(got, want) {
 		t.Errorf("got %v", got)
 	}
 }

@@ -5,11 +5,11 @@
 
 ## Summary
 
-Step 1 asks Jev whether each raw post is an article before enrich sees it. Listings, product pages and other junk stop as `rejected`, so they never reach DeepSeek or the feed.
+Before enrichment, Jev evaluates whether a document contains substantial analysis, significant news or a material announcement from a verified primary source. A personal anecdote can be a genuine article and still be rejected.
 
 ## Current state
 
-- [quality.go](../../internal/core/service/source/quality.go): `checkQuality` runs the near-duplicate check, then the Jev `article` question.
+- [quality.go](../../internal/core/service/source/quality.go): `checkQuality` runs the near-duplicate check, then applies the [editorial policy](../../internal/core/service/source/editorial.go).
 - [worker.go](../../internal/core/service/article/worker.go) handles both first attempts and retries for every input.
 - [article_work.go](../../internal/adapter/postgres/article_work.go) handles claims, retries and final quality decisions.
 
@@ -23,18 +23,51 @@ The [article lifecycle](architecture.md) records the current revision’s progre
 2. A match against an accepted or published representative from the last seven days sets `duplicate`.
 3. A resync with override accepts the post without asking Jev. Only a rejected post can be resynced this way.
 4. Without a Jev key the check is off. Sourced posts pass after duplicate checks. Discovered articles awaiting classification wait for Jev to return. New discovered ingest and search discovery are off.
-5. Otherwise Jev gets the `article` question on the title and the first 60,000 characters of markdown.
-6. A score of 0.8 or more sets `accepted`. A lower score sets `rejected`.
+5. Otherwise Jev receives nine questions in one request covering the title and first 60,000 characters of Markdown. The request includes approximate word and paragraph counts, Markdown table detection, DOI mentions, external PDF links, and counts of distinct outbound links and hosts using the [discovery filters](link-extraction.md).
+6. The article score must reach 0.80 and at least one path below must pass. Otherwise the worker sets `rejected`.
 7. Enrichment claims accepted rows directly from PostgreSQL.
+
+### Editorial policy v3
+
+| Path | Minimum scores |
+|---|---|
+| Analysis | Depth ≥ 0.75, information gain ≥ 0.75, and either evidence ≥ 0.70 or originality ≥ 0.80 |
+| Analysis via strong reasoning | Depth ≥ 0.90, information gain ≥ 0.80, evidence ≥ 0.55 and originality ≥ 0.70 |
+| News | Event significance ≥ 0.80, information gain ≥ 0.70 and evidence ≥ 0.65 |
+| Primary | Verified feed and material information ≥ 0.75 |
+
+The primary path is limited to direct articles from the active Riksbank press release and ECB press feeds in `primaryFeeds`. The article's HTTPS host must match, ignoring a leading www. Discovered links and other enabled sources may still qualify through analysis or news.
+
+References measure meaningful use of sources. They provide a diagnostic score. Links alone cannot qualify a post, and original work can pass without links. A strong urgency score cannot rescue weak content.
+
+The admin quality step records the policy version, structural signals, verified feed status, scores and first matching path. The rejection reason lists unmet requirements. The legacy `score` and `threshold` fields refer to the article question only. Changes affect subsequent evaluations. Existing decisions remain until resync.
+
+### Calibration
+
+Use a labeled JSON array with `title`, `url`, `accept` (boolean), and either `content` (Markdown) or `html` for each example. Set `primary` only for examples independently verified as direct primary releases. The calibration test uses this label in place of a database lookup.
+
+```sh
+JEV_QUALITY_SAMPLE=/absolute/path/sample.json go test ./internal/core/service/source -run '^TestQualityCalibration$' -count=1 -v
+```
+
+This opt-in test sends each example to Jev with the development key and incurs one metered request per example outside the production budget. It prints per-example scores, false accepts and false rejects, alongside errors from using the article dimension alone on the same response. It fails on any mismatch. Review a separate sample across publishers, languages and paths before rollout. The three examples used to tune the criteria are regression cases and cannot estimate overall error rates.
+
+For ten longer articles from Ekonomistas and Investerarfysikern, generate the labeled file from the repository root with the command below. It downloads public WordPress content without calling Jev. Pass the file to the calibration test above. The optional `wantPath` field requires each article to qualify as `analysis`, so even acceptance through another path fails this check.
+
+```sh
+python3 internal/core/service/source/testdata/long_analysis.py > /tmp/long-analysis.json
+```
+
+The initial v2 run accepted seven of ten. The AI policy, global debt crisis and US earnings articles missed the criteria. The v3 strong reasoning rule admits the US earnings example while preserving minimum scores on all four dimensions. All ten remain positive examples so future calibration can measure these misses. The offline decision tests freeze the passing scores and run without network access to Jev.
 
 **Urgency**
 
-1. The same Jev request carries a second question, `urgent`. It runs on the same title and markdown.
+1. The same Jev request carries the `urgent` question. It runs on the same title and markdown.
 2. The instructions read: "Is this news a reader would need within the hour: a new event, decision, result or announcement, published while it is still unfolding?"
 3. True means "A fresh report of something that just happened or was just announced."
 4. False means "Analysis, opinion, background, guides, features, or coverage of something days old."
 5. The score is saved as `raw_posts.urgency`, in the same write as the status. A rejected post keeps its score too.
-6. Urgency never decides acceptance. Only the `article` score does.
+6. Urgency affects scheduling only.
 7. The score stays NULL when the check did not run. That covers no Jev key, a manual override and a duplicate.
 8. The score is also in the `quality_check` step output as `urgency`. Enrich reads it, see [enrich](enrich.md).
 9. A resync clears the score with `Reclaim`, then the check sets it again.
@@ -64,7 +97,7 @@ Rules:
 
 ## Schema changes
 
-`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. [009_urgency.sql](../../internal/migrations/006_urgency.sql) adds `raw_posts.urgency`. [008_events.sql](../../internal/migrations/008_events.sql) adds `raw_posts.duplicate_of`. `posts` has no status column.
+`raw_posts.status` and `raw_posts.simhash` are in [001_init.sql](../../internal/migrations/001_init.sql). [002_post_trace.sql](../../internal/migrations/002_post_trace.sql) adds the `missing` status and lets `raw_posts.content` be NULL until the fetch. [006_urgency.sql](../../internal/migrations/006_urgency.sql) adds `raw_posts.urgency`. [008_events.sql](../../internal/migrations/008_events.sql) adds `raw_posts.duplicate_of`. `posts` has no status column.
 
 ## Defaults
 

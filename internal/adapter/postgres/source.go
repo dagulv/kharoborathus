@@ -329,3 +329,10 @@ func (s *SourceStore) ActiveSources(ctx context.Context) ([]domain.Source, error
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Source, error) { return scanSource(row) })
 }
+
+// ActiveFeed checks the configured feed identity without granting authority to every active source.
+func (s *SourceStore) ActiveFeed(ctx context.Context, id, feed string) (bool, error) {
+	var active bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM sources WHERE id=$1 AND url=$2 AND adapter='rss' AND enabled AND status='active' AND deleted_at IS NULL)`, id, feed).Scan(&active)
+	return active, err
+}

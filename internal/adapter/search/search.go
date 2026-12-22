@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/dagulv/kharoborathus/internal/lib/links"
 	"github.com/dagulv/kharoborathus/internal/lib/schedule"
 )
 
@@ -86,7 +87,7 @@ func searchQuery(ctx context.Context, s searchStore, id string, se Searcher, f *
 		kept = []int{}
 	}
 
-	_, err = s.SaveKept(context.WithoutCancel(ctx), item, kept, filterLinks(urls, item.BaseURL))
+	_, err = s.SaveKept(context.WithoutCancel(ctx), item, kept, links.Filter(urls, item.BaseURL))
 	if err != nil {
 		return fmt.Errorf("err save kept %s: %w", id, err)
 	}

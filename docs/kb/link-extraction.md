@@ -10,7 +10,7 @@ Trusted posts queue outbound links in `discovery_posts` when the discovery worke
 ## Current state
 
 - [discover.go](../../internal/adapter/search/discover.go): `Discover` queues the links of a trusted post before it handles events.
-- [links.go](../../internal/adapter/search/links.go): parsing and filters, `outboundLinks` and `filterLinks`.
+- [links.go](../../internal/lib/links/links.go): parsing and filters, `Outbound` and `Filter`.
 - [store.go](../../internal/adapter/search/store.go): `insertLinks` writes the rows.
 - Post content is markdown with absolute links, because `setMarkdown` in [extract.go](../../internal/core/service/source/extract.go) converts with `converter.WithDomain`.
 - Links are queued even when discovered ingest is off.
