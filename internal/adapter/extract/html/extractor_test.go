@@ -3,6 +3,8 @@ package html
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -58,5 +60,27 @@ func TestExtractorFields(t *testing.T) {
 
 	if len(tr.samples[bare.ID]) != 1 || len(tr.requested[bare.ID]) != 2 {
 		t.Errorf("%d samples, requested %v", len(tr.samples[bare.ID]), tr.requested[bare.ID])
+	}
+}
+
+func TestPaginatedWordPress(t *testing.T) {
+	var article string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/wp-json/wp/v2/posts/123" || r.URL.Query().Get("_fields") != "link,content" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"link": article, "content": map[string]string{"rendered": "<p>" + strings.Repeat("Published research and findings. ", 10) + "</p><p>Second page.</p><script>noise</script>"}})
+	}))
+	defer server.Close()
+	article = server.URL + "/story/"
+	tr := newExtractor(&idleLLM{}, nil, nil, nil, discard)
+	tr.client = server.Client()
+	page := []byte(`<head><link rel="alternate" type="application/json" href="/wp-json/wp/v2/posts/123"></head><div class="entry-content"><p>Introduction.</p><a class="post-page-numbers">2</a></div>`)
+	got, err := tr.Content(t.Context(), discard, domain.Domain{}, article, page)
+	if err != nil || !strings.Contains(got, "Second page.") || strings.Contains(got, "noise") {
+		t.Fatal(got, err)
+	}
+	if _, err := tr.Content(t.Context(), discard, domain.Domain{}, server.URL+"/other/", page); err == nil {
+		t.Fatal("used the wrong article")
 	}
 }

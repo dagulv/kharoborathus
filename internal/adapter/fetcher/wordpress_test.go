@@ -177,3 +177,13 @@ func TestRSSBackfillCategoryFeed(t *testing.T) {
 		t.Errorf("err %v, want ErrNoArchive", err)
 	}
 }
+
+func TestWordPressAlternateOnlyOnSameSite(t *testing.T) {
+	for _, endpoint := range []string{"https://foreign.example/wp-json/wp/v2/posts/1", "/not-a-post", "/wp-json/wp/v2/posts/1?other=2", "/wp-json/wp/v2/posts/12/other"} {
+		page := []byte(`<head><link rel="alternate" type="application/json" href="` + endpoint + `"></head><div class="entry-content"><a class="post-page-numbers">2</a></div>`)
+		body, err := WordPressFullPost(t.Context(), nil, nil, "https://news.example/story/", page)
+		if err != nil || body != "" {
+			t.Errorf("%s: %q, %v", endpoint, body, err)
+		}
+	}
+}

@@ -56,8 +56,9 @@ type extraction struct {
 	Text     string
 	Failures []string
 
-	linkDensity float64
-	paragraphs  []string
+	completeProse bool
+	linkDensity   float64
+	paragraphs    []string
 }
 
 func (e extraction) OK() bool {
@@ -135,10 +136,22 @@ func contentGeneric(page []byte, title FieldRule) (e extraction) {
 
 	e.Title = readTitle(doc, title)
 
-	content := densest(doc.body)
+	// A short post can have fewer paragraphs than its comments or an author bio.
+	// Only use a unique body, since archive pages can contain many entries.
+	var content *nethtml.Node
+	entries := cascadia.QueryAll(doc.body, entryBody)
+	if len(entries) == 1 {
+		content = entries[0]
+		for _, n := range cascadia.QueryAll(content, entryWidgets) {
+			detach(n)
+		}
+	} else {
+		content = densest(doc.body)
+	}
 
 	for _, n := range cascadia.QueryAll(content, genericExclude) {
-		if linkDensity(n) > 0.5 || n.DataAtom == atom.Aside {
+		// A link-heavy list inside a known post body can be citations.
+		if n.DataAtom == atom.Aside || (len(entries) != 1 && linkDensity(n) > 0.5) {
 			detach(n)
 		}
 	}
@@ -150,9 +163,12 @@ func contentGeneric(page []byte, title FieldRule) (e extraction) {
 }
 
 var (
+	entryBody      = cascadia.MustCompile(".entry-content, .wp-block-post-content")
+	entryWidgets   = cascadia.MustCompile(".sharedaddy, .jp-relatedposts, #jp-relatedposts, .wp-block-comments, .comments-area")
 	headline       = mustParse("h1")
 	publishedTime  = mustParse("time[datetime]")
 	genericExclude = cascadia.MustCompile("aside, ul, ol, div, section, figure")
+	figureCaption  = cascadia.MustCompile("figure figcaption")
 	images         = cascadia.MustCompile("img, picture, figure, video")
 )
 
@@ -255,6 +271,16 @@ func output(e *extraction, content *nethtml.Node) {
 	e.Text = strings.Join(blocks(content), "\n\n")
 	e.paragraphs = paragraphs(content)
 	e.linkDensity = linkDensity(content)
+	// Captions often end in a label. Keep them in the rendered article and
+	// all safety checks, but check the last sentence of prose for truncation.
+	if !terminated(e.Text) {
+		if captions := cascadia.QueryAll(content, figureCaption); len(captions) > 0 {
+			for _, caption := range captions {
+				detach(caption)
+			}
+			e.completeProse = terminated(strings.Join(blocks(content), "\n\n"))
+		}
+	}
 }
 
 func sanity(e *extraction) {
@@ -290,7 +316,7 @@ func sanity(e *extraction) {
 		}
 	}
 
-	if !terminated(e.Text) {
+	if !terminated(e.Text) && !e.completeProse {
 		e.Failures = append(e.Failures, FailUnterminated)
 	}
 }

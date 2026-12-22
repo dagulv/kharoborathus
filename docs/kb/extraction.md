@@ -17,7 +17,7 @@ Reading a field:
 
 1. Read the field's rule from `domains.metadata.extract`.
 2. Apply it. Title and authors read the text of the match. postedAt reads `datetime`, then `content`, then the text.
-3. Content without a rule, or with an abstained one, reads the densest node. A content rule that matches nothing or several nodes fails the checks.
+3. Without a content rule, the extractor prefers a unique WordPress `.entry-content` or `.wp-block-post-content` container. It removes sharing, related-post and comment widgets and keeps reference lists. Otherwise it scores nodes by text density. A content rule that matches nothing or several nodes fails the checks.
 4. Other fields fall back without a rule, with a stored abstain, or when the rule matches nothing:
    - title: `h1`, `og:title`, then the `title` meta or `<title>`.
    - authors: `author`, `article:author` meta.
@@ -28,6 +28,9 @@ The `Extract` step per article:
 
 1. Resolve the domain from the final url, since a redirect can leave the host.
 2. Call `Content`. Its result replaces the fetcher's content only when it passes the checks and has more text.
+   - A numbered WordPress post can supply its complete body through its same-origin alternate post endpoint. The canonical link must match. The longer body must pass the usual checks.
+   - The extractor keeps figure captions and checks the end of the prose when a caption has no terminal punctuation.
+   - The trace records `contentSource` as `page` or `feed`. Feed includes archive input.
 3. Call `Title`, `Authors` and `PostedAt` only for fields the fetcher left empty.
 4. Stop the post as `missing` when it still has no content.
 

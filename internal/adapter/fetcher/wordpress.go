@@ -286,3 +286,54 @@ func (p wordpressPost) document() rssDocument {
 
 	return doc
 }
+
+// WordPressFullPost follows the alternate JSON representation only for a
+// numbered single post. WordPress renders all its pages in one REST response.
+func WordPressFullPost(ctx context.Context, client *http.Client, pacer *pace.Pacer, article string, page []byte) (string, error) {
+	if !bytes.Contains(page, []byte("post-page-numbers")) {
+		return "", nil
+	}
+	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(page))
+	if err != nil {
+		return "", err
+	}
+	if doc.Find(".entry-content a.post-page-numbers, .wp-block-post-content a.post-page-numbers").Length() == 0 {
+		return "", nil
+	}
+	raw := doc.Find(`head link[rel="alternate"][type="application/json"]`).AttrOr("href", "")
+	base, err := url.Parse(article)
+	if err != nil || raw == "" {
+		return "", nil
+	}
+	u, err := base.Parse(raw)
+	if err != nil || u.Scheme != base.Scheme || u.Host != base.Host || u.User != nil || u.RawQuery != "" || u.RawPath != "" {
+		return "", nil
+	}
+	id, ok := strings.CutPrefix(u.Path, "/wp-json/wp/v2/posts/")
+	if !ok {
+		return "", nil
+	}
+	if n, err := strconv.ParseUint(id, 10, 64); err != nil || n == 0 {
+		return "", nil
+	}
+	endpoint := withQuery(u, "_fields", "link,content")
+	if err := pacer.Wait(ctx, endpoint); err != nil {
+		return "", err
+	}
+	// Do not let the alternate endpoint redirect outside the validated origin.
+	local := *client
+	local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := fetch(ctx, &local, endpoint, "application/json")
+	if err != nil {
+		return "", err
+	}
+	var post wordpressPost
+	if err := json.Unmarshal(res.body, &post); err != nil {
+		return "", err
+	}
+	base.Fragment = ""
+	if post.Link != base.String() {
+		return "", fmt.Errorf("WordPress post does not match article")
+	}
+	return post.Content.Rendered, nil
+}

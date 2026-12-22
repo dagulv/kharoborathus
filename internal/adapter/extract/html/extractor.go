@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/dagulv/kharoborathus/internal/adapter/fetcher"
 	adapter "github.com/dagulv/kharoborathus/internal/adapter/robot"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/core/port"
+	"github.com/dagulv/kharoborathus/internal/lib/logs"
 	"github.com/dagulv/kharoborathus/internal/lib/pace"
 	"github.com/dagulv/kharoborathus/internal/lib/safehttp"
 )
@@ -87,6 +90,17 @@ func (t *htmlExtractor) Content(ctx context.Context, l *slog.Logger, d domain.Do
 		return "", fmt.Errorf("err content %s: %w", url, err)
 	}
 
+	if !slices.Contains(e.Failures, FailPaywall) {
+		body, err := fetcher.WordPressFullPost(ctx, logs.Client(t.client, l, "wordpress"), t.pacer, url, page)
+		if err != nil {
+			l.Debug("fetch paginated post", "err", err)
+		} else if body != "" {
+			full := contentGeneric([]byte(`<div class="entry-content">`+body+`</div>`), FieldRule{})
+			if full.OK() && full.Len() > e.Len() {
+				return full.Content, nil
+			}
+		}
+	}
 	if !e.OK() {
 		return "", fmt.Errorf("err content checks %s: %v", url, e.Failures)
 	}

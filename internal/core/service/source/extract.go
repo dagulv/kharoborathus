@@ -28,6 +28,7 @@ func (s *Service) Extract(ctx context.Context, l *slog.Logger, p domain.RawPost)
 
 	p.DomainID = d.ID
 
+	original := p.Content
 	if p.RawContent != "" {
 		// Rule generation is a domain-level call, not one of this post's.
 		p = s.extract(ctx, l, s.Calls.With("domain_id", d.ID), d, p)
@@ -41,11 +42,16 @@ func (s *Service) Extract(ctx context.Context, l *slog.Logger, p domain.RawPost)
 		return s.stop(ctx, p, domain.StatusMissing, domain.StepExtract, "no content found", input, nil)
 	}
 
+	contentSource := "page"
+	if p.Content == original {
+		contentSource = "feed"
+	}
 	s.step(ctx, p.ID, domain.StepExtract, domain.OutcomePassed, "", input, map[string]any{
-		"title":        p.Title,
-		"authors":      p.Authors,
-		"postedAt":     p.PostedAt,
-		"contentChars": utf8.RuneCountInString(p.Content),
+		"title":         p.Title,
+		"authors":       p.Authors,
+		"postedAt":      p.PostedAt,
+		"contentSource": contentSource,
+		"contentChars":  utf8.RuneCountInString(p.Content),
 	})
 
 	return p, nil
