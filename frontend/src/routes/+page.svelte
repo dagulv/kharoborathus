@@ -1,86 +1,77 @@
 <script lang="ts">
-	import type { Attachment } from 'svelte/attachments';
-	import type { FeedPost } from '#lib/types.js';
+	import Feed from '#lib/feed.svelte';
 	import type { PageProps } from './$types';
-
 	let { data }: PageProps = $props();
-
-	let more = $state.raw<FeedPost[]>([]);
-	let loading = $state(false);
-	let failed = $state(false);
-	let done = $state(false);
-
-	const posts = $derived([...data.posts, ...more]);
-
-	const fmt = new Intl.DateTimeFormat('sv-SE', {
-		dateStyle: 'short',
-		timeStyle: 'short',
-		timeZone: 'Europe/Stockholm'
-	});
-
-	async function loadMore() {
-		const last = posts.at(-1);
-		if (loading || done || !last) return;
-
-		loading = true;
-		failed = false;
-
-		try {
-			const res = await fetch(`/posts?after=${last.id}`);
-			if (!res.ok) throw new Error(`status ${res.status}`);
-
-			const page: FeedPost[] = await res.json();
-			if (page.length === 0) done = true;
-			more = [...more, ...page];
-		} catch {
-			failed = true;
-		} finally {
-			loading = false;
-		}
-	}
-
-	const nearEnd: Attachment = (node) => {
-		const observer = new IntersectionObserver(
-			([entry]) => {
-				if (entry.isIntersecting) loadMore();
-			},
-			{ rootMargin: '400px' }
-		);
-		observer.observe(node);
-
-		return () => observer.disconnect();
-	};
+	let draft = $derived([...data.selected]);
 </script>
 
 <svelte:head><title>Kharoborathus</title></svelte:head>
 
 <main class="mx-auto max-w-2xl px-4 py-6">
 	<h1 class="mb-4 text-xl font-semibold">Kharoborathus</h1>
-
-	<ul class="divide-y divide-zinc-100">
-		{#each posts as post (post.id)}
-			<li class="py-3">
-				<a class="font-medium hover:underline" href={post.url}>{post.title}</a>
-				<div class="mt-0.5 text-xs text-zinc-500">
-					{post.domainUrl.replace(/^https?:\/\//, '')} · {fmt.format(new Date(post.postedAt))}
-				</div>
-				{#if post.shortContent}
-					<p class="mt-1 text-sm text-zinc-700">{post.shortContent}</p>
-				{/if}
-			</li>
-		{:else}
-			<li class="py-6 text-center text-sm text-zinc-500">No posts</li>
-		{/each}
-	</ul>
-
-	{#if failed}
-		<button class="mt-4 w-full text-sm text-blue-600 hover:underline" onclick={loadMore}
-			>Could not load more posts. Retry</button
-		>
-	{:else if !done && posts.length}
-		{#key posts.length}
-			<div {@attach nearEnd}></div>
-		{/key}
-		{#if loading}<p class="mt-4 text-center text-sm text-zinc-500">Loading…</p>{/if}
-	{/if}
+	{#key JSON.stringify(data.selected)}
+		{#if data.categories?.length}
+			<details class="mb-3 rounded-xl border border-zinc-200">
+				<summary class="cursor-pointer rounded-xl px-4 py-3 text-sm font-medium">
+					Categories <span class="ml-1 font-normal text-zinc-500"
+						>{data.selected.length ? data.selected.length + ' selected' : 'All'}</span
+					>
+				</summary>
+				<form method="GET" action="/" class="border-t border-zinc-100 p-4">
+					<fieldset>
+						<legend class="mb-3 text-xs text-zinc-600"
+							>Choose up to 10. Posts must match every selected category.</legend
+						>
+						<div class="grid gap-x-4 gap-y-1 sm:grid-cols-2">
+							{#each data.categories as category (category.key)}
+								<label
+									class="flex cursor-pointer items-center gap-2 rounded-md p-1.5 text-sm hover:bg-zinc-50 has-disabled:cursor-not-allowed has-disabled:opacity-50"
+								>
+									<input
+										class="size-4 accent-zinc-900"
+										type="checkbox"
+										name="category"
+										value={category.key}
+										bind:group={draft}
+										disabled={draft.length >= 10 && !draft.includes(category.key)}
+									/>
+									{category.label}
+								</label>
+							{/each}
+						</div>
+					</fieldset>
+					<div class="mt-4 flex items-center gap-4">
+						<button
+							class="cursor-pointer rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white hover:bg-zinc-700"
+							type="submit">Apply filters</button
+						>
+						<button
+							type="button"
+							class="cursor-pointer text-sm text-zinc-600 underline"
+							onclick={() => (draft = [])}>Deselect all</button
+						>
+					</div>
+				</form>
+			</details>
+		{:else if !data.categories}
+			<p class="mb-3 text-sm text-zinc-500">Categories are temporarily unavailable.</p>
+		{/if}
+		{#if data.selected.length}
+			<div class="mb-3 flex flex-wrap items-center gap-2">
+				{#each data.selected as key (key)}
+					{@const label = data.categories?.find((c) => c.key === key)?.label ?? key}
+					{@const params = new URLSearchParams(
+						data.selected.filter((k) => k !== key).map((k) => ['category', k])
+					)}
+					<a
+						class="rounded-full bg-zinc-100 px-3 py-1 text-sm hover:bg-zinc-200"
+						aria-label={'Remove ' + label}
+						href={params.size ? '/?' + params : '/'}>{label} ×</a
+					>
+				{/each}
+				<a class="text-sm text-zinc-600 underline" href="/">Clear all</a>
+			</div>
+		{/if}
+		<Feed initial={data.posts} selected={data.selected} />
+	{/key}
 </main>

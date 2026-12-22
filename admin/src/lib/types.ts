@@ -20,6 +20,7 @@ export type Stats = {
 		limit: number;
 		used: number;
 		budgetMicros: number;
+		reservationMicros: number;
 		estimatedMicros: number;
 		errors: number;
 	}[];

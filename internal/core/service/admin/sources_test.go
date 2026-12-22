@@ -152,3 +152,29 @@ func TestIngestionControls(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 }
+
+func TestProviderBudgetControls(t *testing.T) {
+	mux, db := newMux(t)
+	for _, tc := range []struct {
+		provider, body string
+		status         int
+	}{
+		{"deepseek", `{"limit":5000,"budgetMicros":12500000}`, 204},
+		{"deepseek", `{"budgetMicros":0}`, 204},
+		{"deepseek", `{"budgetMicros":12345678}`, 204},
+		{"deepseek", `{"limit":0,"budgetMicros":-1}`, 400},
+		{"deepseek", `{"limit":10000001,"budgetMicros":1}`, 400},
+		{"deepseek", `{"budgetMicros":2147483648}`, 400},
+		{"deepseek", `{"budgetMicros":1.5}`, 400},
+		{"deepseek", `{"budgetMicros":null}`, 400},
+		{"brave", `{"limit":1,"budgetMicros":5000}`, 404},
+	} {
+		if rec := do(mux, http.MethodPut, "/admin/limits/"+tc.provider, tc.body); rec.Code != tc.status {
+			t.Errorf("%v: %d", tc, rec.Code)
+		}
+	}
+	var ok bool
+	if err := db.QueryRow(t.Context(), `SELECT daily_limit=5000 AND budget_micros=12345678 FROM provider_limits WHERE provider='deepseek'`).Scan(&ok); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+}

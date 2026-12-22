@@ -26,8 +26,11 @@ func (s *StatsStore) Pause(ctx context.Context, paused bool) error {
 	return err
 }
 
-func (s *StatsStore) SetLimit(ctx context.Context, provider string, limit int) error {
-	_, err := s.db.Exec(ctx, `UPDATE provider_limits SET daily_limit=$2 WHERE provider=$1`, provider, limit)
+// Update the supplied caps atomically. Changing either cap preserves today's usage.
+func (s *StatsStore) SetLimits(ctx context.Context, provider string, limit, budgetMicros *int) error {
+	_, err := s.db.Exec(ctx, `UPDATE provider_limits
+ SET daily_limit=coalesce($2,daily_limit), budget_micros=coalesce($3,budget_micros)
+ WHERE provider=$1`, provider, limit, budgetMicros)
 	return err
 }
 
@@ -97,20 +100,27 @@ type replayBody struct {
 	io.Closer
 }
 
+// The overview uses the same reservation as the outgoing request.
+func reservationMicros(provider string) int64 {
+	switch provider {
+	case "jev":
+		return 50000
+	case "brave":
+		return 5000
+	default:
+		return 320000 // DeepSeek Flash with up to 4096 output tokens.
+	}
+}
+
 func (t limitedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	// Flash has a 1M context and our output limit is 4096. Jev only gets text.
-	hold := int64(320000)
+	hold := reservationMicros(t.provider)
 	if t.provider == "jev" {
-		hold = 50000
 		if r.ContentLength < 0 || r.ContentLength > 1<<20 {
 			if r.Body != nil {
 				r.Body.Close()
 			}
 			return nil, fmt.Errorf("jev request exceeds pilot size limit")
 		}
-	}
-	if t.provider == "brave" {
-		hold = 5000
 	}
 	day, err := t.store.reserve(r.Context(), t.provider, hold)
 	if err != nil {
@@ -194,6 +204,7 @@ func (s *StatsStore) operations(ctx context.Context, st *domain.Stats) error {
 		if err = rows.Scan(&p.Name, &p.Limit, &p.BudgetMicros, &p.Used, &p.EstimatedMicros, &p.Errors); err != nil {
 			return err
 		}
+		p.ReservationMicros = reservationMicros(p.Name)
 		st.Providers = append(st.Providers, p)
 	}
 	if err = rows.Err(); err != nil {

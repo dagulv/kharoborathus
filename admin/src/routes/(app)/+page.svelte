@@ -33,7 +33,12 @@
 	}
 	const storage = (bytes: number) =>
 		(bytes / 1048576).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' MiB';
-	const usd = (micros: number) => '$' + (micros / 1000000).toFixed(4);
+	const currency = new Intl.NumberFormat('en-US', {
+		style: 'currency',
+		currency: 'USD',
+		maximumFractionDigits: 6
+	});
+	const usd = (micros: number) => currency.format(micros / 1_000_000);
 	const stages = [
 		['pending', 'Fetch'],
 		['extracted', 'Quality'],
@@ -43,6 +48,7 @@
 	let { data }: PageProps = $props();
 
 	const stats = $derived(data.stats);
+	const budget = $derived(stats.providers.reduce((sum, p) => sum + p.budgetMicros, 0));
 	const spent = $derived(stats.providers.reduce((sum, p) => sum + p.estimatedMicros, 0));
 
 	const LINK_STATUSES = ['pending', 'accepted', 'rejected', 'duplicate', 'failed'];
@@ -125,52 +131,95 @@
 	{@render stat('Accepted', stats.accepted)}
 	{@render stat('Published', stats.postsToday)}
 </div>
-<h2 class="text-sm font-medium">Provider limits · UTC day</h2>
+<h2 class="text-sm font-medium">Daily provider limits</h2>
 <p class="mt-2 text-sm tabular-nums">
-	{usd(spent)} estimated · {stats.postsUTC
-		? usd(spent / stats.postsUTC) + ' per new publication'
-		: 'No new publications today'}
+	{usd(spent)} estimated of {usd(budget)} total
+	{#if stats.postsUTC}
+		· {usd(spent / stats.postsUTC)} per new publication{/if}
 </p>
 <p class="mt-1 mb-3 text-xs text-muted-foreground">
-	$5 daily pilot budget. Estimates include in-flight reservations and use conservative token rates.
-	Retries count. Zero blocks requests.
+	Usage resets at 00:00 UTC. Changes apply to the next request and keep today's usage. Retries count
+	and estimates include pending reservations. Set either limit to zero to stop new calls.
 </p>
 <div class="mb-6 grid gap-3 lg:grid-cols-3">
 	{#each stats.providers as p (p.name)}
-		{@const formKey = p.name + '-' + p.limit}
-		{#key formKey}
+		{@const editable = p.name === 'jev' || p.name === 'deepseek'}
+		{@const callsBlocked = p.used >= p.limit}
+		{@const budgetBlocked = p.estimatedMicros + p.reservationMicros > p.budgetMicros}
+		{@const disabled = p.limit === 0 || p.budgetMicros === 0}
+		{#key p.limit + '-' + p.budgetMicros}
 			<form
-				class="space-y-3 rounded-xl border p-4 text-sm"
+				class="flex flex-col gap-3 rounded-xl border p-4 text-sm"
 				onsubmit={(e) => {
 					e.preventDefault();
+					if (!editable || saving) return;
 					const form = new FormData(e.currentTarget);
-					void update('limits/' + p.name, {
-						limit: Number(form.get('limit'))
-					});
+					const limit = Number(form.get('limit'));
+					const budgetMicros = Math.round(Number(form.get('budget')) * 1_000_000);
+					void update('limits/' + p.name, { limit, budgetMicros });
 				}}
 			>
-				<div class="flex justify-between">
-					<strong class="capitalize">{p.name}</strong><span
-						class:text-destructive={p.used >= p.limit}>{p.used} / {p.limit}</span
-					>
+				<div class="flex flex-wrap items-center justify-between gap-1">
+					<strong>{p.name === 'deepseek' ? 'DeepSeek' : p.name === 'jev' ? 'Jev' : 'Brave'}</strong>
+					{#if disabled}<span class="text-xs text-muted-foreground">Disabled</span>
+					{:else if callsBlocked || budgetBlocked}
+						<span class="text-xs font-medium text-destructive"
+							>{callsBlocked && budgetBlocked
+								? 'Both limits reached'
+								: callsBlocked
+									? 'Call limit reached'
+									: 'Insufficient budget'}</span
+						>
+					{/if}
 				</div>
-				<div class="text-xs text-muted-foreground">
-					{p.errors} errors · {usd(p.estimatedMicros)} of {usd(p.budgetMicros)}
+				<div class="space-y-1 text-xs text-muted-foreground tabular-nums">
+					<div class="flex justify-between">
+						<span>Calls today</span><span
+							>{p.used.toLocaleString()} / {p.limit.toLocaleString()}</span
+						>
+					</div>
+					<div class="flex justify-between">
+						<span>Estimated spend</span><span>{usd(p.estimatedMicros)} / {usd(p.budgetMicros)}</span
+						>
+					</div>
+					<div class="flex justify-between"><span>Errors</span><span>{p.errors}</span></div>
 				</div>
-				{#if p.budgetMicros > 0}<div>
+				{#if editable}
+					<div class="grid grid-cols-2 gap-3">
 						<label
 							>Calls per day<input
 								required
 								type="number"
 								min="0"
 								max="10000000"
+								step="1"
 								name="limit"
 								value={p.limit}
+								disabled={saving}
+							/></label
+						>
+						<label
+							>Budget (USD/day)<input
+								required
+								type="number"
+								min="0"
+								max="2147.483647"
+								step="0.000001"
+								name="budget"
+								value={p.budgetMicros / 1_000_000}
+								disabled={saving}
 							/></label
 						>
 					</div>
-					<Button type="submit" variant="outline" size="sm" disabled={saving}>Save limits</Button
-					>{:else}<span class="text-xs">Disabled during pilot</span>{/if}
+					<div class="text-xs text-muted-foreground">
+						Each call reserves {usd(p.reservationMicros)} until usage is known.
+					</div>
+					<Button type="submit" class="mt-auto" variant="outline" size="sm" disabled={saving}
+						>Save limits</Button
+					>
+				{:else}
+					<p class="text-xs text-muted-foreground">Search is disabled during testing.</p>
+				{/if}
 			</form>
 		{/key}
 	{/each}

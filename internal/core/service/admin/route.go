@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
@@ -43,18 +44,27 @@ func Routes(mux *http.ServeMux, resync resyncFunc, s Stores, l *slog.Logger) {
 	})
 	mux.HandleFunc("PUT /admin/limits/{provider}", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Limit *int `json:"limit"`
+			Limit        *int `json:"limit"`
+			BudgetMicros *int `json:"budgetMicros"`
 		}
 		provider := r.PathValue("provider")
 		if provider != "jev" && provider != "deepseek" {
 			http.NotFound(w, r)
 			return
 		}
-		if readJSON(w, r, &in) != nil || in.Limit == nil || *in.Limit < 0 || *in.Limit > 10000000 {
+		if readJSON(w, r, &in) != nil || (in.Limit == nil && in.BudgetMicros == nil) {
+			http.Error(w, "provide a daily request limit or budget in microdollars", http.StatusBadRequest)
+			return
+		}
+		if in.BudgetMicros != nil && (*in.BudgetMicros < 0 || *in.BudgetMicros > math.MaxInt32) {
+			http.Error(w, "invalid daily budget", http.StatusBadRequest)
+			return
+		}
+		if in.Limit != nil && (*in.Limit < 0 || *in.Limit > 10000000) {
 			http.Error(w, "invalid request limit", 400)
 			return
 		}
-		if err := s.Stats.SetLimit(r.Context(), provider, *in.Limit); err != nil {
+		if err := s.Stats.SetLimits(r.Context(), provider, in.Limit, in.BudgetMicros); err != nil {
 			serverError(w, l, "update provider", err)
 			return
 		}

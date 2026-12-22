@@ -64,7 +64,7 @@ func TestProviderReservations(t *testing.T) {
 	ctx := context.Background()
 	db := dbtest.New(t)
 	s := NewStatsStore(db)
-	if err := s.SetLimit(ctx, "jev", 4); err != nil {
+	if err := s.SetLimits(ctx, "jev", new(4), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.reserve(ctx, "jev", 123); err == nil {
@@ -133,7 +133,7 @@ func TestProviderTransport(t *testing.T) {
 	if err := s.Pause(ctx, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLimit(ctx, "deepseek", 1); err != nil {
+	if err := s.SetLimits(ctx, "deepseek", new(1), nil); err != nil {
 		t.Fatal(err)
 	}
 	const response = `{"usage":{"input_tokens":1000,"output_tokens":100}}`
@@ -155,5 +155,36 @@ func TestProviderTransport(t *testing.T) {
 	st, err := s.Stats(ctx)
 	if err != nil || st.Providers[1].EstimatedMicros != 420 || st.Providers[1].Used != 1 {
 		t.Fatal(st, err)
+	}
+}
+
+func TestLiveBudgetChange(t *testing.T) {
+	ctx := t.Context()
+	s := NewStatsStore(dbtest.New(t))
+	if err := s.Pause(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	hold := reservationMicros("deepseek")
+	for _, tc := range []struct {
+		budget int
+		allow  bool
+	}{
+		{320000, true}, {639999, false}, {0, false}, {640000, true}, {640000, false},
+	} {
+		if err := s.SetLimits(ctx, "deepseek", nil, &tc.budget); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.reserve(ctx, "deepseek", hold)
+		if tc.allow && err != nil || !tc.allow && !errors.Is(err, port.ErrUnavailable) {
+			t.Fatalf("%v: %v", tc, err)
+		}
+	}
+	st, err := s.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := st.Providers[1]
+	if p.Name != "deepseek" || p.Used != 2 || p.Limit != 400 || p.EstimatedMicros != 640000 || p.BudgetMicros != 640000 || p.ReservationMicros != hold {
+		t.Fatal(p)
 	}
 }

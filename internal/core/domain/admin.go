@@ -196,12 +196,13 @@ type EntityPatch struct {
 }
 
 type Provider struct {
-	Name            string `json:"name"`
-	Limit           int    `json:"limit"`
-	BudgetMicros    int    `json:"budgetMicros"`
-	Used            int    `json:"used"`
-	EstimatedMicros int64  `json:"estimatedMicros"`
-	Errors          int    `json:"errors"`
+	Name              string `json:"name"`
+	Limit             int    `json:"limit"`
+	BudgetMicros      int    `json:"budgetMicros"`
+	ReservationMicros int64  `json:"reservationMicros"`
+	Used              int    `json:"used"`
+	EstimatedMicros   int64  `json:"estimatedMicros"`
+	Errors            int    `json:"errors"`
 }
 
 type Queue struct {
