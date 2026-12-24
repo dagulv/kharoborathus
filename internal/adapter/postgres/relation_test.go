@@ -239,3 +239,47 @@ func TestGraphForecast(t *testing.T) {
 		}
 	}
 }
+
+func TestGraphActualDates(t *testing.T) {
+	at := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	p := linkPlan{kinds: map[string]string{"a": "company", "b": "company"}, terms: map[string][]string{"a": {"Alpha"}, "b": {"Bravo"}}}
+	for _, tc := range []struct {
+		when, date string
+		want       bool
+	}{
+		{"", "2024", false}, {"in 2024", "2024-02", false}, {"on June 1, 2024", "2024-06-02", false},
+		{"on June 1, 2024", "2024-06-01", true}, {"den 1 juni 2024", "2024-06-01", true},
+		{"i december 2024", "2024-12", true}, {"yesterday", "2024-12-31", true}, {"igår", "2024-12-30", false},
+		{"i fjol", "2024", true}, {"today", "2025-01-01", true}, {"last month", "2024-12", true},
+	} {
+		q := "Alpha stopped supplying Bravo " + tc.when + "."
+		r := domain.ExtractedRelation{Type: "supplies", Statement: "end", ToDate: tc.date, Quote: q}
+		if _, ok := p.check(q, r, at, "a", "b", ""); ok != tc.want {
+			t.Errorf("%+v accepted=%t", tc, ok)
+		}
+	}
+}
+
+func TestGraphNoOrphanException(t *testing.T) {
+	p := linkPlan{answer: map[string]string{"sam": "sam", "acme": "acme"}, kinds: map[string]string{"sam": "person", "acme": "company"}, terms: map[string][]string{"sam": {"Sam"}, "acme": {"Acme"}}, needsAnchor: map[string]bool{"sam": true, "acme": true}, candidates: []entityCandidate{{target: "sam"}, {target: "acme"}}}
+	r := domain.ExtractedRelation{Type: "sues", Statement: "assert", Quote: "Sam sues Acme.", From: "sam", To: "acme"}
+	if facts := p.validate(r.Quote, []domain.ExtractedRelation{r}, time.Now()); len(facts) != 0 || len(p.candidates) != 0 {
+		t.Fatal(facts, p.candidates)
+	}
+}
+
+func TestGraphRoleContext(t *testing.T) {
+	f := entityDB(t)
+	f.exec(`INSERT INTO entities(key,name,kind) VALUES ('pat','Pat','person'),('acme','Acme','company')`,
+		`INSERT INTO edges(from_entity,type,to_entity,relation_key,observed_at,valid_to) VALUES ('pat','employed_by','acme','1',now(),'2020-01-01')`)
+	es := []ExtractedEntity{{Key: "pat", Term: "Pat", Kind: "person"}, {Key: "acme", Term: "Acme", Kind: "company"}}
+	f.graph(f.post(0, "en"), "Pat spoke.", es[:1])
+	if f.count("SELECT count(*) FROM post_entities WHERE entity='pat'") != 0 {
+		t.Error("person without any shared organization")
+	}
+	r := domain.ExtractedRelation{Type: "employed_by", Statement: "assert", From: "pat", To: "acme", FromDate: "2023", Quote: "Pat returned as CEO of Acme in 2023."}
+	_, facts := f.graph(f.post(0, "en"), r.Quote, es, r)
+	if len(facts) != 1 || facts[0].From != "pat" {
+		t.Fatal(facts)
+	}
+}

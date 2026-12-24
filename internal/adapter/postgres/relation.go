@@ -307,7 +307,10 @@ func (p *linkPlan) person(ctx context.Context, tx pgx.Tx, e ExtractedEntity, pos
 			continue
 		}
 		for _, r := range roles {
-			if a.To != r.To || a.Typ != r.Type || a.End != nil && r.ValidFrom != nil && r.ValidFrom.After(*a.End) || a.Start != nil && r.ValidTo != nil && r.ValidTo.Before(*a.Start) {
+			if a.To != r.To || a.Typ != r.Type || a.Start != nil && r.ValidTo != nil && r.ValidTo.Before(*a.Start) {
+				continue
+			}
+			if a.End != nil && r.ValidFrom != nil && r.ValidFrom.After(*a.End) && !explicitReturn.MatchString(folded(r.Quote)) {
 				continue
 			}
 			scores[a.Key][a.To] = true
@@ -332,15 +335,7 @@ func (p *linkPlan) person(ctx context.Context, tx pgx.Tx, e ExtractedEntity, pos
 	if score > 0 {
 		return best, nil
 	}
-	if len(roles) == 0 {
-		if len(scores) == 1 {
-			for key := range scores {
-				return key, nil
-			}
-		}
-		return "", nil
-	}
-	if !trusted {
+	if len(roles) == 0 || !trusted {
 		return "", nil
 	}
 	key := base
@@ -401,6 +396,9 @@ func (p *linkPlan) check(article string, r domain.ExtractedRelation, at time.Tim
 	if q == "" || !p.mentions(q, to) || !(p.mentions(q, from) || wholeTerm(q, folded(personTerm))) || !strings.Contains(q, folded(r.Qualifier)) {
 		return empty, false
 	}
+	if !statedDate(q, r.FromDate, at) || !statedDate(q, r.ToDate, at) {
+		return empty, false
+	}
 	for _, k := range []string{"product", "title", "conditions", "price", "amount"} {
 		if v, ok := a.Props[k].(string); ok && !wholeTerm(q, folded(v)) {
 			delete(a.Props, k)
@@ -421,6 +419,61 @@ func (p *linkPlan) check(article string, r domain.ExtractedRelation, at time.Tim
 	}
 	return a, true
 }
+
+var monthNames = [...]string{
+	`jan(?:uary|uari)?`, `feb(?:ruary|ruari)?`, `mar(?:ch|s)?`, `apr(?:il)?`,
+	`ma[yj]`, `jun[ei]?`, `jul[yi]?`, `aug(?:ust|usti)?`,
+	`sep(?:t|tember)?`, `o(?:c|k)t(?:ober)?`, `nov(?:ember)?`, `dec(?:ember)?`,
+}
+
+// Require evidence at the supplied precision. An unsupported date invalidates
+// the assertion, since dropping it could turn an end into a closure today.
+func statedDate(q, date string, at time.Time) bool {
+	if date == "" || wholeTerm(q, date) {
+		return true
+	}
+	d, precision, ok := domain.ParseEdgeDate(date)
+	if !ok {
+		return false
+	}
+	at = at.UTC()
+	has := func(terms ...string) bool {
+		for _, term := range terms {
+			if wholeTerm(q, term) {
+				return true
+			}
+		}
+		return false
+	}
+	year := date[:4]
+	month := `(?:` + monthNames[d.Month()-1] + `)\.?`
+	var pattern string
+	switch precision {
+	case "year":
+		return d.Year() == at.Year() && has("this year", "i år") || d.Year() == at.Year()-1 && has("last year", "i fjol", "ifjol", "förra året")
+	case "month":
+		if date == at.Format("2006-01") && has("this month", "denna månad", "den här månaden") {
+			return true
+		}
+		first := time.Date(at.Year(), at.Month(), 1, 0, 0, 0, 0, time.UTC)
+		if date == first.AddDate(0, -1, 0).Format("2006-01") && has("last month", "förra månaden") {
+			return true
+		}
+		pattern = month + " " + year
+	case "day":
+		if date == at.Format(time.DateOnly) && has("today", "idag", "i dag") {
+			return true
+		}
+		if date == at.AddDate(0, 0, -1).Format(time.DateOnly) && has("yesterday", "igår", "i går") {
+			return true
+		}
+		day := "0?" + strconv.Itoa(d.Day()) + `(?:st|nd|rd|th)?`
+		pattern = `(?:` + day + ` (?:of )?` + month + "|" + month + " " + day + `),? ` + year
+	}
+	return regexp.MustCompile(`\b` + pattern + `\b`).MatchString(q)
+}
+
+var explicitReturn = regexp.MustCompile(`\b(?:return(?:s|ed|ing)?|rejoin(?:s|ed|ing)?|again|återvänder|återvände|återigen|igen)\b`)
 
 var quarters = [...]string{
 	`(?:q1|first quarter|första kvartalet)`,
@@ -459,20 +512,28 @@ func (p *linkPlan) validate(article string, relations []domain.ExtractedRelation
 	}
 	// Any family involving a new endpoint has no prior history. Only
 	// projected affirmative observations can justify creating it.
+	var supported []family
 	for f, group := range families {
 		for _, projection := range domain.ProjectFamily(group) {
-			for _, a := range group {
-				if a.Statement == domain.StatementDeny || !slices.Contains(projection.Members, a.ID) {
-					continue
-				}
-				if p.kinds[f.From] != domain.PersonKind || domain.EdgeTypes[f.Type].Role {
+			if slices.ContainsFunc(group, func(a domain.Assertion) bool {
+				return a.Statement != domain.StatementDeny && slices.Contains(projection.Members, a.ID)
+			}) {
+				supported = append(supported, f)
+				if p.kinds[f.From] == domain.PersonKind && domain.EdgeTypes[f.Type].Role {
 					p.needsAnchor[f.From] = false
 				}
-				if p.kinds[f.To] != domain.PersonKind {
-					p.needsAnchor[f.To] = false
-				}
+				break
 			}
 		}
+	}
+	// Resolve roles first so a rejected person cannot justify a low-score
+	// company via another relationship in either direction.
+	for _, f := range supported {
+		if p.kinds[f.From] == domain.PersonKind && p.needsAnchor[f.From] || p.kinds[f.To] == domain.PersonKind && p.needsAnchor[f.To] {
+			continue
+		}
+		p.needsAnchor[f.From] = false
+		p.needsAnchor[f.To] = false
 	}
 	p.candidates = slices.DeleteFunc(p.candidates, func(c entityCandidate) bool { return p.needsAnchor[c.target] })
 
