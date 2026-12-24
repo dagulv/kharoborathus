@@ -2,11 +2,12 @@ package casework
 
 import (
 	"errors"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
 
 var errCitation = errors.New("invalid evidence reference")
@@ -31,6 +32,9 @@ func Verify(s *domain.CaseSnapshot) error {
 		}
 		if e.Kind != "occurrence" {
 			continue
+		}
+		if len(e.Members) == 0 || e.ID != domain.CaseHash([]any{e.From, e.Type, e.To, e.Members}) {
+			return errCitation
 		}
 		for _, id := range e.Members {
 			a := index[id]
@@ -67,6 +71,19 @@ func Verify(s *domain.CaseSnapshot) error {
 				}
 			}
 			if actual == nil || !date.Equal(*actual) {
+				return errCitation
+			}
+		}
+	}
+	for _, p := range s.Paths {
+		if len(p.Legs) < 1 || len(p.Legs) > 2 || len(p.Nodes) != 1+len(p.Legs) || p.Target != p.Nodes[len(p.Legs)] {
+			return errCitation
+		}
+		for i, id := range p.Legs {
+			e := index[id]
+			a, b := p.Nodes[i], p.Nodes[i+1]
+			if e.Kind != "occurrence" || e.Private || !e.Active || e.Terminal || e.Disputed || !e.Trusted ||
+				slices.Contains(p.Nodes[:i+1], b) || !(e.From == a && e.To == b || e.To == a && e.From == b) {
 				return errCitation
 			}
 		}
@@ -201,4 +218,57 @@ func attributed(es []evidence) string {
 		}
 	}
 	return domain.CaseHash(unique(pairs))
+}
+
+// Do not pool independent sources for different field values or occurrences.
+// Superseded percentages and current ones can coexist in the same family.
+func fieldOrigins(projected evidence, members []evidence) map[string]domain.CaseOriginCount {
+	out := map[string]domain.CaseOriginCount{}
+	for key, value := range projected.Props {
+		support, challenge, unknown := map[string]bool{}, map[string]bool{}, map[string]bool{}
+		for _, m := range members {
+			if !m.Trusted || !reflect.DeepEqual(m.Props[key], value) {
+				continue
+			}
+			switch {
+			case m.Group == "":
+				unknown[m.PostID] = true
+			case m.Statement == "deny":
+				challenge[m.Group] = true
+			default:
+				support[m.Group] = true
+			}
+		}
+		out[key] = domain.CaseOriginCount{Support: len(support), Challenge: len(challenge), Unknown: len(unknown)}
+	}
+	return out
+}
+func countFields(items []evidence) {
+	members := map[string][]evidence{}
+	for _, v := range items {
+		if v.Kind == "assertion" && v.Occurrence != "" {
+			members[v.Occurrence] = append(members[v.Occurrence], v)
+		}
+	}
+	for i, v := range items {
+		if v.Kind == "occurrence" {
+			items[i].Fields = fieldOrigins(v, members[v.ID])
+		}
+	}
+}
+
+// A second copy must change the replay manifest, but it is not progress.
+func progress(s *domain.CaseSnapshot) string {
+	var facts []string
+	for _, e := range s.Evidence {
+		origin := e.Group
+		if origin == "" {
+			origin = e.Digest
+		}
+		facts = append(facts, domain.CaseHash([]any{e.Kind, origin, e.From, e.To, e.Type, e.Statement, e.Qualifier, e.Props, e.ValidFrom, e.ValidTo, e.Disputed, e.Trusted, e.Quote}))
+	}
+	for _, q := range s.Questions {
+		facts = append(facts, domain.CaseHash([]string{q.Section, q.Claim, q.Status, q.Gap, q.NextCheck}))
+	}
+	return domain.CaseHash(unique(facts))
 }

@@ -2,11 +2,12 @@ package casework
 
 import (
 	"context"
-	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
+	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
 
 func collect(ctx context.Context, reader postgres.CaseReader, r domain.CaseRun, day string) (*domain.CaseSnapshot, error) {
@@ -14,6 +15,10 @@ func collect(ctx context.Context, reader postgres.CaseReader, r domain.CaseRun, 
 	nodes, err := walk(ctx, reader, r.CompanyID, r.Request.MaxHops, s)
 	if err != nil {
 		return nil, err
+	}
+	s.GraphAvailable = len(s.Evidence) > 0
+	if r.Request.Mode == "live" {
+		s.Limits = append(s.Limits, "search_past_year_only")
 	}
 	hits := map[string]map[string]bool{}
 	saved := map[string]bool{}
@@ -41,6 +46,7 @@ func collect(ctx context.Context, reader postgres.CaseReader, r domain.CaseRun, 
 		}
 	}
 	collapse(s.Evidence)
+	countFields(s.Evidence)
 	s.Limits = unique(append([]string{}, s.Limits...))
 	for i := range s.Questions {
 		q := &s.Questions[i]

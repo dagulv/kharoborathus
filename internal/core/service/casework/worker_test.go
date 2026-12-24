@@ -2,14 +2,19 @@ package casework
 
 import (
 	"errors"
-	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
-	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 	"testing"
 	"time"
+
+	"github.com/dagulv/kharoborathus/internal/lib/database"
+
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
+	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 )
 
 func local(t *testing.T) *Service {
-	db := dbtest.New(t)
+	return localOn(t, dbtest.New(t))
+}
+func localOn(t *testing.T, db *database.Database) *Service {
 	ctx := t.Context()
 	_, err := db.Exec(ctx, `INSERT INTO entities(key,name,kind,status) VALUES('north_mill','North Mill','company','active');
  WITH d AS (INSERT INTO domains(base_url) VALUES('https://x.example') RETURNING id),
@@ -77,5 +82,24 @@ func TestFence(t *testing.T) {
 	got, e := s.Read(ctx, id)
 	if e != nil || got.Status != "cancelled" || got.Result != nil {
 		t.Fatal(got, e)
+	}
+}
+func TestLocalNoStaleCoverage(t *testing.T) {
+	s := local(t)
+	ctx := t.Context()
+	req, _ := Parse(north(t), s.Now())
+	id, err := s.Enqueue(ctx, "stale", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Next(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Store.DB.Exec(ctx, "UPDATE sources SET enabled=true"); err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.Read(ctx, id)
+	if err != nil || run.Status != "redacted" {
+		t.Fatal(run, err)
 	}
 }

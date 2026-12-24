@@ -2,12 +2,13 @@ package casework
 
 import (
 	"context"
-	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
-	"github.com/jackc/pgx/v5"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/jackc/pgx/v5"
 )
 
 type Discovery interface {
@@ -21,7 +22,7 @@ func stopLive(r *domain.CaseRun, enabled bool, now time.Time) string {
 		return "disabled"
 	case !now.Before(r.Deadline):
 		return "deadline"
-	case r.StopReason != "":
+	case r.StopReason != "" && r.StopReason != "collection_error":
 		return r.StopReason
 	case r.Stalled >= 2:
 		return "no_progress"

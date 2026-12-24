@@ -2,12 +2,13 @@ package casework
 
 import (
 	"context"
-	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
-	"github.com/dagulv/kharoborathus/internal/core/port"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
+	"github.com/dagulv/kharoborathus/internal/core/port"
 )
 
 type fakeLive struct{ queries []string }
@@ -90,5 +91,35 @@ func TestLiveStops(t *testing.T) {
 		if e != nil || got.StopReason != reason || len(f.queries) > 0 || got.Result == nil {
 			t.Fatal(e, got)
 		}
+	}
+}
+func TestLiveCancelBeforeDispatch(t *testing.T) {
+	s := local(t)
+	ctx := t.Context()
+	r, _ := Parse(north(t), s.Now())
+	r.Mode = "live"
+	r.MaxQueries = 1
+	if _, e := s.Store.DB.Exec(ctx, "UPDATE sources SET enabled=true;UPDATE ingestion_control SET paused=false;UPDATE provider_limits SET daily_limit=99,budget_micros=1000000"); e != nil {
+		t.Fatal(e)
+	}
+	f := new(fakeLive)
+	st := discovery.NewStore(s.Store.DB)
+	s.Live = discovery.CaseSearch{Store: &st, Now: s.Now, Brave: f, Classifier: f}
+	id, e := s.Enqueue(ctx, "cancel", r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.Next(ctx); e != nil {
+		t.Fatal(e)
+	}
+	claim, e := s.Store.Claim(ctx, s.Now())
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.Store.Cancel(ctx, id); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.research(ctx, claim); e == nil || len(f.queries) > 0 {
+		t.Fatal(e, f.queries)
 	}
 }

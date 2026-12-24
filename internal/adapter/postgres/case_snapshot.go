@@ -2,12 +2,13 @@ package postgres
 
 import (
 	"context"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
-	"github.com/jackc/pgx/v5"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/jackc/pgx/v5"
 )
 
 // CaseReader belongs to one repeatable-read investigation snapshot.
@@ -47,6 +48,7 @@ func (r CaseReader) Text(ctx context.Context, ids, terms, languages []string) ([
  AND (h.companies && $1::uuid[] OR EXISTS (
  SELECT FROM entities e WHERE e.id=ANY($1) AND e.enabled AND e.kind='company' AND e.created_at<=$2
  AND position(lower(e.name) in lower(p.content))>0 AND length(e.name)>2
+ AND NOT EXISTS(SELECT FROM changes c WHERE c.kind='entity' AND c.ref=e.id::text AND c.created_at>$2)
  AND NOT EXISTS(SELECT FROM entities x WHERE x.id<>e.id AND lower(x.name)=lower(e.name))))
  ORDER BY h.trusted DESC,13 DESC,h.published_at DESC,p.id LIMIT 101`, ids, r.Known, strings.Join(words, " | "), languages)
 	if err != nil {
@@ -95,6 +97,7 @@ func (r CaseReader) Families(ctx context.Context, id string) ([]domain.CaseFamil
 		flags = append(flags, "family_limit")
 	}
 	var families []domain.CaseFamily
+	total := 0
 	for _, k := range keys {
 		rows, err = r.Tx.Query(ctx, `SELECT a.id::text,a.from_id::text,a.to_id::text,a.type,coalesce(a.qualifier,''),a.post_id::text,a.source_id::text,a.quote,a.body_digest,
  a.post_revision,a.trusted,a.props,a.valid_from,a.valid_to,a.published_at,a.recorded_at,a.statement,
@@ -104,6 +107,7 @@ func (r CaseReader) Families(ctx context.Context, id string) ([]domain.CaseFamil
  JOIN public_posts p ON p.id=a.post_id AND p.source_id=a.source_id `+attribution+`
  WHERE a.from_id=$1 AND a.to_id=$3 AND a.type=$4 AND f.enabled AND t.enabled
  AND a.recorded_at<=$2 AND a.published_at<=$2 AND (a.superseded_at IS NULL OR a.superseded_at>$2)
+ AND (a.superseded_at IS NOT NULL OR a.body_digest=encode(sha256(convert_to(p.content,'UTF8')),'hex'))
  ORDER BY a.recorded_at,a.id LIMIT 501`, k.from, r.Known, k.to, k.typ)
 		if err != nil {
 			return nil, nil, err
@@ -128,6 +132,10 @@ func (r CaseReader) Families(ctx context.Context, id string) ([]domain.CaseFamil
 		case len(f.Facts) == 0:
 			flags = append(flags, "identity_or_visibility_gap")
 		default:
+			total += len(f.Facts)
+			if total > 2500 {
+				return families, append(flags, "evidence_limit"), nil
+			}
 			families = append(families, f)
 		}
 	}

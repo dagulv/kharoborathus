@@ -3,15 +3,16 @@ package discovery
 import (
 	"context"
 	"errors"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
-	"github.com/dagulv/kharoborathus/internal/core/port"
-	"github.com/dagulv/kharoborathus/internal/lib/links"
-	"github.com/jackc/pgx/v5"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/core/port"
+	"github.com/dagulv/kharoborathus/internal/lib/links"
+	"github.com/jackc/pgx/v5"
 )
 
 var caseQuestion = map[string]port.NoulQuestion{"result": {

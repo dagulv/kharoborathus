@@ -3,12 +3,14 @@ package casework
 import (
 	"cmp"
 	"context"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
 
 type evidence = domain.CaseEvidence
@@ -22,15 +24,26 @@ func safeURL(raw string) string {
 		return ""
 	}
 	u.Fragment = ""
+	params := u.Query()
+	for k := range params {
+		if strings.HasPrefix(strings.ToLower(k), "utm_") {
+			params.Del(k)
+		}
+	}
+	u.RawQuery = params.Encode()
 	return u.String()
 }
 func passage(d domain.CaseDocument, terms []string) (evidence, bool) {
 	start := 0
 	for i, r := range d.Content {
 		end := i + utf8.RuneLen(r)
-		if end < len(d.Content) && !strings.ContainsRune(".!?", r) {
-			continue
+		if end < len(d.Content) {
+			next, _ := utf8.DecodeRuneInString(d.Content[end:])
+			if !strings.ContainsRune(".!?", r) || !unicode.IsSpace(next) {
+				continue
+			}
 		}
+
 		raw := d.Content[start:end]
 		start = end
 		s := strings.TrimSpace(raw)
@@ -64,6 +77,10 @@ func project(f domain.CaseFamily, s *domain.CaseSnapshot) []evidence {
 		}
 		d := f.Documents[a.ID]
 		e := evidence{ID: a.ID, Kind: "assertion", PostID: a.PostID, Revision: a.PostRevision, Digest: a.BodyDigest, SourceID: a.SourceID, URL: safeURL(d.URL), Lang: d.Lang, Origin: d.Origin, Group: d.Group, Quote: a.Quote, Start: -1, End: -1, Trusted: a.Trusted, Private: private, PublishedAt: a.PublishedAt, RecordedAt: a.RecordedAt, From: a.FromID, To: a.ToID, FromName: f.From.Name, ToName: f.To.Name, Type: a.Type, Statement: a.Statement, Qualifier: a.Qualifier, ValidFrom: a.ValidFrom, ValidTo: a.ValidTo, Props: a.Props, Reason: "unassigned observation"}
+		if d.Content == "" {
+			e.Reason = "historical quote only"
+			e.Historical = true
+		}
 		if d.Content != "" {
 			if !strings.Contains(d.Content, a.Quote) {
 				s.Limits = append(s.Limits, "quote_mismatch")
@@ -90,7 +107,9 @@ func project(f domain.CaseFamily, s *domain.CaseSnapshot) []evidence {
 		for _, m := range p.Members {
 			e := &out[byID[m]]
 			e.Occurrence = id
-			e.Reason = "source observation"
+			if e.Reason != "historical quote only" {
+				e.Reason = "source observation"
+			}
 			e.Disputed = p.Disputed
 		}
 		expected, _ := p.Props["expected_to"].(string)
@@ -100,6 +119,9 @@ func project(f domain.CaseFamily, s *domain.CaseSnapshot) []evidence {
 	for i, e := range out {
 		if e.Kind != "assertion" {
 			continue
+		}
+		if e.Occurrence == "" {
+			s.Limits = append(s.Limits, "unassigned_observation")
 		}
 		for j := i - 1; j >= 0 && len(out[i].Context) < 3; j-- {
 			c := out[j]
@@ -127,6 +149,11 @@ func walk(ctx context.Context, r graphReader, root string, hops int, s *domain.C
 		s.Limits = append(s.Limits, flags...)
 		var next []domain.CasePath
 		for _, f := range fs {
+			// Never cut an occurrence or retain a partial set of dependencies.
+			if len(s.Evidence)+2*len(f.Facts) > 5000 {
+				s.Limits = append(s.Limits, "evidence_limit")
+				break
+			}
 			for _, e := range project(f, s) {
 				if !seen[e.ID] {
 					seen[e.ID] = true

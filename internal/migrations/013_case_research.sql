@@ -11,7 +11,7 @@ CREATE TABLE case_runs (
 CREATE INDEX case_due ON case_runs(due,id) WHERE status IN ('queued','collecting','searching','waiting');
 CREATE TABLE case_rounds (
  run_id uuid REFERENCES case_runs ON DELETE CASCADE, round int NOT NULL,
- known_at timestamptz NOT NULL, valid_at date NOT NULL, manifest text NOT NULL, origins text NOT NULL,
+ known_at timestamptz NOT NULL, valid_at date NOT NULL, manifest text NOT NULL, progress text NOT NULL, origins text NOT NULL,
  limits jsonb NOT NULL, PRIMARY KEY(run_id,round)
 );
 CREATE TABLE case_questions (

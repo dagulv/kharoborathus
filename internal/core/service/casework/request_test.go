@@ -40,3 +40,11 @@ func TestPlan(t *testing.T) {
 		}
 	}
 }
+func TestStrictBounds(t *testing.T) {
+	b := north(t)
+	for _, tail := range []string{`"maxHops":0`, `"periods":[{"kind":"annual","label":"A","end":"2025-01-01"},{"kind":"annual","label":"B","end":"2025-01-01"}]`, `"mode":"live","mode":"local"`} {
+		if _, e := Parse([]byte(string(b[:len(b)-1])+","+tail+"}"), time.Now()); e == nil {
+			t.Error(tail)
+		}
+	}
+}

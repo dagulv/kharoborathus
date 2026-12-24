@@ -33,7 +33,7 @@ type Threshold struct {
 type FiscalPeriod struct {
 	Kind  string `json:"kind,omitempty"`
 	Label string `json:"label,omitempty"`
-	End   string `json:"end,omitempty"`
+	End   string `json:"end"`
 }
 type CaseQuestion struct {
 	Key              string   `json:"key,omitempty"`
@@ -59,6 +59,9 @@ type CaseQuestion struct {
 	Terms            []string `json:"terms"`
 }
 type CaseEvidence struct {
+	Fields     map[string]CaseOriginCount `json:"fieldOrigins,omitempty"`
+	Historical bool                       `json:"historical,omitempty"`
+
 	Rank        float64           `json:"rank,omitempty"`
 	FromName    string            `json:"fromName,omitempty"`
 	ToName      string            `json:"toName,omitempty"`
@@ -81,8 +84,8 @@ type CaseEvidence struct {
 	Qualifier   string            `json:"qualifier,omitempty"`
 	ExpectedTo  string            `json:"expectedTo,omitempty"`
 	Revision    int64             `json:"revision"`
-	Start       int               `json:"start,omitempty"`
-	End         int               `json:"end,omitempty"`
+	Start       int               `json:"start"`
+	End         int               `json:"end"`
 	Trusted     bool              `json:"trusted,omitempty"`
 	Active      bool              `json:"active,omitempty"`
 	Disputed    bool              `json:"disputed,omitempty"`
@@ -104,6 +107,8 @@ type CasePath struct {
 	Strength int      `json:"strength,omitempty"`
 }
 type CaseSnapshot struct {
+	GraphAvailable bool `json:"graphAvailable"`
+
 	KnownAt            time.Time      `json:"knownAt"`
 	ValidAt            string         `json:"validAt,omitempty"`
 	AttributionVersion string         `json:"attributionVersion,omitempty"`
@@ -114,6 +119,8 @@ type CaseSnapshot struct {
 	Limits             []string       `json:"limits"`
 }
 type CaseRun struct {
+	Rounds []time.Time `json:"roundCutoffs,omitempty"`
+
 	ID          string        `json:"id,omitempty"`
 	CompanyID   string        `json:"companyID,omitempty"`
 	Status      string        `json:"status,omitempty"`
@@ -171,4 +178,10 @@ func CaseHash(v any) string {
 		panic(err)
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+type CaseOriginCount struct {
+	Support   int `json:"support"`
+	Challenge int `json:"challenge"`
+	Unknown   int `json:"unknown"`
 }

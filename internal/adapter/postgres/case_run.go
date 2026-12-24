@@ -3,10 +3,11 @@ package postgres
 import (
 	"context"
 	"errors"
+	"time"
+
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/lib/database"
 	"github.com/jackc/pgx/v5"
-	"time"
 )
 
 type CaseStore struct{ DB *database.Database }
@@ -64,7 +65,7 @@ func (s CaseStore) Fail(ctx context.Context, r domain.CaseRun, now time.Time) er
  WHERE id=$1 AND generation=$2 AND lease>$3`, r.ID, r.Generation, now)
 	return e
 }
-func CaseSave(ctx context.Context, tx pgx.Tx, r domain.CaseRun, now time.Time) error {
+func CaseSave(ctx context.Context, tx pgx.Tx, r domain.CaseRun, now time.Time, progress string) error {
 	s := r.Result
 	tag, e := tx.Exec(ctx, `UPDATE case_runs SET lease=NULL,round=$4,known_at=$5,status=$6,reason=$7,stalled=$8,due=$3,retries=0
  WHERE id=$1 AND generation=$2 AND lease>$3 AND status='collecting'`, r.ID, r.Generation, now, r.Round, s.KnownAt, r.Status, r.StopReason, r.Stalled)
@@ -75,7 +76,7 @@ func CaseSave(ctx context.Context, tx pgx.Tx, r domain.CaseRun, now time.Time) e
 		return ErrCaseLease
 	}
 	b := &pgx.Batch{}
-	b.Queue("INSERT INTO case_rounds VALUES($1,$2,$3,$4::text::date,$5,$6,$7)", r.ID, r.Round, s.KnownAt, s.ValidAt, s.Fingerprint, s.AttributionVersion, s.Limits)
+	b.Queue("INSERT INTO case_rounds VALUES($1,$2,$3,$4::text::date,$5,$6,$7,$8)", r.ID, r.Round, s.KnownAt, s.ValidAt, s.Fingerprint, progress, s.AttributionVersion, s.Limits)
 	for i, v := range s.Evidence {
 		v.Quote = ""
 		b.Queue("INSERT INTO case_evidence VALUES($1,$2,$3,$4,$5)", r.ID, r.Round, v.ID, i, v)

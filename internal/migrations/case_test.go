@@ -1,11 +1,12 @@
 package migrations_test
 
 import (
+	"log/slog"
+	"testing"
+
 	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 	"github.com/dagulv/kharoborathus/internal/migrations"
 	"github.com/jackc/pgx/v5"
-	"log/slog"
-	"testing"
 )
 
 func TestCaseUpgrade(t *testing.T) {

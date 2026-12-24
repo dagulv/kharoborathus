@@ -3,12 +3,13 @@ package discovery
 import (
 	"context"
 	"errors"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
-	"github.com/dagulv/kharoborathus/internal/core/port"
-	"github.com/jackc/pgx/v5"
 	"log/slog"
 	"regexp"
 	"time"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/core/port"
+	"github.com/jackc/pgx/v5"
 )
 
 type CaseSearch struct {
@@ -125,6 +126,13 @@ func (c CaseSearch) Search(ctx context.Context, r domain.CaseRun, t domain.CaseT
 			if e := tx.QueryRow(ctx, `SELECT id FROM case_runs WHERE id=$1 AND generation=$2 AND lease>$3 AND status='searching' AND deadline>$3 FOR UPDATE`, r.ID, r.Generation, c.Now()).Scan(&locked); e != nil {
 				return e
 			}
+			latest, err := readSeed(tx.QueryRow(ctx, caseSeed, r.ID, r.Generation, c.Now()))
+			if err != nil {
+				return err
+			}
+			if latest.name != seed.name {
+				return pgx.ErrNoRows
+			}
 			if fresh {
 				if e := tx.QueryRow(ctx, "INSERT INTO case_queries(fingerprint,created_at) VALUES($1,$2) RETURNING id", fp, now).Scan(&id); e != nil {
 					return e
@@ -137,7 +145,10 @@ func (c CaseSearch) Search(ctx context.Context, r domain.CaseRun, t domain.CaseT
 					return e
 				}
 			}
-			_, e := tx.Exec(ctx, "INSERT INTO case_run_queries VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", r.ID, id, r.Round, t.Key+"/"+t.Lang)
+			tag, e := tx.Exec(ctx, "INSERT INTO case_run_queries VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", r.ID, id, r.Round, t.Key+"/"+t.Lang)
+			if e == nil && tag.RowsAffected() == 0 {
+				return pgx.ErrNoRows
+			}
 			return e
 		})
 		if errors.Is(e, pgx.ErrNoRows) {

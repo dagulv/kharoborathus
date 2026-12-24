@@ -2,16 +2,17 @@ package admin
 
 import (
 	"errors"
-	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
-	"github.com/dagulv/kharoborathus/internal/core/service/casework"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"io"
 	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/core/service/casework"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 func caseRoutes(mux *http.ServeMux, s *casework.Service, l *slog.Logger) {

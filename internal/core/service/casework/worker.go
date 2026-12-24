@@ -3,11 +3,12 @@ package casework
 import (
 	"context"
 	"errors"
+	"regexp"
+	"time"
+
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/jackc/pgx/v5"
-	"regexp"
-	"time"
 )
 
 type Service struct {
@@ -47,14 +48,14 @@ func (s *Service) Next(ctx context.Context) (bool, error) {
 	}
 	return true, err
 }
-func (s *Service) snapshot(ctx context.Context, f func(pgx.Tx) error) error {
+func (s *Service) snapshot(ctx context.Context, f func(context.Context, pgx.Tx) error) error {
 	c, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	return pgx.BeginTxFunc(c, s.Store.DB, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
 		if _, e := tx.Exec(c, "SET LOCAL statement_timeout='5s'"); e != nil {
 			return e
 		}
-		return f(tx)
+		return f(c, tx)
 	})
 }
 func eligible(ctx context.Context, tx pgx.Tx, r domain.CaseRun) (bool, error) {
@@ -63,7 +64,7 @@ func eligible(ctx context.Context, tx pgx.Tx, r domain.CaseRun) (bool, error) {
 	return ok, err
 }
 func (s *Service) collectRound(ctx context.Context, r *domain.CaseRun) error {
-	return s.snapshot(ctx, func(tx pgx.Tx) error {
+	return s.snapshot(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		ok, e := eligible(ctx, tx, *r)
 		if e != nil {
 			return e
@@ -83,10 +84,10 @@ func (s *Service) collectRound(ctx context.Context, r *domain.CaseRun) error {
 		} else {
 			if r.Round > 1 {
 				var previous string
-				if err := tx.QueryRow(ctx, "SELECT manifest FROM case_rounds WHERE run_id=$1 AND round=$2", r.ID, r.Round-1).Scan(&previous); err != nil {
+				if err := tx.QueryRow(ctx, "SELECT progress FROM case_rounds WHERE run_id=$1 AND round=$2", r.ID, r.Round-1).Scan(&previous); err != nil {
 					return err
 				}
-				if previous == r.Result.Fingerprint {
+				if previous == progress(r.Result) {
 					r.Stalled++
 				} else {
 					r.Stalled = 0
@@ -97,14 +98,14 @@ func (s *Service) collectRound(ctx context.Context, r *domain.CaseRun) error {
 				r.Status = "searching"
 			}
 		}
-		return postgres.CaseSave(ctx, tx, *r, s.Now())
+		return postgres.CaseSave(ctx, tx, *r, s.Now(), progress(r.Result))
 	})
 }
 
 // Rebuild from authoritative rows on every read. Only an identical manifest
 // may hydrate the saved references, including on a second or filtered page.
 func (s *Service) Read(ctx context.Context, id string) (r domain.CaseRun, err error) {
-	err = s.snapshot(ctx, func(tx pgx.Tx) error {
+	err = s.snapshot(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var e error
 		r, e = postgres.CaseGet(ctx, tx, id)
 		if e != nil {
@@ -116,6 +117,9 @@ func (s *Service) Read(ctx context.Context, id string) (r domain.CaseRun, err er
 		}
 		if !ok {
 			return pgx.ErrNoRows
+		}
+		if e = tx.QueryRow(ctx, "SELECT ARRAY(SELECT known_at FROM case_rounds WHERE run_id=$1 ORDER BY round)", id).Scan(&r.Rounds); e != nil {
+			return e
 		}
 		if r.Status != "finished" {
 			return nil

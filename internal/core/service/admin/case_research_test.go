@@ -2,16 +2,18 @@ package admin
 
 import (
 	"encoding/json"
-	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
-	"github.com/dagulv/kharoborathus/internal/core/service/auth"
-	"github.com/dagulv/kharoborathus/internal/core/service/casework"
-	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
+	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/core/service/auth"
+	"github.com/dagulv/kharoborathus/internal/core/service/casework"
+	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 )
 
 func TestCaseRoutes(t *testing.T) {
@@ -53,5 +55,19 @@ func TestCaseRoutes(t *testing.T) {
 	}
 	if do(mux, "GET", base+"/"+got.ID+"?cursor=fake", "").Code != 400 {
 		t.Fatal("cursor")
+	}
+}
+func TestCasePages(t *testing.T) {
+	snap := domain.CaseSnapshot{Evidence: make([]domain.CaseEvidence, 26)}
+	page := snap
+	token, err := casePage("a", "", &page)
+	if err != nil || token == "" || len(page.Evidence) != 25 {
+		t.Fatal(token, err)
+	}
+	if _, err = casePage("b", token, &snap); err == nil {
+		t.Fatal("cross-run cursor")
+	}
+	if token, err = casePage("a", token, &snap); err != nil || token != "" || len(snap.Evidence) != 1 {
+		t.Fatal(token, err)
 	}
 }

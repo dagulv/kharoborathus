@@ -2,9 +2,10 @@ package casework
 
 import (
 	"cmp"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"slices"
 	"strings"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
 
 // English/Swedish pairs are controlled search vocabulary. Analyst text stays local.
@@ -16,7 +17,7 @@ var topics = []topic{
 	{"ownership", "ownership", "Which capital and voting shares changed?", "owns", "ownership voting", "ägare röster", ""},
 	{"ownership", "leadership", "Who served when?", "board_member_of employed_by founded holds_office", "management board", "ledning styrelse", ""},
 	{"ownership", "insiders", "Check incentives, top ten owners, insider trades over 12 months and short positions", "", "insider incentives short", "insyn incitament blankning", "step3"},
-	{"business_model", "contracts", "Which customers, suppliers and partners are documented?", "supplies partners_with", "customer contract supplier", "kund avtal leverantör", ""},
+	{"business_model", "contracts", "Which customers, suppliers and partners are documented?", "supplies partners_with", "customer contract supplier supply agreement", "kund avtal leverantör", ""},
 	{"business_model", "transactions", "What was announced, agreed or completed?", "acquires invests_in subsidiary_of", "acquisition subsidiary", "förvärv dotterbolag", ""},
 	{"business_model", "economics", "What is recurring, concentrated or capital intensive?", "", "recurring segment margin revenue", "återkommande segment marginal omsättning", "step3"},
 	{"market", "competitors", "Which competitors are named?", "competes_with", "competitors competition", "konkurrenter konkurrens", ""},
@@ -62,14 +63,19 @@ func Questions(r domain.CaseRequest) []domain.CaseQuestion {
 		out[len(out)-2].Terms = strings.Fields(c + " " + r.Driver)
 		out[len(out)-1].Terms = strings.Fields(r.Countercase + " " + r.Falsifier)
 	}
-	if len(r.Periods) == 0 {
+	if len(r.Periods) < 11 {
 		add("calendar", "financials", "Verify fiscal calendar, three annual and eight quarterly periods", "neutral", "step3", "", "", "annual quarterly", "årsredovisning delårsrapport", 3)
 	}
 	for _, p := range r.Periods {
 		add(p.Kind+p.End, "financials", p.Label, "neutral", "step3", p.End, "", "annual quarterly", "årsredovisning delårsrapport", 3)
 	}
 	for _, v := range r.Thresholds {
-		add(domain.CaseHash(v), "recommendation", v.Test, v.Kind, "step4", v.Date, "", "", "", 4)
+		key := domain.CaseHash(v)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		add(key, "recommendation", v.Test, v.Kind, "step4", v.Date, "", "", "", 4)
 	}
 	sortQuestions(out)
 	return out

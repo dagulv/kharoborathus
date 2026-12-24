@@ -4,22 +4,29 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
 
 var ErrInput = errors.New("invalid case request")
 var keyPattern = regexp.MustCompile(`^[\pL\pN_-]{1,128}$`)
 
 func Parse(data []byte, now time.Time) (domain.CaseRequest, error) {
-	var r domain.CaseRequest
+	r := domain.CaseRequest{MaxHops: 1, Mode: "local"}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if len(data) > 16384 || !utf8.Valid(data) || !json.Valid(data) || d.Decode(&r) != nil {
+		return r, ErrInput
+	}
+	// Reject duplicate keys (including alternative casing) before a later
+	// value can silently change authorization or spend.
+	check := json.NewDecoder(bytes.NewReader(data))
+	if !strictValue(check, 0) {
 		return r, ErrInput
 	}
 	clean := func(v *string, n int) bool {
@@ -45,16 +52,19 @@ func Parse(data []byte, now time.Time) (domain.CaseRequest, error) {
 			return r, ErrInput
 		}
 	}
+	seen := map[string]bool{}
 	slots := map[string]int{"annual": 3, "quarterly": 8}
 	for i, v := range r.Periods {
+		if seen[v.Kind+v.End] {
+			return r, ErrInput
+		}
+		seen[v.Kind+v.End] = true
 		slots[v.Kind]--
 		if slots[v.Kind] < 0 || !day(v.End) || !clean(&r.Periods[i].Label, 32) {
 			return r, ErrInput
 		}
 	}
-	if r.Mode == "" {
-		r.Mode = "local"
-	}
+
 	if r.Mode == "live" {
 		if r.KnownAt != "" || r.ValidAt != "" || r.MaxQueries < 1 || r.MaxQueries > 5 {
 			return r, ErrInput
@@ -62,9 +72,7 @@ func Parse(data []byte, now time.Time) (domain.CaseRequest, error) {
 	} else if r.Mode != "local" || r.MaxQueries != 0 {
 		return r, ErrInput
 	}
-	if r.MaxHops == 0 {
-		r.MaxHops = 1
-	}
+
 	if r.MaxHops < 1 || r.MaxHops > 2 {
 		return r, ErrInput
 	}
@@ -92,4 +100,37 @@ func Parse(data []byte, now time.Time) (domain.CaseRequest, error) {
 		return r, ErrInput
 	}
 	return r, nil
+}
+
+func strictValue(d *json.Decoder, depth int) bool {
+	if depth > 4 {
+		return false
+	}
+	v, err := d.Token()
+	if err != nil || v == nil {
+		return false
+	}
+	delim, ok := v.(json.Delim)
+	if !ok {
+		return true
+	}
+	keys := map[string]bool{}
+	for d.More() {
+		if delim == '{' {
+			key, e := d.Token()
+			if e != nil {
+				return false
+			}
+			k := strings.ToLower(key.(string))
+			if keys[k] {
+				return false
+			}
+			keys[k] = true
+		}
+		if !strictValue(d, depth+1) {
+			return false
+		}
+	}
+	_, err = d.Token()
+	return err == nil
 }
