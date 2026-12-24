@@ -36,6 +36,16 @@ func TestCaseReserve(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	cs.Classifier = &fakeClassifier{scores: map[string]float64{"": 1}}
+	for range 2 {
+		if _, e := cs.Intake(ctx, r); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var queued int
+	if e := db.QueryRow(ctx, "SELECT count(*) FROM discovery_posts").Scan(&queued); e != nil || queued != 1 {
+		t.Fatal(queued, e)
+	}
 	if n, e := st.SearchesLastDay(ctx); e != nil || n != 1 || fake.calls != 1 {
 		t.Fatal(n, e, fake.calls)
 	}
