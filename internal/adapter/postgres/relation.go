@@ -372,6 +372,10 @@ func wholeSentences(before, span, after string) bool {
 			return false
 		}
 	}
+	// A single newline can be a soft wrap inside a denial.
+	if strings.HasSuffix(before, "\n") {
+		before = strings.TrimRight(strings.TrimSuffix(before, "\n"), " \t\r")
+	}
 	left, _ := utf8.DecodeLastRuneInString(before)
 	if before != "" && !strings.ContainsRune(".!?\n", left) {
 		return false
@@ -381,7 +385,9 @@ func wholeSentences(before, span, after string) bool {
 	if !strings.ContainsRune(".!?", last) {
 		rest := strings.TrimLeft(after, ".!?"+marks)
 		if rest == after {
-			return after == "" || after[0] == '\n'
+			tail := strings.TrimLeft(after, " \t\r")
+			return tail == "" || strings.HasPrefix(tail, "\n") && (strings.TrimSpace(tail) == "" ||
+				strings.HasPrefix(strings.TrimLeft(tail[1:], " \t\r"), "\n"))
 		}
 		after = rest
 	}

@@ -365,7 +365,7 @@ func TestGraphRoleIdentity(t *testing.T) {
 
 func TestGraphQuoteBoundaries(t *testing.T) {
 	const q = "Alpha owns 80% of Beta"
-	for _, article := range []string{"Analysts deny that " + q + ".", "Not" + q + ".", q + "max.", q + " according to rumors.", "Analysts deny that “" + q + ".”"} {
+	for _, article := range []string{"Analysts deny that\n" + q + ".", q + "\naccording to rumors.", "Analysts deny that " + q + ".", "Not" + q + ".", q + "max.", q + " according to rumors.", "Analysts deny that “" + q + ".”"} {
 		if got := quoteSpan(article, q); got != "" {
 			t.Errorf("accepted %q from %q", got, article)
 		}

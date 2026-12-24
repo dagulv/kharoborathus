@@ -196,6 +196,7 @@ func assign(groups []*occurrence, a observation) []*occurrence {
 	var match *occurrence
 	related := false
 	afterClose := false
+	overlapsLater := false
 	for _, g := range groups {
 		if !g.compatible(a) {
 			continue
@@ -210,7 +211,7 @@ func assign(groups []*occurrence, a observation) []*occurrence {
 		// unless it also ends before the named occurrence.
 		if a.ValidFrom != nil && g.ValidFrom != nil && a.ValidFrom.Before(*g.ValidFrom) &&
 			(a.until == nil || a.until.After(*g.ValidFrom)) {
-			return groups
+			overlapsLater = true
 		}
 		if !g.contains(a) {
 			continue
@@ -224,7 +225,7 @@ func assign(groups []*occurrence, a observation) []*occurrence {
 		// A change date locates a fact within a period. It cannot
 		// establish a new start outside the known periods.
 		observationOnly := a.Statement == "change" || a.ValidFrom == nil && a.until == nil
-		if a.pass() == 4 || afterClose || related && observationOnly {
+		if a.pass() == 4 || afterClose || overlapsLater || related && observationOnly {
 			return groups
 		}
 		match = &occurrence{Projection: Projection{Props: map[string]any{}, Support: map[string]string{}}}

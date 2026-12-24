@@ -307,3 +307,17 @@ func TestProjectEarlierGenericStart(t *testing.T) {
 	job.ValidTo = projDay("2021-01-01")
 	rebuild(t, 2, ceo, job)
 }
+
+func TestChangeDuringEarlierOwnership(t *testing.T) {
+	first := claim("first", "owns", "2010-01-01", map[string]any{"percent": 30.0})
+	first.ValidFrom, first.ValidTo = &first.PublishedAt, projDay("2015-01-01")
+	second := claim("second", "owns", "2020-01-01", map[string]any{"percent": 20.0})
+	second.ValidFrom = &second.PublishedAt
+	change := claim("change", "owns", "2012-01-01", map[string]any{"percent": 40.0})
+	change.ValidFrom, change.Statement = &change.PublishedAt, "change"
+	for _, p := range rebuild(t, 2, first, change, second) {
+		if p.ValidTo != nil && p.Support["percent"] != "change" {
+			t.Fatal(p)
+		}
+	}
+}
