@@ -21,6 +21,8 @@ An event mention is what enrich extracts from one post: an entity, an action and
 
 ## Design
 
+[Private people](edges.md) cannot start or join events. Discovery, backfill, search execution and the shared public event predicate check stored identities. The feed also excludes person events and memberships.
+
 ### Duplicates
 
 1. `FindDuplicate` selects the earliest accepted or published revision from the last seven days within three bits of the article’s simhash.

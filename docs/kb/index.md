@@ -18,6 +18,7 @@ Grow beyond hand-picked sources without losing quality. Scale slowly and prefer 
 | [Enrich](enrich.md) | done | Step 2, off peak: summary, tags, entities and discovery for accepted raw posts. |
 | [Categories](categories.md) | done | Groups of tags for browsing and for Jev's first pass. |
 | [Entities](entities.md) | done | Specific topics posts are about: extraction, promotion, focus, merge and the public API. |
+| [Graph edges](edges.md) | gated | Versioned relationship claims, private people and field-level evidence. |
 | [Change feed](change-feed.md) | done | Every write as an ordered change with a snapshot, served at `GET /changes`. |
 | [Events](events.md) | done | Posts about one entity and action in a window, and duplicates that keep their original. |
 | [Search discovery](search-discovery.md) | done | Brave searches for events in trusted posts, filtered by Jev, within a daily budget. |

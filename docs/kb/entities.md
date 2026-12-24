@@ -5,7 +5,7 @@
 
 ## Summary
 
-An entity is a specific topic posts can be about: a company, an organization, a technology, a product, a strategy or a concept. Entities are more specific than tags. Discovery needs an entity, and prefers the ones that already have posts. You can focus entities so they are always searched. Each post link also carries a relevance and a sentiment. See [the design](../superpowers/specs/2026-11-19-entities-design.md) and [the relevance design](../superpowers/specs/2026-12-04-relevance-sentiment-design.md).
+An entity is a specific topic posts can be about: a company, an organization, a technology, a product, a strategy, a concept or a private person with a business role or public office. Entities are more specific than tags. Discovery needs an entity, and prefers the ones that already have posts. You can focus entities so they are always searched. Each post link also carries a relevance and a sentiment. See [the design](../superpowers/specs/2026-11-19-entities-design.md) and [the relevance design](../superpowers/specs/2026-12-04-relevance-sentiment-design.md).
 
 ## Current state
 
@@ -24,18 +24,18 @@ An entity is a specific topic posts can be about: a company, an organization, a 
 
 **Extraction.** The enrich DeepSeek call returns at most 5 entities, most relevant first. Each has `key`, `name`, `term`, `kind`, `tags`, `relevance` and `sentiment`. The prompt lists up to 300 enabled keys. Focused go first, then active before proposed, then by strength.
 
-The prompt asks for entities the article mentions in context too, not only ones it is about. The scores say which is which. Generic words, people and places stay out.
+The prompt asks for entities the article mentions in context too, not only ones it is about. The scores say which is which. Generic words and places stay out. With [graph extraction](edges.md), up to three additional people may be linked. People never enter prompt keys, discovery, focus, public reads or the public feed. An accepted role is required to create a person.
 
 **Linking.** In the post's transaction, for each extracted entity in order:
 
 1. Drop it unless its `term` is in the article. A term of 3 characters or fewer must match a whole word.
 2. Normalize the key like a tag key. Drop an unknown kind.
 3. Clamp the relevance to 0 to 100 and the sentiment to -1 to 1. A missing score stays NULL.
-4. Resolve it by key, then alias, then term in any language.
+4. Resolve ordinary entities by verified identifier, key, alias and unique compatible term. For people require matching role context and a matching key, alias or numeric sibling.
 5. Keep one candidate per resolved entity. The highest relevance wins. A missing relevance beats any score.
 6. A disabled entity adds nothing. Otherwise link the post with the winner's scores. Save every candidate's term under the post's language.
 7. If nothing resolved, the post is trusted and the relevance is 50 or more or missing, create the entity as `proposed` with its listed tags that are enabled and active.
-8. Untrusted posts link to existing entities and never create one. A lower candidate links to an existing entity only.
+8. Untrusted posts link to existing entities and never create one. A trusted, grounded relationship can propose a lower-scoring endpoint. Its score stays low.
 
 Entities are locked in key order, so two posts cannot deadlock.
 
@@ -68,7 +68,7 @@ Entities are locked in key order, so two posts cannot deadlock.
 - Filters are `kind`, `tag`, `category`, `limit` and `offset`. The limits are the posts route's.
 - `tags` holds enabled, active tags only. The `tag` and `category` filters count those too.
 - `id` is a UUID that never changes, so a merge can point at the target. A `GET /entities/{key}` answer has it too.
-- `GET /entities/{key}` answers one entity. An alias key gives its target. An unknown, proposed or disabled entity gives 404.
+- `GET /entities/{key}` answers one entity. An alias key gives its target. An unknown, private, proposed or disabled entity gives 404. Detail adds current [edges](edges.md).
 - `GET /posts?entity=<key>` keeps posts linked to the entity. Repeating it needs every entity, like `tag`. At most 10 distinct keys. A proposed, disabled or unknown key gives an empty list.
 - `minRelevance` is an integer 0 to 100, default 50. A post matches when its link has that relevance or more, or NULL. A bad value gives 400. It applies to every `entity` filter, and does nothing without one.
 - A post carries `entities`, the keys of its enabled, active, relevantly linked entities ordered by key. With a low `minRelevance`, it can leave out the entity it was filtered by.
@@ -86,7 +86,7 @@ Entities are locked in key order, so two posts cannot deadlock.
 
 **Merge.** Merging tag `from` into `to` copies `from`'s entity links to `to` before `from` is deleted.
 
-Merging entity `from` into `to` runs in one transaction:
+A merge rejects conflicting identifiers, incompatible endpoints and moves across the person boundary. The transaction transfers identifiers and rebuilds affected [edges](edges.md) alongside the following changes.
 
 - Posts, terms and tags move to `to`, skipping duplicates. A moved link keeps its scores. Where `to` already links the post, its link and scores stay.
 - Aliases point to `to`, and `from` becomes an alias.

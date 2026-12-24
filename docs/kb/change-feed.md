@@ -5,7 +5,7 @@
 
 ## Summary
 
-Every write to a post, entity, post-entity link, source, tag, event, event membership or duplicate becomes an append-only change with a snapshot. `GET /changes` serves them in commit order. Consumers replay the feed to build and follow their own copy. See [the design](../superpowers/specs/2026-11-25-change-feed-design.md).
+Public changes to posts, entities, links, sources, tags, events, duplicates and [graph edges](edges.md) carry ordered snapshots. Private people, their links and their events never consume positions. `GET /changes` serves them in commit order. Consumers replay the feed to build and follow their own copy. See [the design](../superpowers/specs/2026-11-25-change-feed-design.md).
 
 ## Current state
 
@@ -39,6 +39,8 @@ Every write to a post, entity, post-entity link, source, tag, event, event membe
 | `tag` | tag key | `key`, `status`, `enabled`, `aliases`, `createdAt` |
 | `event` | event id | `id`, `entityId`, `entityKey`, `action`, `startedAt`, `createdAt`, `updatedAt` |
 | `event_post` | event id and post id joined by a colon | `eventId`, `postId`, `createdAt` |
+| `edge` | edge UUID | Endpoints, type, effective bounds, props, support assertion IDs, dispute flag and observation, creation and update times |
+| `edge_assertion` | assertion UUID | Assertion and edge IDs, post ID, revision, quote, publication and recording times, statement, props, bounds and trust |
 | `duplicate` | raw post id | `id`, `postId`, `url`, `sourceId`, `domainUrl`, `fetchedAt`, `source` |
 
 - A `post_entity` snapshot carries the link's `relevance` and `sentiment`. NULL means no score. That covers links made before [010_relevance.sql](../../internal/migrations/007_relevance.sql) and links the old api writes during a deploy. It also covers scores the model leaves out. They never change, so a link gets no `updated` change.
@@ -51,13 +53,15 @@ Every write to a post, entity, post-entity link, source, tag, event, event membe
 - An event and its memberships are recorded in the discovery transaction, after the post's own transaction has committed `post created`. `Join` creates events there, so `event created` comes before `event_post created`.
 - An event merge records the events as described in [events](events.md).
 
-**Ops.** `created`, `updated` and `removed`. Only an entity, a tag, a post-entity link, an event and an event membership are ever removed.
+**Ops.** `created`, `updated` and `removed`. Entity, tag, post-entity, event, event membership and graph records can be removed.
+
+**Graph replay.** [Migration 012](../../internal/migrations/012_edges.sql) filters private snapshots before assigning positions. Reconcile compares the latest public operation with eligible state, including restored evidence. An edge precedes its new assertions. Withdrawals remove assertions before edges. Assertion tombstones contain only `assertionId`. Edge tombstones hold `id` and an optional `mergedInto`. Remove withdrawn evidence locally. Earlier snapshots already delivered remain part of the feed. Count distinct post IDs and follow endpoint enablement changes.
 
 **Snapshots.**
 
 - SQL functions build them: `post_change`, `entity_change`, `post_entity_change`, `source_change`, `tag_change`, `event_change`, `event_post_change` and `duplicate_change`. `change_data` picks one by kind.
 - A `created` or `updated` snapshot is built at commit. It holds the transaction's final state.
-- A `removed` snapshot is built when the removal is recorded, so it has the row's last state.
+- Outside the graph, a `removed` snapshot is built when the removal is recorded, so it has the row's last state.
 - A merge records the removal before it moves anything. The snapshot keeps the old aliases.
 - Each snapshot function sets its time zone to UTC. Timestamps render the same in every session.
 - A removed entity or tag also carries `mergedInto`. It is the target's id for an entity and its key for a tag.

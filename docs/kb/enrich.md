@@ -22,12 +22,12 @@ Enrichment publishes summaries, tags and linked entities, with a limited peak wi
 2. Each worker claims one due `accepted` row for ten minutes. The database lock ends before external calls start.
 3. A resync invalidates older claims. Publication checks the revision, status and claim ID before writing any changes.
 4. Jev runs in two stages before DeepSeek, see [categories](categories.md). Categories score first, and 0.5 or more matches. A tag whose categories all missed is dropped. The other classifiable tags score next, and 0.8 or more tags the post. Both stages ask in batches of 50. A classifiable tag is enabled and active, or proposed and recent. Without Jev, posts get proposed keys only.
-5. One DeepSeek call returns the summary, up to 5 tag proposals, up to 5 entities with a relevance and a sentiment each, and up to 5 events.
+5. One DeepSeek call returns the summary, up to 5 tag proposals, up to 5 entities with a relevance and a sentiment each, and up to 5 events. With `GRAPH_EXTRACTION=true`, the same call may add 3 people and 8 [relations](edges.md).
 6. One transaction:
    - Trusted posts save their proposals: new keys become `proposed` tags with their categories, and proposed keys get their term and go on the post.
    - The post is saved. An empty summary falls back to a 280-character excerpt.
    - Proposed tags on the post are checked for promotion.
-   - Entities are linked, see [entities](entities.md).
+   - Resolve [entities](entities.md) and reconcile [assertions](edges.md). A stale candidate set retries the transaction using the existing model response. Revisions still withdraw obsolete evidence when extraction is off.
    - The transaction marks the revision `published`, clears retry state and stores event and entity inputs in `post_discovery`.
 7. [Discovery](search-discovery.md) processes the latest queued version. A discovery failure retries independently without calling DeepSeek again.
 
