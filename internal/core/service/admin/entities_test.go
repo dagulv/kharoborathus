@@ -35,14 +35,14 @@ func TestEntityRoutes(t *testing.T) {
 		want               int
 		message            string
 	}{
-		{http.MethodGet, "/admin/entities?kind=person", "", http.StatusBadRequest, "Unknown kind"},
+		{http.MethodGet, "/admin/entities?kind=place", "", http.StatusBadRequest, "Unknown kind"},
 		{http.MethodGet, "/admin/entities?status=nope", "", http.StatusBadRequest, ""},
 		{http.MethodGet, "/admin/entities?focus=maybe", "", http.StatusBadRequest, ""},
 		{http.MethodGet, "/admin/entities?page=0", "", http.StatusBadRequest, ""},
 		{http.MethodGet, "/admin/entities?search=" + strings.Repeat("s", 501), "", http.StatusBadRequest, ""},
 		{http.MethodGet, "/admin/entities/nope", "", http.StatusNotFound, "Unknown entity nope"},
 		{http.MethodGet, "/admin/entities/" + long, "", http.StatusBadRequest, ""},
-		{http.MethodPatch, "/admin/entities/volvo_cars", `{"kind":"person"}`, http.StatusBadRequest, "Unknown kind"},
+		{http.MethodPatch, "/admin/entities/volvo_cars", `{"kind":"place"}`, http.StatusBadRequest, "Unknown kind"},
 		{http.MethodPatch, "/admin/entities/volvo_cars", `{"name":" "}`, http.StatusBadRequest, "Name must be 1 to 200 characters"},
 		{http.MethodPatch, "/admin/entities/volvo_cars", `{"name":"` + long + `"}`, http.StatusBadRequest, "Name must be 1 to 200 characters"},
 		{http.MethodPatch, "/admin/entities/volvo_cars", `{"extra":1}`, http.StatusBadRequest, ""},

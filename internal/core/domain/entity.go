@@ -9,7 +9,9 @@ import (
 // A link at or above it, or unscored, counts as relevant.
 const RelevantThreshold = 50
 
-var EntityKinds = []string{"company", "organization", "technology", "product", "strategy", "concept"}
+const PersonKind = "person"
+
+var EntityKinds = []string{"company", "organization", "technology", "product", "strategy", "concept", PersonKind}
 
 type Entity struct {
 	Key       string              `json:"key"`

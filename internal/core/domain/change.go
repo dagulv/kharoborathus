@@ -6,14 +6,16 @@ import (
 )
 
 const (
-	ChangePost       = "post"
-	ChangeEntity     = "entity"
-	ChangePostEntity = "post_entity"
-	ChangeSource     = "source"
-	ChangeTag        = "tag"
-	ChangeEvent      = "event"
-	ChangeEventPost  = "event_post"
-	ChangeDuplicate  = "duplicate"
+	ChangePost          = "post"
+	ChangeEntity        = "entity"
+	ChangePostEntity    = "post_entity"
+	ChangeSource        = "source"
+	ChangeTag           = "tag"
+	ChangeEvent         = "event"
+	ChangeEventPost     = "event_post"
+	ChangeDuplicate     = "duplicate"
+	ChangeEdge          = "edge"
+	ChangeEdgeAssertion = "edge_assertion"
 
 	OpCreated = "created"
 	OpUpdated = "updated"
