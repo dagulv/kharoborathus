@@ -1,4 +1,6 @@
 <script lang="ts">
+	import AssertionHistory from '$lib/components/assertion-history.svelte';
+	import EdgeSummary from '$lib/components/edge-summary.svelte';
 	import { goto, invalidate } from '$app/navigation';
 	import { toast } from 'svelte-sonner';
 	import { api, actionError } from '$lib/api.js';
@@ -72,7 +74,9 @@
 			try {
 				const res = await api<EntityPage>('/admin/entities', { query: { search } });
 				if (seq !== searchSeq) return;
-				candidates = res.entities.filter((c) => c.key !== entity.key);
+				candidates = res.entities.filter(
+					(c) => c.key !== entity.key && (c.kind === 'person') === (entity.kind === 'person')
+				);
 				mergeError = '';
 			} catch (err) {
 				if (seq === searchSeq) mergeError = actionError(err, 'Search failed');
@@ -122,10 +126,10 @@
 	</div>
 	<div>
 		<span class="mb-1 block text-xs text-muted-foreground">Kind</span>
-		<Select.Root type="single" bind:value={kind}>
+		<Select.Root type="single" bind:value={kind} disabled={entity.kind === 'person'}>
 			<Select.Trigger size="sm" class="w-44" aria-label="Kind">{kind}</Select.Trigger>
 			<Select.Content>
-				{#each ENTITY_KINDS as k (k)}
+				{#each ENTITY_KINDS.filter((k) => (k === 'person') === (entity.kind === 'person')) as k (k)}
 					<Select.Item value={k} label={k} />
 				{/each}
 			</Select.Content>
@@ -173,6 +177,25 @@
 		{/if}
 	</dd>
 </dl>
+<section class="mb-6">
+	<h2 class="text-sm font-semibold">Relationships ({entity.edges.length})</h2>
+	{#each entity.edges as edge (edge.id)}
+		<article class="border-b py-4">
+			<h3 class="mb-2 text-sm font-medium">
+				{edge.type} · {edge.direction}
+				<a class="underline" href="/entities/{encodeURIComponent(edge.entity.key)}"
+					>{edge.entity.name}</a
+				>
+				<a class="ml-2 underline" href="/edges/{edge.id}">Full history →</a>
+			</h3>
+			<EdgeSummary {edge} preview />
+		</article>
+	{/each}
+	{#if entity.history.length}
+		<h2 class="mt-4 text-sm font-semibold">Unresolved and retired assertions</h2>
+		<AssertionHistory history={entity.history} link />
+	{/if}
+</section>
 
 <h2 class="mb-2 text-sm font-semibold">
 	Queries <span class="text-muted-foreground">({entity.queries.length})</span>

@@ -181,6 +181,8 @@ type EntityPage struct {
 
 // Entity.Tags lists all of the entity's tags here, enabled or not.
 type AdminEntity struct {
+	Edges   []EdgePreview      `json:"edges"`
+	History []AssertionHistory `json:"history"`
 	Entity
 
 	Aliases []string               `json:"aliases"`

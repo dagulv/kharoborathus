@@ -28,6 +28,7 @@ type Entity struct {
 
 // What the public API shows of an entity. Status, focus and enabled stay internal.
 type PublicEntity struct {
+	Edges    []EdgePreview       `json:"edges,omitzero"`
 	ID       string              `json:"id"`
 	Key      string              `json:"key"`
 	Name     string              `json:"name"`

@@ -252,3 +252,21 @@ type PublicEdge struct {
 	CreatedAt  time.Time    `json:"createdAt"`
 	UpdatedAt  time.Time    `json:"updatedAt"`
 }
+
+type AssertionHistory struct {
+	EdgeEvidence
+	EdgeID       *string      `json:"edgeId"`
+	Type         string       `json:"type"`
+	From         EdgeEndpoint `json:"from"`
+	To           EdgeEndpoint `json:"to"`
+	SourceID     string       `json:"sourceId"`
+	Qualifier    *string      `json:"qualifier"`
+	RecordedAt   time.Time    `json:"recordedAt"`
+	SupersededAt *time.Time   `json:"supersededAt"`
+	Reason       *string      `json:"reason"`
+}
+
+type AdminEdge struct {
+	Current *PublicEdge        `json:"current"`
+	History []AssertionHistory `json:"history"`
+}

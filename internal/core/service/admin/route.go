@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
+	"github.com/dagulv/kharoborathus/internal/core/service/edges"
 )
 
 type resyncFunc func(context.Context, string, bool) (bool, error)
@@ -24,6 +25,7 @@ type Stores struct {
 
 	Categories *postgres.CategoryStore
 	Entities   *postgres.EntityStore
+	Edges      *postgres.EdgeStore
 }
 
 func Routes(mux *http.ServeMux, resync resyncFunc, s Stores, l *slog.Logger) {
@@ -84,6 +86,7 @@ func Routes(mux *http.ServeMux, resync resyncFunc, s Stores, l *slog.Logger) {
 	mux.HandleFunc("GET /admin/categories", listCategories(s.Categories, l))
 	mux.HandleFunc("POST /admin/categories", createCategory(s.Categories, l))
 	mux.HandleFunc("PATCH /admin/categories/{key}", setCategoryEnabled(s.Categories, l))
+	mux.HandleFunc("GET /admin/edges/{id}", edges.Detail(s.Edges.GetAdmin, l))
 	mux.HandleFunc("GET /admin/entities", listEntities(s.Entities, l))
 	mux.HandleFunc("GET /admin/entities/{key}", getEntity(s.Entities, l))
 	mux.HandleFunc("PATCH /admin/entities/{key}", patchEntity(s.Entities, l))

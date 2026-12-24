@@ -115,6 +115,7 @@
 					<Table.Cell>
 						<Switch
 							checked={entity.focus}
+							disabled={entity.kind === 'person'}
 							onCheckedChange={(focus) => patch(entity.key, { focus })}
 							aria-label="Focus {entity.key}"
 						/>

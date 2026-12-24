@@ -154,6 +154,7 @@ export type Category = {
 
 // Mirrors domain.EntityKinds in the Go app
 export const ENTITY_KINDS = [
+	'person',
 	'company',
 	'organization',
 	'technology',
@@ -196,6 +197,8 @@ export type SearchQuery = {
 };
 
 export type AdminEntity = Entity & {
+	edges: EdgePreview[];
+	history: AssertionHistory[];
 	aliases: string[];
 	support: number;
 	queries: SearchQuery[];
@@ -258,3 +261,49 @@ export const LOG_TYPES = [
 	'wordpress',
 	'step'
 ] as const;
+
+export type EdgeEndpoint = Pick<Entity, 'key' | 'name' | 'kind'> & { id: string };
+type EdgeFacts = {
+	validFrom: string | null;
+	validTo: string | null;
+	props: Record<string, string | number>;
+};
+export type EdgeEvidence = EdgeFacts & {
+	assertionId: string;
+	postId: string;
+	revision: number;
+	quote: string;
+	at: string;
+	statement: string;
+	trusted: boolean;
+};
+export type EdgeSummary = EdgeFacts & {
+	id: string;
+	type: string;
+	support: Record<string, string>;
+	disputed: boolean;
+	postCount: number;
+	firstAt: string;
+	latestAt: string;
+	evidence: EdgeEvidence[];
+};
+export type EdgePreview = EdgeSummary & {
+	direction: 'in' | 'out' | 'both';
+	entity: EdgeEndpoint;
+};
+type Endpoints = { from: EdgeEndpoint; to: EdgeEndpoint };
+export type AssertionHistory = EdgeEvidence &
+	Endpoints & {
+		edgeId: string | null;
+		type: string;
+		sourceId: string;
+		qualifier: string | null;
+		recordedAt: string;
+		supersededAt: string | null;
+		reason: string | null;
+	};
+export type AdminEdge = {
+	current:
+		(EdgeSummary & Endpoints & { observedAt: string; createdAt: string; updatedAt: string }) | null;
+	history: AssertionHistory[];
+};
