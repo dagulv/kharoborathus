@@ -697,6 +697,9 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 	if (kinds[from] == "person") != (kinds[to] == "person") {
 		return domain.ErrEntityBoundary
 	}
+	if err := mergeGraph(ctx, tx, from, to, ids, kinds); err != nil {
+		return err
+	}
 	// Before the moves, so the snapshot still holds its aliases.
 	if err := recordRemoved(ctx, tx, domain.ChangeEntity, ids[from], map[string]any{"mergedInto": ids[to]}); err != nil {
 		return err
