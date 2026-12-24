@@ -333,3 +333,49 @@ func TestGraphStagesNeedEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestGraphRoleIdentity(t *testing.T) {
+	f := entityDB(t)
+	es := []ExtractedEntity{{Key: "pat", Term: "Pat", Kind: "person"}, {Key: "acme", Term: "Acme", Kind: "company"}}
+	p := f.post(0, "en")
+	p.Content, p.FetchedAt = "Pat is CEO of Acme North America.", time.Now()
+	r := domain.ExtractedRelation{Type: "employed_by", Statement: "assert", From: "pat", To: "acme", Quote: p.Content, Props: map[string]any{"title": "CEO"}, Qualifier: "North America"}
+	_, facts := f.graph(p, p.Content, es, r)
+	if len(facts) != 1 {
+		t.Fatal(facts)
+	}
+	if err := pgx.BeginFunc(t.Context(), f.db, func(tx pgx.Tx) error {
+		return WriteEdges(t.Context(), tx, p, 1, true, facts)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ title, qualifier, want string }{
+		{"ceo", "north  america", "pat"},
+		{"CFO", "North America", "pat_2"},
+		{"CEO", "Europe", "pat_3"},
+	} {
+		r.Quote = "Pat is " + tc.title + " of Acme " + tc.qualifier + "."
+		r.Props, r.Qualifier = map[string]any{"title": tc.title}, tc.qualifier
+		_, got := f.graph(f.post(0, "en"), r.Quote, es, r)
+		if len(got) != 1 || got[0].From != tc.want {
+			t.Errorf("%+v: %v", tc, got)
+		}
+	}
+}
+
+func TestGraphQuoteBoundaries(t *testing.T) {
+	const q = "Alpha owns 80% of Beta"
+	for _, article := range []string{"Analysts deny that " + q + ".", "Not" + q + ".", q + "max.", q + " according to rumors.", "Analysts deny that “" + q + ".”"} {
+		if got := quoteSpan(article, q); got != "" {
+			t.Errorf("accepted %q from %q", got, article)
+		}
+	}
+	if quoteSpan("Analysts deny that "+q+".", q+".") != "" {
+		t.Error("clipped denial")
+	}
+	for _, article := range []string{"- " + q, "Earlier. " + q + ". Later.", "> **" + q + ".**", "“" + q + ".”", "Not" + q + ". " + q + "!"} {
+		if got := quoteSpan(article, q); got != q {
+			t.Errorf("missed sentence in %q", article)
+		}
+	}
+}

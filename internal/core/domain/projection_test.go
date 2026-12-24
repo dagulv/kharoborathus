@@ -294,3 +294,16 @@ func TestSameDayReplacementAndCorroboration(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectEarlierGenericStart(t *testing.T) {
+	ceo := claim("ceo", "employed_by", "2022-01-01", map[string]any{"title": "CEO"})
+	ceo.ValidFrom = &ceo.PublishedAt
+	job := claim("job", "employed_by", "2020-01-01", nil)
+	job.ValidFrom = &job.PublishedAt
+	p := rebuild(t, 1, ceo, job)[0]
+	if !slices.Equal(p.Members, []string{"ceo"}) || !p.ValidFrom.Equal(*ceo.ValidFrom) {
+		t.Fatal(p)
+	}
+	job.ValidTo = projDay("2021-01-01")
+	rebuild(t, 2, ceo, job)
+}

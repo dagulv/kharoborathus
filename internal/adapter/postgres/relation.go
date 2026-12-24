@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
@@ -242,9 +243,10 @@ func (p *linkPlan) add(ctx context.Context, tx pgx.Tx, e ExtractedEntity, key, l
 var personSuffix = regexp.MustCompile(`_[0-9]+$`)
 
 type roleAnchor struct {
-	Key, To, Typ string
-	Start, End   *time.Time
-	SamePost     bool
+	Key, To, Typ     string
+	Title, Qualifier string
+	Start, End       *time.Time
+	SamePost         bool
 }
 
 func (p *linkPlan) person(ctx context.Context, tx pgx.Tx, e ExtractedEntity, post domain.Post, article string, rs []domain.ExtractedRelation, at time.Time, trusted bool) (string, error) {
@@ -280,7 +282,10 @@ func (p *linkPlan) person(ctx context.Context, tx pgx.Tx, e ExtractedEntity, pos
 		}
 	}
 	rows, err = tx.Query(ctx, `
- SELECT e.key,g.to_entity,g.type,g.valid_from,g.valid_to,
+ SELECT e.key,g.to_entity,g.type,coalesce(g.props->>'title',''),
+ coalesce((SELECT min(nullif(a.qualifier,'')) FROM edge_assertions a
+           WHERE a.edge_id=g.id AND a.superseded_at IS NULL AND a.trusted AND a.statement<>'deny'),''),
+ g.valid_from,g.valid_to,
  EXISTS(SELECT 1 FROM edge_assertions a WHERE a.edge_id=g.id AND a.post_id=$2 AND a.superseded_at IS NULL AND a.statement<>'deny')
  FROM entities e JOIN edges g ON g.from_entity=e.key JOIN entities t ON t.key=g.to_entity
  WHERE e.key=ANY($1) AND e.enabled AND e.kind='person' AND t.enabled`, taken, post.ID)
@@ -308,6 +313,11 @@ func (p *linkPlan) person(ctx context.Context, tx pgx.Tx, e ExtractedEntity, pos
 		}
 		for _, r := range roles {
 			if a.To != r.To || a.Typ != r.Type || a.Start != nil && r.ValidTo != nil && r.ValidTo.Before(*a.Start) {
+				continue
+			}
+			title, _ := r.Props["title"].(string)
+			if title != "" && a.Title != "" && folded(title) != folded(a.Title) ||
+				r.Qualifier != "" && a.Qualifier != "" && folded(r.Qualifier) != folded(a.Qualifier) {
 				continue
 			}
 			if a.End != nil && r.ValidFrom != nil && r.ValidFrom.After(*a.End) && !explicitReturn.MatchString(folded(r.Quote)) {
@@ -348,6 +358,37 @@ func (p *linkPlan) person(ctx context.Context, tx pgx.Tx, e ExtractedEntity, pos
 var percentPattern = regexp.MustCompile(`(?i)(?:^|[^0-9.,])([0-9]+(?:[.,][0-9]+)?) *(?:%|percent\b|procent\b)`)
 var sentenceBreak = regexp.MustCompile(`[.!?]+ +`)
 
+// Formatting around a sentence is optional. Look past it on both
+// sides so inline emphasis or quotation marks cannot hide a denial.
+func wholeSentences(before, span, after string) bool {
+	const marks = "“”‘’«»\"'_*~\x60"
+	before = strings.TrimRightFunc(before, func(r rune) bool {
+		return unicode.IsSpace(r) && r != '\n' || strings.ContainsRune(marks+">#", r)
+	})
+	// A Markdown list marker may introduce an unpunctuated item.
+	if strings.HasSuffix(before, "-") || strings.HasSuffix(before, "+") {
+		before = strings.TrimRight(before[:len(before)-1], " \t")
+		if before != "" && !strings.HasSuffix(before, "\n") {
+			return false
+		}
+	}
+	left, _ := utf8.DecodeLastRuneInString(before)
+	if before != "" && !strings.ContainsRune(".!?\n", left) {
+		return false
+	}
+	last, _ := utf8.DecodeLastRuneInString(strings.TrimRight(span, marks))
+	after = strings.TrimLeft(after, marks)
+	if !strings.ContainsRune(".!?", last) {
+		rest := strings.TrimLeft(after, ".!?"+marks)
+		if rest == after {
+			return after == "" || after[0] == '\n'
+		}
+		after = rest
+	}
+	r, _ := utf8.DecodeRuneInString(after)
+	return after == "" || unicode.IsSpace(r)
+}
+
 func quoteSpan(article, quote string) string {
 	if utf8.RuneCountInString(quote) > 400 {
 		return ""
@@ -360,7 +401,11 @@ func quoteSpan(article, quote string) string {
 		fields[i] = regexp.QuoteMeta(fields[i])
 	}
 	pattern := regexp.MustCompile(`(?i)` + strings.Join(fields, `[\s\p{Z}\x85\v]+`))
-	for _, span := range pattern.FindAllString(article, -1) {
+	for _, loc := range pattern.FindAllStringIndex(article, -1) {
+		span := article[loc[0]:loc[1]]
+		if !wholeSentences(article[:loc[0]], span, article[loc[1]:]) {
+			continue
+		}
 		if utf8.RuneCountInString(span) <= 400 && len(sentenceBreak.FindAllString(folded(span), 2)) < 2 {
 			return span
 		}

@@ -206,6 +206,12 @@ func assign(groups []*occurrence, a observation) []*occurrence {
 			continue
 		}
 		related = true
+		// An earlier generic start cannot establish a second period
+		// unless it also ends before the named occurrence.
+		if a.ValidFrom != nil && g.ValidFrom != nil && a.ValidFrom.Before(*g.ValidFrom) &&
+			(a.until == nil || a.until.After(*g.ValidFrom)) {
+			return groups
+		}
 		if !g.contains(a) {
 			continue
 		}
