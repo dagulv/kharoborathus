@@ -149,9 +149,10 @@ type CaseNode struct {
 	Kind string `json:"kind,omitempty"`
 }
 type CaseFamily struct {
-	From  CaseNode    `json:"from"`
-	To    CaseNode    `json:"to"`
-	Facts []Assertion `json:"facts"`
+	From      CaseNode    `json:"from"`
+	To        CaseNode    `json:"to"`
+	Facts     []Assertion `json:"facts"`
+	Documents map[string]CaseDocument
 }
 type CaseTask struct {
 	Key    string `json:"key,omitempty"`
