@@ -112,7 +112,7 @@ func isInvalidText(err error) bool {
 
 // An event is public when its entity and action tag are.
 const publicEvent = `
-	EXISTS (SELECT 1 FROM entities e WHERE e.key = ev.entity AND e.enabled AND e.status = 'active')
+	EXISTS (SELECT 1 FROM entities e WHERE e.key = ev.entity AND e.enabled AND e.kind <> 'person' AND e.status = 'active')
 	AND EXISTS (SELECT 1 FROM tags t WHERE t.key = ev.action AND t.enabled AND t.status = 'active')`
 
 // Only enabled, active tag keys are public. Proposed keys stay on the row for promotion to count.
@@ -129,7 +129,7 @@ var postsQuery = `
 		SELECT COALESCE(array_agg(pe.entity ORDER BY pe.entity), '{}') AS keys
 		FROM post_entities pe
 		JOIN entities e ON e.key = pe.entity
-		WHERE pe.post_id = p.id AND e.enabled AND e.status = 'active' AND ` + relevantLink + `
+		WHERE pe.post_id = p.id AND e.enabled AND e.kind <> 'person' AND e.status = 'active' AND ` + relevantLink + `
 	) ev
 	CROSS JOIN LATERAL (
 		SELECT COALESCE(array_agg(x.id ORDER BY x.started_at, x.id), '{}') AS ids
@@ -173,7 +173,7 @@ func categoryTags(arg int) string {
 func entityFilter(arg, minRelevanceArg int) string {
 	return fmt.Sprintf(`EXISTS (
 		SELECT 1 FROM post_entities pe JOIN entities e ON e.key = pe.entity
-		WHERE pe.post_id = p.id AND e.key = $%d AND e.enabled AND e.status = 'active'
+		WHERE pe.post_id = p.id AND e.key = $%d AND e.enabled AND e.kind <> 'person' AND e.status = 'active'
 		AND (pe.relevance IS NULL OR pe.relevance >= $%d)
 	)`, arg, minRelevanceArg)
 }

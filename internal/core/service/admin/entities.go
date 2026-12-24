@@ -109,7 +109,7 @@ func patchEntity(s *postgres.EntityStore, l *slog.Logger) http.HandlerFunc {
 		}
 
 		_, err := s.PatchEntity(r.Context(), key, in)
-		if errors.Is(err, domain.ErrUnknownKind) || errors.Is(err, domain.ErrEntityName) {
+		if errors.Is(err, domain.ErrUnknownKind) || errors.Is(err, domain.ErrEntityName) || errors.Is(err, domain.ErrEntityBoundary) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -187,6 +187,10 @@ func mergeEntities(s *postgres.EntityStore, l *slog.Logger) http.HandlerFunc {
 		}
 
 		err := s.MergeEntities(r.Context(), in.From, in.To)
+		if errors.Is(err, domain.ErrEntityBoundary) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, domain.ErrMergeEntitySelf) {
 			http.Error(w, domain.ErrMergeEntitySelf.Error(), http.StatusBadRequest)
 			return

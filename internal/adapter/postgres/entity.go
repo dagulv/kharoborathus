@@ -48,7 +48,7 @@ func NewEntityStore(db *database.Database) EntityStore {
 func (s *EntityStore) PromptKeys(ctx context.Context) ([]string, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT e.key FROM entities e
-		WHERE e.enabled
+		WHERE e.enabled AND e.kind <> 'person'
 		ORDER BY e.focus DESC, e.status <> 'active',
 			(SELECT count(*) FROM post_entities pe WHERE pe.entity = e.key AND `+relevantLink+` AND pe.created_at > now() - interval '30 days') DESC,
 			e.key
@@ -384,7 +384,7 @@ var publicEntityQuery = `
 			WHERE et.entity = e.key AND t.enabled AND t.status = 'active'
 		), '{}'),` + entityStrengthColumn + `
 	FROM entities e
-	WHERE e.enabled AND e.status = 'active'`
+	WHERE e.enabled AND e.kind <> 'person' AND e.status = 'active'`
 
 func scanPublicEntity(row pgx.CollectableRow) (e domain.PublicEntity, err error) {
 	err = row.Scan(&e.ID, &e.Key, &e.Name, &e.Kind, &e.Terms, &e.Tags, &e.Strength)
@@ -570,12 +570,21 @@ func (s *EntityStore) PatchEntity(ctx context.Context, key string, p domain.Enti
 	}
 
 	var focused bool
-	if err := tx.QueryRow(ctx, `SELECT focus FROM entities WHERE key = $1`, key).Scan(&focused); err != nil {
+	var kind string
+	if err := tx.QueryRow(ctx, `SELECT focus,kind FROM entities WHERE key = $1`, key).Scan(&focused, &kind); err != nil {
 		return "", fmt.Errorf("err get entity %s: %w", key, err)
 	}
 
 	var entityID string
 
+	if (kind == "person" && p.Focus != nil && *p.Focus) || (p.Kind != nil && (*p.Kind == "person") != (kind == "person")) {
+		return "", domain.ErrEntityBoundary
+	}
+	if p.Kind != nil && *p.Kind != kind {
+		if err := validateGraphKind(ctx, tx, key, *p.Kind); err != nil {
+			return "", err
+		}
+	}
 	var changed bool
 
 	if err := tx.QueryRow(ctx, `
@@ -623,7 +632,7 @@ func queueFocusDepth(ctx context.Context, tx pgx.Tx, key string) (string, error)
 		FROM post_entities pe
 		JOIN posts p ON p.id = pe.post_id
 		JOIN entities e ON e.key = pe.entity
-		WHERE pe.entity = $1 AND e.enabled AND `+relevantLink+`
+		WHERE pe.entity = $1 AND e.enabled AND e.kind <> 'person' AND `+relevantLink+`
 		ORDER BY pe.created_at DESC, pe.post_id
 		LIMIT 1
 		`, key).Scan(&postID, &text)
@@ -716,16 +725,22 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 	}
 
 	ids := map[string]string{}
+	kinds := map[string]string{}
 
 	for _, key := range []string{to, from} {
 		var id string
-		if err := tx.QueryRow(ctx, `SELECT id::text FROM entities WHERE key = $1`, key).Scan(&id); err != nil {
+		var kind string
+		if err := tx.QueryRow(ctx, `SELECT id::text,kind FROM entities WHERE key = $1`, key).Scan(&id, &kind); err != nil {
 			return fmt.Errorf("err find entity %s: %w", key, err)
 		}
 
 		ids[key] = id
+		kinds[key] = kind
 	}
 
+	if (kinds[from] == "person") != (kinds[to] == "person") {
+		return domain.ErrEntityBoundary
+	}
 	// Before the moves, so the snapshot still holds its aliases.
 	if err := recordRemoved(ctx, tx, domain.ChangeEntity, ids[from], map[string]any{"mergedInto": ids[to]}); err != nil {
 		return err
@@ -860,5 +875,32 @@ func (s *EntityStore) MergeEntities(ctx context.Context, from, to string) error 
 		return fmt.Errorf("err commit merge: %w", err)
 	}
 
+	return nil
+}
+
+func validateGraphKind(ctx context.Context, tx pgx.Tx, key, kind string) error {
+	rows, err := tx.Query(ctx, `SELECT g.type,CASE WHEN f.key=$1 THEN $2 ELSE f.kind END,CASE WHEN t.key=$1 THEN $2 ELSE t.kind END FROM edges g JOIN entities f ON f.key=g.from_entity JOIN entities t ON t.key=g.to_entity WHERE g.from_entity=$1 OR g.to_entity=$1`, key, kind)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var typ, f, t string
+		if err := rows.Scan(&typ, &f, &t); err != nil {
+			return err
+		}
+		if !domain.EdgeTypes[typ].Allows(f, t) {
+			return domain.ErrEntityBoundary
+		}
+	}
+	if rows.Err() != nil {
+		return rows.Err()
+	}
+	if err := validateIdentifierKind(ctx, tx, key, kind); err != nil {
+		if errors.Is(err, ErrIdentifierConflict) {
+			return domain.ErrEntityBoundary
+		}
+		return err
+	}
 	return nil
 }

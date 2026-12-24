@@ -57,15 +57,15 @@ var reconcileCreated = []reconcileStep{
 	{"created tag", `INSERT INTO changes (kind, op, ref) SELECT 'tag', 'created', t.key FROM tags t
 		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'tag' AND c.ref = t.key) ORDER BY t.created_at`},
 	{"created entity", `INSERT INTO changes (kind, op, ref) SELECT 'entity', 'created', e.id::text FROM entities e
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'entity' AND c.ref = e.id::text) ORDER BY e.created_at`},
+		WHERE e.kind <> 'person' AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'entity' AND c.ref = e.id::text) ORDER BY e.created_at`},
 	{"created post", `INSERT INTO changes (kind, op, ref) SELECT 'post', 'created', p.id::text FROM posts p
 		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post' AND c.ref = p.id::text) ORDER BY p.created_at`},
 	{"created post_entity", `INSERT INTO changes (kind, op, ref) SELECT 'post_entity', 'created', pe.post_id || ':' || e.id FROM post_entities pe JOIN entities e ON e.key = pe.entity
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post_entity' AND c.ref = pe.post_id || ':' || e.id) ORDER BY pe.created_at`},
+		WHERE e.kind <> 'person' AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'post_entity' AND c.ref = pe.post_id || ':' || e.id) ORDER BY pe.created_at`},
 	{"created event", `INSERT INTO changes (kind, op, ref) SELECT 'event', 'created', ev.id::text FROM events ev
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'event' AND c.ref = ev.id::text) ORDER BY ev.created_at`},
+		WHERE event_change(ev.id) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'event' AND c.ref = ev.id::text) ORDER BY ev.created_at`},
 	{"created event_post", `INSERT INTO changes (kind, op, ref) SELECT 'event_post', 'created', ep.event_id || ':' || ep.post_id FROM event_posts ep
-		WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'event_post' AND c.ref = ep.event_id || ':' || ep.post_id) ORDER BY ep.created_at`},
+		WHERE event_post_change(ep.event_id,ep.post_id) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'event_post' AND c.ref = ep.event_id || ':' || ep.post_id) ORDER BY ep.created_at`},
 	{"created duplicate", `INSERT INTO changes (kind, op, ref) SELECT 'duplicate', 'created', r.id::text FROM raw_posts r
 		WHERE r.duplicate_of IS NOT NULL AND duplicate_change(r.id) IS NOT NULL
 		AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.kind = 'duplicate' AND c.ref = r.id::text) ORDER BY r.created_at`},
@@ -77,13 +77,13 @@ var reconcileUpdated = []reconcileStep{
 		WHERE l.data IS DISTINCT FROM source_change(s.id) ORDER BY s.created_at`},
 	{"updated entity", `INSERT INTO changes (kind, op, ref) SELECT 'entity', 'updated', e.id::text FROM entities e
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'entity' AND ref = e.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
-		WHERE l.data IS DISTINCT FROM entity_change(e.id) ORDER BY e.created_at`},
+		WHERE e.kind <> 'person' AND l.data IS DISTINCT FROM entity_change(e.id) ORDER BY e.created_at`},
 	{"updated tag", `INSERT INTO changes (kind, op, ref) SELECT 'tag', 'updated', t.key FROM tags t
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'tag' AND ref = t.key AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
 		WHERE l.data IS DISTINCT FROM tag_change(t.key) ORDER BY t.created_at`},
 	{"updated event", `INSERT INTO changes (kind, op, ref) SELECT 'event', 'updated', ev.id::text FROM events ev
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'event' AND ref = ev.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
-		WHERE l.data IS DISTINCT FROM event_change(ev.id) ORDER BY ev.created_at`},
+		WHERE event_change(ev.id) IS NOT NULL AND l.data IS DISTINCT FROM event_change(ev.id) ORDER BY ev.created_at`},
 	{"updated duplicate", `INSERT INTO changes (kind, op, ref) SELECT 'duplicate', 'updated', r.id::text FROM raw_posts r
 		JOIN LATERAL (SELECT data FROM changes WHERE kind = 'duplicate' AND ref = r.id::text AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1) l ON true
 		WHERE r.duplicate_of IS NOT NULL AND duplicate_change(r.id) IS NOT NULL AND l.data IS DISTINCT FROM duplicate_change(r.id) ORDER BY r.created_at`},
@@ -142,6 +142,11 @@ func (s *ChangeStore) Reconcile(ctx context.Context) (int, error) {
 		total += int(tag.RowsAffected())
 	}
 
+	n, err := syncGraphChanges(ctx, tx, nil, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	total += n
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("err commit reconcile: %w", err)
 	}
@@ -190,4 +195,38 @@ func recordRemoved(ctx context.Context, tx pgx.Tx, kind, ref string, extra map[s
 	}
 
 	return nil
+}
+
+// Compare affected references with the last public snapshot. The feed retains
+// the preimage even if editorial review has already hidden the supporting post.
+// Only startup reconciliation passes nil lists, to include every reference.
+func syncGraphChanges(ctx context.Context, tx pgx.Tx, edges, assertions []string, merged map[string]string) (int, error) {
+	tag, err := tx.Exec(ctx, `
+ WITH refs(kind,ref) AS (
+   SELECT 'edge',unnest($1::text[]) UNION ALL SELECT 'edge_assertion',unnest($2::text[])
+   UNION ALL SELECT 'edge',id::text FROM edges WHERE $1 IS NULL
+   UNION ALL SELECT 'edge_assertion',id::text FROM edge_assertions WHERE $2 IS NULL AND superseded_at IS NULL
+   UNION ALL SELECT kind,ref FROM changes WHERE $1 IS NULL AND kind IN ('edge','edge_assertion') AND pos IS NOT NULL
+ ), snapshots AS MATERIALIZED (
+   SELECT r.kind,r.ref,l.data AS prior,change_data(r.kind,r.ref) AS current_data
+   FROM (SELECT DISTINCT kind,ref FROM refs) r
+   LEFT JOIN LATERAL (
+     SELECT CASE WHEN op<>'removed' THEN data END AS data FROM changes c
+     WHERE c.kind=r.kind AND c.ref=r.ref AND pos IS NOT NULL ORDER BY pos DESC LIMIT 1
+   ) l ON true
+ )
+ INSERT INTO changes(kind,ref,op,data)
+ SELECT kind,ref,
+   CASE WHEN current_data IS NULL THEN 'removed' WHEN prior IS NULL THEN 'created' ELSE 'updated' END,
+   COALESCE(current_data, CASE WHEN kind='edge' THEN
+      jsonb_strip_nulls(jsonb_build_object('id',ref,'mergedInto',$3::jsonb->>ref))
+     ELSE jsonb_build_object('assertionId',ref) END)
+ FROM snapshots WHERE current_data IS DISTINCT FROM prior
+ ORDER BY CASE WHEN current_data IS NULL THEN CASE kind WHEN 'edge_assertion' THEN 1 ELSE 2 END
+               ELSE CASE kind WHEN 'edge' THEN 3 ELSE 4 END END,ref
+ `, edges, assertions, merged)
+	if err != nil {
+		return 0, fmt.Errorf("err sync graph changes: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
 }

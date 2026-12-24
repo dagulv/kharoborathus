@@ -3,6 +3,7 @@ package discovery
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -30,6 +31,10 @@ type Found struct {
 
 // Untrusted and old posts only join events a trusted, recent post already found.
 func Discover(ctx context.Context, tx pgx.Tx, post domain.Post, mentions []Mention, linked []domain.LinkedEntity) (f Found, err error) {
+	linked, err = discoveryLinks(ctx, tx, linked)
+	if err != nil {
+		return Found{}, err
+	}
 	trusted, baseURL, err := postSource(ctx, tx, post)
 	if err != nil {
 		return Found{}, err
@@ -173,4 +178,24 @@ func matchEntity(entity string, linked []domain.LinkedEntity) (domain.LinkedEnti
 	}
 
 	return domain.LinkedEntity{}, false
+}
+
+// A queued job may outlive an alias or merge. Check the stored identity again.
+func discoveryLinks(ctx context.Context, tx pgx.Tx, linked []domain.LinkedEntity) ([]domain.LinkedEntity, error) {
+	if len(linked) == 0 {
+		return linked, nil
+	}
+	keys := make([]string, len(linked))
+	for i, e := range linked {
+		keys[i] = e.Key
+	}
+	rows, err := tx.Query(ctx, `SELECT k FROM unnest($1::text[]) k LEFT JOIN entity_aliases a ON a.alias=k JOIN entities e ON e.key=coalesce(a.key,k) WHERE e.kind='person'`, keys)
+	if err != nil {
+		return nil, fmt.Errorf("err check discovery links: %w", err)
+	}
+	private, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(slices.Clone(linked), func(e domain.LinkedEntity) bool { return slices.Contains(private, e.Key) }), nil
 }

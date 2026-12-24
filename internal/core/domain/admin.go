@@ -157,6 +157,7 @@ type LogPage struct {
 }
 
 var (
+	ErrEntityBoundary  = errors.New("Incompatible entity identity, privacy or focus")
 	ErrMergeEntitySelf = errors.New("Cannot merge an entity into itself")
 	ErrUnknownKind     = errors.New("Unknown kind")
 	ErrUnknownTag      = errors.New("Unknown tag")

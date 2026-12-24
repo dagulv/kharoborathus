@@ -35,9 +35,9 @@ func (s *Store) GetQuery(ctx context.Context, id string) (i SearchItem, err erro
 
 	if err = s.db.QueryRow(ctx, `
 		SELECT q.id, q.normalized_entity, q.action, q.query, q.searched_at, p.lang, p.id, d.base_url,
-			q.result->'results', NOT COALESCE(e.enabled, true) OR (q.searched_at IS NOT NULL AND (q.result IS NULL OR q.result ? 'kept'))
+			q.result->'results', NOT COALESCE(e.enabled AND e.kind <> 'person', true) OR (q.searched_at IS NOT NULL AND (q.result IS NULL OR q.result ? 'kept'))
 		FROM discovery_search_queries q
-		LEFT JOIN entities e ON e.key = q.normalized_entity
+		LEFT JOIN entities e ON e.key = COALESCE((SELECT key FROM entity_aliases WHERE alias=q.normalized_entity), q.normalized_entity)
 		CROSS JOIN LATERAL (
 			SELECT p.id, p.lang, p.domain_id
 			FROM discovery_search_query_posts qp
@@ -68,11 +68,11 @@ func (s *Store) GetQuery(ctx context.Context, id string) (i SearchItem, err erro
 func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int) ([]string, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT q.id FROM discovery_search_queries q
-		LEFT JOIN entities e ON e.key = q.normalized_entity
+		LEFT JOIN entities e ON e.key = COALESCE((SELECT key FROM entity_aliases WHERE alias=q.normalized_entity), q.normalized_entity)
 		WHERE (q.searched_at IS NULL OR (q.result IS NOT NULL AND NOT q.result ? 'kept'))
 			AND q.next_attempt_at <= now() AND q.created_at > now() - make_interval(days => $1)
 			AND EXISTS (SELECT 1 FROM discovery_search_query_posts qp WHERE qp.query_id = q.id)
-			AND COALESCE(e.enabled, true)
+			AND COALESCE(e.enabled AND e.kind <> 'person', true)
 		ORDER BY q.searched_at IS NULL,
 			q.action = 'depth',
 			COALESCE(e.focus, false) DESC,
@@ -305,6 +305,10 @@ func insertQuery(ctx context.Context, tx pgx.Tx, entity, action, query string) (
 
 // Depth text repeats weekly, so no conflict clause.
 func QueueDepth(ctx context.Context, tx pgx.Tx, entity, postID, query string) (id string, created bool, err error) {
+	var private bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM entities WHERE kind='person' AND key=COALESCE((SELECT key FROM entity_aliases WHERE alias=$1),$1))`, entity).Scan(&private); err != nil || private {
+		return "", false, err
+	}
 	if err := LockEvent(ctx, tx, entity, DepthAction); err != nil {
 		return "", false, err
 	}

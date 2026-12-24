@@ -12,7 +12,11 @@ import (
 // QueuePost persists the model output with publication. Discovery needs no
 // further AI call, even if the process exits immediately after commit.
 func QueuePost(ctx context.Context, tx pgx.Tx, postID, rawID string, events []Mention, linked []domain.LinkedEntity) error {
-	_, err := tx.Exec(ctx, `
+	linked, err := discoveryLinks(ctx, tx, linked)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
 		INSERT INTO post_discovery (post_id, raw_post_id, events, linked)
 		VALUES ($1, $2, COALESCE($3::jsonb, '[]'), COALESCE($4::jsonb, '[]'))
 		ON CONFLICT (post_id) DO UPDATE

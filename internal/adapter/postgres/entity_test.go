@@ -1494,7 +1494,7 @@ func TestPatchEntity(t *testing.T) {
 		patch domain.EntityPatch
 		want  error
 	}{
-		"kind":       {domain.EntityPatch{Focus: &yes, Kind: str("person")}, domain.ErrUnknownKind},
+		"kind":       {domain.EntityPatch{Focus: &yes, Kind: str("place")}, domain.ErrUnknownKind},
 		"empty name": {domain.EntityPatch{Focus: &yes, Name: str("  ")}, domain.ErrEntityName},
 		"long name":  {domain.EntityPatch{Focus: &yes, Name: str(strings.Repeat("å", 201))}, domain.ErrEntityName},
 	}
@@ -1812,7 +1812,7 @@ func TestPatchEntityRecords(t *testing.T) {
 		f := entityDB(t)
 		f.seedVolvo()
 
-		if _, err := f.s.PatchEntity(context.Background(), "volvo_cars", domain.EntityPatch{Name: str("Volvo Car Group"), Kind: str("person")}); !errors.Is(err, domain.ErrUnknownKind) {
+		if _, err := f.s.PatchEntity(context.Background(), "volvo_cars", domain.EntityPatch{Name: str("Volvo Car Group"), Kind: str("place")}); !errors.Is(err, domain.ErrUnknownKind) {
 			t.Fatalf("err = %v, want unknown kind", err)
 		}
 

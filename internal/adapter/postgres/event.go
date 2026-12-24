@@ -39,7 +39,7 @@ func (s *EventStore) Join(ctx context.Context, tx pgx.Tx, post domain.Post, trus
 		}
 
 		var enabled bool
-		if err := tx.QueryRow(ctx, `SELECT enabled FROM entities WHERE key = $1`, m.Entity).Scan(&enabled); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM entities WHERE key = $1 AND enabled AND kind <> 'person')`, m.Entity).Scan(&enabled); err != nil {
 			return nil, fmt.Errorf("err get entity %s: %w", m.Entity, err)
 		}
 
@@ -171,7 +171,7 @@ func backfillPairs(ctx context.Context, conn *pgx.Conn) ([]backfillPair, error) 
 			JOIN discovery_search_queries q ON q.id = qp.query_id
 			JOIN posts p ON p.id = qp.post_id
 			JOIN sources s ON s.id = p.source_id
-			JOIN entities e ON e.key = q.normalized_entity AND e.enabled
+			JOIN entities e ON e.key = q.normalized_entity AND e.enabled AND e.kind <> 'person'
 			JOIN post_entities pe ON pe.post_id = p.id AND pe.entity = q.normalized_entity
 			JOIN tags tg ON tg.key = COALESCE((SELECT a.key FROM tag_aliases a WHERE a.alias = q.action), q.action)
 			WHERE q.action <> $1 AND `+relevantLink+`
