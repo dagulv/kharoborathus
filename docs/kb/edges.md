@@ -2,7 +2,7 @@
 
 **Status:** implemented, extraction disabled by default
 
-**Related:** [Entities](entities.md), [Enrich](enrich.md), [Change feed](change-feed.md), [evaluation](../superpowers/plans/2026-12-24-graph-edges-evaluation.md)
+**Related:** [Entities](entities.md), [Enrich](enrich.md), [Change feed](change-feed.md), [evaluation](../superpowers/plans/2026-12-24-graph-edges-evaluation.md), [Equity-case research](case-research.md)
 
 ## Summary
 

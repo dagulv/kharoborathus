@@ -1,7 +1,7 @@
 # Search discovery
 
 **Status:** done
-**Related:** [discovered-ingest](discovered-ingest.md), [link-extraction](link-extraction.md), [trust-model](trust-model.md), [entities](entities.md)
+**Related:** [discovered-ingest](discovered-ingest.md), [link-extraction](link-extraction.md), [trust-model](trust-model.md), [entities](entities.md), [Equity-case research](case-research.md)
 
 ## Summary
 
