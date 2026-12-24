@@ -107,7 +107,7 @@ func (s *Store) PendingResults(ctx context.Context, windowDays int) (n int, err 
 // Rejected queries have no result and were not billed.
 func (s *Store) SearchesLastDay(ctx context.Context) (n int, err error) {
 	if err = s.db.QueryRow(ctx, `
-		SELECT count(*) FROM discovery_search_queries
+		SELECT count(*) + (SELECT count(*) FROM case_attempts WHERE kind='brave' AND reserved_at>now()-interval '1 day') FROM discovery_search_queries
 		WHERE searched_at > now() - interval '1 day' AND result IS NOT NULL
 		`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("err count searches: %w", err)
