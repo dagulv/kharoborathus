@@ -1,0 +1,217 @@
+[
+  {
+    "lang": "sv",
+    "title": "Nordvik",
+    "content": "Nordvik äger 40 procent av Sydvik sedan 2024. Nordvik förnekar att bolaget köper Sydvik.",
+    "published": "2025-02-01T00:00:00Z",
+    "gold": [
+      {
+        "to": "sydvik",
+        "type": "owns",
+        "quote": "Nordvik äger 40 procent av Sydvik sedan 2024.",
+        "props": {
+          "percent": 40
+        },
+        "from_date": "2024",
+        "from": "nordvik",
+        "statement": "assert"
+      },
+      {
+        "to": "sydvik",
+        "type": "acquires",
+        "quote": "Nordvik förnekar att bolaget köper Sydvik.",
+        "statement": "deny",
+        "from": "nordvik"
+      }
+    ],
+    "replay": {
+      "entities": [
+        {
+          "key": "nordvik",
+          "name": "Nordvik",
+          "term": "Nordvik",
+          "kind": "company",
+          "relevance": 95
+        },
+        {
+          "key": "sydvik",
+          "name": "Sydvik",
+          "term": "Sydvik",
+          "kind": "company",
+          "relevance": 95
+        }
+      ],
+      "relations": [
+        {
+          "to": "sydvik",
+          "type": "owns",
+          "quote": "Nordvik äger 40 procent av Sydvik sedan 2024.",
+          "props": {
+            "percent": 40
+          },
+          "from_date": "2024",
+          "from": "nordvik",
+          "statement": "assert"
+        },
+        {
+          "to": "sydvik",
+          "type": "acquires",
+          "quote": "Nordvik förnekar att bolaget köper Sydvik.",
+          "statement": "deny",
+          "from": "nordvik"
+        },
+        {
+          "to": "sydvik",
+          "type": "owns",
+          "quote": "Fel citat.",
+          "props": {
+            "percent": 40
+          },
+          "from_date": "2024",
+          "from": "nordvik",
+          "statement": "assert"
+        }
+      ]
+    }
+  },
+  {
+    "lang": "en",
+    "title": "Nordvik",
+    "content": "Jane Smith left the board of Nordvik. Joe Green joined the board of Nordvik. Linda Black joined the board of Nordvik. Mia West joined the board of Nordvik.",
+    "published": "2025-02-01T00:00:00Z",
+    "gold": [
+      {
+        "to": "nordvik",
+        "type": "board_member_of",
+        "quote": "Jane Smith left the board of Nordvik.",
+        "from": "jane_smith",
+        "statement": "end"
+      },
+      {
+        "to": "nordvik",
+        "type": "board_member_of",
+        "quote": "Joe Green joined the board of Nordvik.",
+        "from": "joe_green",
+        "statement": "assert"
+      },
+      {
+        "to": "nordvik",
+        "type": "board_member_of",
+        "quote": "Linda Black joined the board of Nordvik.",
+        "from": "linda_black",
+        "statement": "assert"
+      },
+      {
+        "to": "nordvik",
+        "type": "board_member_of",
+        "quote": "Mia West joined the board of Nordvik.",
+        "from": "mia_west",
+        "statement": "assert"
+      }
+    ],
+    "replay": {
+      "entities": [
+        {
+          "key": "nordvik",
+          "name": "Nordvik",
+          "term": "Nordvik",
+          "kind": "company",
+          "relevance": 95
+        },
+        {
+          "key": "jane_smith",
+          "name": "Jane Smith",
+          "term": "Jane Smith",
+          "kind": "person",
+          "relevance": 95
+        },
+        {
+          "key": "joe_green",
+          "name": "Joe Green",
+          "term": "Joe Green",
+          "kind": "person",
+          "relevance": 95
+        },
+        {
+          "key": "linda_black",
+          "name": "Linda Black",
+          "term": "Linda Black",
+          "kind": "person",
+          "relevance": 95
+        },
+        {
+          "key": "mia_west",
+          "name": "Mia West",
+          "term": "Mia West",
+          "kind": "person",
+          "relevance": 95
+        }
+      ],
+      "relations": [
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Jane Smith left the board of Nordvik.",
+          "from": "jane_smith",
+          "statement": "end"
+        },
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Joe Green joined the board of Nordvik.",
+          "from": "joe_green",
+          "statement": "assert"
+        },
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Linda Black joined the board of Nordvik.",
+          "from": "linda_black",
+          "statement": "assert"
+        },
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Mia West joined the board of Nordvik.",
+          "from": "mia_west",
+          "statement": "assert"
+        },
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Absent quote.",
+          "from": "jane_smith",
+          "statement": "assert"
+        },
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Absent quote.",
+          "from": "jane_smith",
+          "statement": "assert"
+        },
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Absent quote.",
+          "from": "jane_smith",
+          "statement": "assert"
+        },
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Absent quote.",
+          "from": "jane_smith",
+          "statement": "assert"
+        },
+        {
+          "to": "nordvik",
+          "type": "board_member_of",
+          "quote": "Jane Smith left the board of Nordvik.",
+          "from": "jane_smith",
+          "statement": "end"
+        }
+      ]
+    }
+  }
+]
