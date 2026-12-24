@@ -675,3 +675,16 @@ func TestQueueDepthSameTextAsEvent(t *testing.T) {
 		t.Errorf("rows %d", n)
 	}
 }
+
+func TestDiscoverSkipsPrivateAliasInStaleJob(t *testing.T) {
+	db := discoverDB(t)
+	post := seedPost(t, db, seed{Trusted: true, Content: volvoArticle})
+	exec(t, db, "INSERT INTO entities(key,name,kind) VALUES ('private_name','Private','person')")
+	exec(t, db, "INSERT INTO entity_aliases(alias,key) VALUES ('volvo_cars','private_name')")
+	stale := linkedEntity("ordinary", domain.StatusActive, "volvo cars")
+	stale.Aliases = []string{"volvo_cars"}
+	found := discoverAll(t, db, post, []domain.LinkedEntity{stale}, volvoTakeover)
+	if len(found.Mentions)+len(found.Queries) != 0 {
+		t.Fatal(found)
+	}
+}

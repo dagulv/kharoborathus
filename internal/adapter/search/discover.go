@@ -185,9 +185,14 @@ func discoveryLinks(ctx context.Context, tx pgx.Tx, linked []domain.LinkedEntity
 	if len(linked) == 0 {
 		return linked, nil
 	}
-	keys := make([]string, len(linked))
-	for i, e := range linked {
-		keys[i] = e.Key
+	var keys []string
+	for _, e := range linked {
+		keys = append(keys, e.Key)
+		keys = append(keys, e.Aliases...)
+		for _, name := range e.Names {
+			keys = append(keys, TagKey(name))
+		}
+
 	}
 	rows, err := tx.Query(ctx, `SELECT k FROM unnest($1::text[]) k LEFT JOIN entity_aliases a ON a.alias=k JOIN entities e ON e.key=coalesce(a.key,k) WHERE e.kind='person'`, keys)
 	if err != nil {
@@ -197,5 +202,13 @@ func discoveryLinks(ctx context.Context, tx pgx.Tx, linked []domain.LinkedEntity
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(slices.Clone(linked), func(e domain.LinkedEntity) bool { return slices.Contains(private, e.Key) }), nil
+	if len(private) == 0 {
+		return linked, nil
+	}
+	out := slices.DeleteFunc(slices.Clone(linked), func(e domain.LinkedEntity) bool { return slices.Contains(private, e.Key) })
+	for i, e := range out {
+		out[i].Aliases = slices.DeleteFunc(slices.Clone(e.Aliases), func(alias string) bool { return slices.Contains(private, alias) })
+		out[i].Names = slices.DeleteFunc(slices.Clone(e.Names), func(name string) bool { return slices.Contains(private, TagKey(name)) })
+	}
+	return out, nil
 }

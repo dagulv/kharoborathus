@@ -25,11 +25,12 @@ const (
 )
 
 type ExtractedEntity struct {
-	Key  string   `json:"key"`
-	Name string   `json:"name"`
-	Term string   `json:"term"`
-	Kind string   `json:"kind"`
-	Tags []string `json:"tags"`
+	Verified []IdentifierKey `json:"-"`
+	Key      string          `json:"key"`
+	Name     string          `json:"name"`
+	Term     string          `json:"term"`
+	Kind     string          `json:"kind"`
+	Tags     []string        `json:"tags"`
 	// No omitempty, so the tool schema requires them.
 	Relevance *int     `json:"relevance"`
 	Sentiment *float64 `json:"sentiment"`
@@ -68,88 +69,17 @@ func (s *EntityStore) PromptKeys(ctx context.Context) ([]string, error) {
 
 type entityCandidate struct {
 	ExtractedEntity
-	target string
+	target   string
+	anchored bool
 }
 
 // Returns the linked entities in extraction order, with their status after promotion.
 func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.Post, trusted bool, article string, extracted []ExtractedEntity) ([]domain.LinkedEntity, error) {
-	// Collapsed like the term, so a double or non-breaking space in the article still matches.
-	text := strings.ToLower(strings.Join(strings.Fields(article), " "))
-	candidates := make([]entityCandidate, 0, maxEntities)
-	// Every grounded term per target, so a losing candidate's term is still saved.
-	targetTerms := make(map[string][]string, maxEntities)
+	linked, _, err := s.LinkGraph(ctx, tx, post, trusted, article, extracted, nil)
+	return linked, err
+}
 
-	for _, e := range extracted[:min(len(extracted), maxEntities)] {
-		e.Key = discovery.TagKey(e.Key)
-		e.Term = strings.Join(strings.Fields(e.Term), " ")
-		e.Kind = strings.ToLower(strings.TrimSpace(e.Kind))
-
-		if strings.Trim(e.Key, "_") == "" || !slices.Contains(domain.EntityKinds, e.Kind) || !grounded(text, strings.ToLower(e.Term)) {
-			continue
-		}
-
-		e.Name = strings.Join(strings.Fields(e.Name), " ")
-		if e.Name == "" {
-			e.Name = e.Term
-		}
-
-		if utf8.RuneCountInString(e.Name) > maxEntityName {
-			e.Name = string([]rune(e.Name)[:maxEntityName])
-		}
-
-		// Copied, so clamping never writes through to the caller's entity.
-		if e.Relevance != nil {
-			r := min(max(*e.Relevance, 0), 100)
-			e.Relevance = &r
-		}
-
-		if e.Sentiment != nil {
-			s := min(max(*e.Sentiment, -1), 1)
-			e.Sentiment = &s
-		}
-
-		// Reads only which key the entity is filed under. Its state is read once that key is locked.
-		var target string
-
-		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(
-				(SELECT key FROM entities WHERE key = $1),
-				(SELECT key FROM entity_aliases WHERE alias = $1),
-				(SELECT t.key FROM entity_terms t JOIN entities e ON e.key = t.key WHERE lower(t.term) = lower($2) ORDER BY e.enabled DESC, t.key LIMIT 1),
-				$1::text
-			)
-			`, e.Key, e.Term).Scan(&target); err != nil {
-			return nil, fmt.Errorf("err resolve entity %s: %w", e.Key, err)
-		}
-
-		c := entityCandidate{ExtractedEntity: e, target: target}
-		targetTerms[target] = append(targetTerms[target], e.Term)
-
-		// One candidate per target, keeping the first one's place.
-		i := slices.IndexFunc(candidates, func(w entityCandidate) bool { return w.target == target })
-		if i < 0 {
-			candidates = append(candidates, c)
-			continue
-		}
-
-		if outranks(e.Relevance, candidates[i].Relevance) {
-			candidates[i] = c
-		}
-	}
-
-	// Locked in key order, so two posts naming the same entities cannot deadlock.
-	targets := make([]string, 0, len(candidates))
-
-	for _, c := range candidates {
-		targets = append(targets, c.target)
-	}
-
-	for _, key := range slices.Compact(slices.Sorted(slices.Values(targets))) {
-		if err := lockEntity(ctx, tx, key); err != nil {
-			return nil, err
-		}
-	}
-
+func (s *EntityStore) persistLinks(ctx context.Context, tx pgx.Tx, post domain.Post, trusted bool, candidates []entityCandidate, targetTerms map[string][]string) ([]domain.LinkedEntity, error) {
 	var linked []string
 	terms := make(map[string]string, len(candidates))
 	proposed := make(map[string]bool, len(candidates))
@@ -161,7 +91,7 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 		}
 
 		if !ok {
-			continue
+			return nil, ErrGraphRetry
 		}
 
 		// The winner's term first, so its casing is the one kept.
@@ -171,6 +101,9 @@ func (s *EntityStore) LinkEntities(ctx context.Context, tx pgx.Tx, post domain.P
 			}
 		}
 
+		if c.Kind == domain.PersonKind {
+			continue
+		}
 		linked = append(linked, c.target)
 		terms[c.target] = c.Term
 		proposed[c.target] = status == domain.StatusProposed
@@ -243,7 +176,7 @@ func outranks(a, b *int) bool {
 
 // Reports whether the post was linked, and the entity's status before promotion.
 func (s *EntityStore) linkEntity(ctx context.Context, tx pgx.Tx, post domain.Post, trusted bool, c entityCandidate) (bool, string, error) {
-	if trusted && domain.Relevant(c.Relevance) {
+	if trusted && (c.anchored || domain.Relevant(c.Relevance)) {
 		// RETURNING yields a row only when this post creates it, so tags are set only then.
 		// A merge that committed while this waited for the lock left the target as an alias. It stays one.
 		var created string
@@ -337,6 +270,13 @@ func grounded(text, term string) bool {
 
 	if utf8.RuneCountInString(term) > maxWholeWordTermRune {
 		return strings.Contains(text, term)
+	}
+	return wholeTerm(text, term)
+}
+
+func wholeTerm(text, term string) bool {
+	if term == "" {
+		return false
 	}
 
 	for i := 0; i < len(text); {
@@ -436,6 +376,11 @@ func (s *EntityStore) GetPublic(ctx context.Context, key string) (domain.PublicE
 		return domain.PublicEntity{}, fmt.Errorf("err get public entity %s: %w", key, err)
 	}
 
+	e.Edges, err = NewEdgeStore(s.db).previews(ctx, e.Key, false)
+	if err != nil {
+		return domain.PublicEntity{}, err
+	}
+
 	return e, nil
 }
 
@@ -526,6 +471,17 @@ func (s *EntityStore) GetAdminEntity(ctx context.Context, key string) (domain.Ad
 	e.Queries, err = pgx.CollectRows(rows, pgx.RowToStructByPos[domain.DiscoverySearchQuery])
 	if err != nil {
 		return domain.AdminEntity{}, fmt.Errorf("err scan queries of entity %s: %w", key, err)
+	}
+
+	edges := NewEdgeStore(s.db)
+	e.Edges, err = edges.previews(ctx, e.Key, true)
+	if err != nil {
+		return domain.AdminEntity{}, err
+	}
+
+	e.History, err = edges.history(ctx, `(f.key=$1 OR t.key=$1) AND (a.edge_id IS NULL OR a.superseded_at IS NOT NULL)`, e.Key)
+	if err != nil {
+		return domain.AdminEntity{}, err
 	}
 
 	return e, nil
