@@ -215,7 +215,10 @@ func assign(groups []*occurrence, a observation) []*occurrence {
 		match = g
 	}
 	if match == nil {
-		if a.pass() == 4 || afterClose || related && a.ValidFrom == nil && a.until == nil {
+		// A change date locates a fact within a period. It cannot
+		// establish a new start outside the known periods.
+		observationOnly := a.Statement == "change" || a.ValidFrom == nil && a.until == nil
+		if a.pass() == 4 || afterClose || related && observationOnly {
 			return groups
 		}
 		match = &occurrence{Projection: Projection{Props: map[string]any{}, Support: map[string]string{}}}
@@ -226,6 +229,24 @@ func assign(groups []*occurrence, a observation) []*occurrence {
 	}
 	match.add(a)
 	return groups
+}
+
+// Do not use a disputed stage to establish an end. Keep independent
+// explicit dates and dates shared by two terminal outcomes.
+func disputedClose(a observation, all []observation) bool {
+	if a.until == nil || a.ValidTo != nil || a.Statement == "end" || !a.Trusted {
+		return false
+	}
+	identity := occurrence{qualifier: a.qualifier, detail: a.detail}
+	for _, b := range all {
+		if !b.Trusted || b.Props["stage"] == nil || !identity.compatible(b) || !utcDay(a.at).Equal(utcDay(b.at)) {
+			continue
+		}
+		if b.Statement == "deny" || b.until == nil && b.Props["stage"] != a.Props["stage"] {
+			return true
+		}
+	}
+	return false
 }
 
 func projectFamily(facts []Assertion, known, effective *time.Time) []Projection {
@@ -253,6 +274,9 @@ func projectFamily(facts []Assertion, known, effective *time.Time) []Projection 
 	}
 	var ordered []observation
 	for _, o := range observations {
+		if disputedClose(o, observations) {
+			o.until = nil
+		}
 		if eligibleEnd(o, observations) {
 			ordered = append(ordered, o)
 		}
@@ -303,9 +327,21 @@ func sameValue(a, b any) bool {
 }
 
 func (g *occurrence) resolve() {
-	slices.SortFunc(g.facts, chronological)
+	// Apply explicit replacements to the previous day's fields before
+	// comparing same-day corroboration or contradictions.
+	slices.SortFunc(g.facts, func(a, b observation) int {
+		if utcDay(a.at).Equal(utcDay(b.at)) && a.Statement != b.Statement {
+			if a.Statement == "change" {
+				return -1
+			}
+			if b.Statement == "change" {
+				return 1
+			}
+		}
+		return chronological(a, b)
+	})
 	fields := map[string]fieldState{}
-	var denial time.Time
+	var existenceDenied bool
 	for _, a := range g.facts {
 		if !a.Trusted {
 			continue
@@ -315,19 +351,18 @@ func (g *occurrence) resolve() {
 			g.ObservedAt = a.PublishedAt
 		}
 		day := utcDay(a.at)
-		if a.Statement == "deny" {
-			denial = day
-			continue
-		}
-		if a.Statement == "change" && day.After(denial) {
-			denial = time.Time{}
-		}
+		// A property correction cannot settle a denial of existence.
+		// The latter persists while that assertion remains current.
+		deniedField := false
 		for k, v := range a.Props {
 			if k == "from_precision" || k == "to_precision" {
 				continue
 			}
 			old, exists := fields[k]
 			switch {
+			case a.Statement == "deny":
+				deniedField = true
+				fields[k] = fieldState{day: day, disputed: true}
 			case !exists, day.After(old.day) && (a.Statement == "change" || k == "stage" && !old.disputed && stageProgression(old.value, v)):
 				fields[k] = fieldState{value: v, id: a.ID, day: day}
 			default:
@@ -336,8 +371,11 @@ func (g *occurrence) resolve() {
 				fields[k] = old
 			}
 		}
+		if a.Statement == "deny" && !deniedField {
+			existenceDenied = true
+		}
 	}
-	g.Disputed = !denial.IsZero()
+	g.Disputed = existenceDenied
 	stage := fields["stage"]
 	for k, f := range fields {
 		if strings.HasPrefix(k, "expected_") && !stage.disputed && (stage.value == "completed" || stage.value == "cancelled") {

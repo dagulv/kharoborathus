@@ -236,3 +236,61 @@ func TestProjectionAmbiguousCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestChangeCannotStartAnotherPeriod(t *testing.T) {
+	period := claim("period", "owns", "2024-01-01", map[string]any{"percent": 20.0})
+	period.ValidFrom = projDay("2020-01-01")
+	period.ValidTo = projDay("2023-01-01")
+	for _, day := range []string{"2019-01-01", "2023-01-01", "2024-01-01"} {
+		change := claim("change", "owns", "2024-02-01", map[string]any{"percent": 40.0})
+		change.ValidFrom = projDay(day)
+		change.Statement = "change"
+		if p := rebuild(t, 1, period, change)[0]; len(p.Members) != 1 || p.Support["percent"] != "period" {
+			t.Fatalf("%s: %+v", day, p)
+		}
+	}
+}
+
+func TestDenialScopes(t *testing.T) {
+	offer := claim("offer", "acquires", "2025-01-01", map[string]any{"stage": "announced", "price": "$10"})
+	deny := claim("deny", "acquires", "2025-02-01", nil)
+	deny.Statement = "deny"
+	price := claim("price", "acquires", "2025-03-01", map[string]any{"price": "$11"})
+	price.Statement = "change"
+	if p := rebuild(t, 1, offer, deny, price)[0]; !p.Disputed || p.Support["price"] != "price" {
+		t.Fatalf("%+v", p)
+	}
+	deny.Props = map[string]any{"stage": "announced"}
+	if p := rebuild(t, 1, offer, deny, price)[0]; !p.Disputed || p.Support["stage"] != "" || p.Support["price"] != "price" {
+		t.Fatalf("%+v", p)
+	}
+	stage := claim("stage", "acquires", "2025-04-01", map[string]any{"stage": "agreed"})
+	stage.Statement = "change"
+	if p := rebuild(t, 1, offer, deny, price, stage)[0]; p.Disputed || p.Support["stage"] != "stage" {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestSameDayStageConflict(t *testing.T) {
+	offer := claim("offer", "acquires", "2025-01-01", map[string]any{"stage": "announced"})
+	agreed := claim("agreed", "acquires", "2025-02-01", map[string]any{"stage": "agreed"})
+	cancel := claim("cancel", "acquires", "2025-02-01", map[string]any{"stage": "cancelled"})
+	cancel.PublishedAt = cancel.PublishedAt.Add(3 * time.Hour)
+	p := rebuild(t, 1, offer, agreed, cancel)[0]
+	if !p.Disputed || len(p.Members) != 3 || p.Support["stage"] != "" || p.ValidTo != nil || p.Support["valid_to"] != "" {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestSameDayReplacementAndCorroboration(t *testing.T) {
+	jan := claim("jan", "owns", "2026-01-01", map[string]any{"percent": 40.0})
+	change := claim("change", "owns", "2026-03-01", map[string]any{"percent": 55.0})
+	change.Statement = "change"
+	report := claim("report", "owns", "2026-03-01", change.Props)
+	for _, post := range []string{"a", "z"} {
+		report.PostID = post
+		if p := rebuild(t, 1, jan, report, change)[0]; p.Disputed || p.Support["percent"] != "change" || p.Props["percent"] != 55.0 {
+			t.Fatalf("%+v", p)
+		}
+	}
+}
