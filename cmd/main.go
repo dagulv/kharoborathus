@@ -24,6 +24,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/core/port"
 	"github.com/dagulv/kharoborathus/internal/core/service/admin"
 	"github.com/dagulv/kharoborathus/internal/core/service/auth"
+	"github.com/dagulv/kharoborathus/internal/core/service/casework"
 	"github.com/dagulv/kharoborathus/internal/core/service/categories"
 	"github.com/dagulv/kharoborathus/internal/core/service/changes"
 	"github.com/dagulv/kharoborathus/internal/core/service/edges"
@@ -229,7 +230,8 @@ func app(ctx context.Context) (err error) {
 	protected := http.NewServeMux()
 	source.Routes(protected, &sourceStore, syncs, fetcher.NewProber(l.WithGroup("probe"), calls), l.WithGroup("source"))
 	traceStore := postgres.NewTraceStore(db)
-	admin.Routes(protected, sourceService.Resync, admin.Stores{Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore, Edges: &edgeStore}, l.WithGroup("admin"))
+	cases := &casework.Service{Now: time.Now, Store: postgres.CaseStore{DB: db}}
+	admin.Routes(protected, sourceService.Resync, admin.Stores{Cases: cases, Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore, Edges: &edgeStore}, l.WithGroup("admin"))
 
 	adminMux := http.NewServeMux()
 	auth.Routes(adminMux, protected, &userStore, &sessionStore, l.WithGroup("auth"))
@@ -268,6 +270,15 @@ func app(ctx context.Context) (err error) {
 		return nil
 	})
 
+	g.Go(func() error {
+		return schedule.Always.Poll(ctx, l.WithGroup("casework"), func(c context.Context) (bool, error) {
+			ok, e := cases.Next(c)
+			if e != nil {
+				return false, errors.New("case research step failed")
+			}
+			return ok, nil
+		})
+	})
 	g.Go(func() error { logs.Prune(ctx, db, l.WithGroup("prune")); return nil })
 	g.Go(func() error {
 		return supervise(ctx, &statsStore, l, func(ctx context.Context) error {

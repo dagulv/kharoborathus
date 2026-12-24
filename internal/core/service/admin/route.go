@@ -10,12 +10,14 @@ import (
 	"net/http"
 
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
+	"github.com/dagulv/kharoborathus/internal/core/service/casework"
 	"github.com/dagulv/kharoborathus/internal/core/service/edges"
 )
 
 type resyncFunc func(context.Context, string, bool) (bool, error)
 
 type Stores struct {
+	Cases   *casework.Service
 	Stats   *postgres.StatsStore
 	Sources *postgres.SourceStore
 	Posts   *postgres.PostStore
@@ -29,6 +31,9 @@ type Stores struct {
 }
 
 func Routes(mux *http.ServeMux, resync resyncFunc, s Stores, l *slog.Logger) {
+	if s.Cases != nil {
+		caseRoutes(mux, s.Cases, l)
+	}
 	mux.HandleFunc("GET /admin/stats", getStats(s.Stats, l))
 	mux.HandleFunc("PUT /admin/ingestion", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
