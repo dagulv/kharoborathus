@@ -18,6 +18,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/lib/database"
 	"github.com/dagulv/kharoborathus/internal/lib/dbtest"
 	"github.com/dagulv/kharoborathus/internal/lib/schedule"
+	"github.com/invopop/jsonschema"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -40,6 +41,9 @@ func (f *fakeLLM) Prompt(context.Context, *slog.Logger, port.Request) (string, e
 
 func (f *fakeLLM) Unmarshal(_ context.Context, l *slog.Logger, req port.Request, out any) error {
 	f.calls++
+	if _, graph := out.(*answer); graph != strings.Contains(req.System, "relations:") {
+		return errors.New("enrichment tool schema mismatch")
+	}
 	f.l = l
 	f.requests = append(f.requests, req)
 	f.prompt = req.Prompt
@@ -67,7 +71,7 @@ var closed = schedule.Schedule{Closed: []schedule.Window{{
 
 const article = "Volvo Cars köper Northvolt. [Läs mer](https://news.example/a)"
 
-var goodAnswer = answer{
+var goodAnswer = ordinaryAnswer{
 	Summary:  "Volvo Cars köper Northvolt.",
 	Tags:     []postgres.Proposal{{Key: "New Factory", Term: "ny fabrik"}, {Key: "acquisition", Term: "förvärv"}},
 	Events:   []discovery.Mention{{Entity: "Volvo Cars", Action: "takeover", Query: "Volvo Cars köper Northvolt"}},
@@ -128,6 +132,11 @@ func (f fixture) activeVolvo(t *testing.T) {
 
 func (f fixture) rawPost(t *testing.T, trusted bool, url, status string, retries int) domain.RawPost {
 	t.Helper()
+	return f.rawPostBody(t, trusted, url, status, retries, article)
+}
+
+func (f fixture) rawPostBody(t *testing.T, trusted bool, url, status string, retries int, body string) domain.RawPost {
+	t.Helper()
 
 	ctx := context.Background()
 
@@ -149,7 +158,7 @@ func (f fixture) rawPost(t *testing.T, trusted bool, url, status string, retries
 		t.Fatal(err)
 	}
 
-	p.SourceID, p.DomainID, p.Lang, p.Content, p.Title, p.Authors, p.PostedAt = sourceID, domainID, "sv", article, "Volvo köper", []string{"TT"}, &posted
+	p.SourceID, p.DomainID, p.Lang, p.Content, p.Title, p.Authors, p.PostedAt = sourceID, domainID, "sv", body, "Volvo köper", []string{"TT"}, &posted
 
 	if _, err := f.rawPosts.SaveContent(ctx, p); err != nil {
 		t.Fatal(err)
@@ -210,7 +219,7 @@ func (f fixture) replace(t *testing.T, raw domain.RawPost) {
 	if err != nil || !ok {
 		t.Fatal("reclaim", err)
 	}
-	p.Title = raw.Title
+	p.Title, p.Content = raw.Title, raw.Content
 	p, err = f.rawPosts.SaveContent(ctx, p)
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +362,7 @@ func TestEnrichProposedQualityTagNotAnEventAction(t *testing.T) {
 
 func TestEnrichEmptySummary(t *testing.T) {
 	f := setup(t)
-	f.llm.answer = answer{}
+	f.llm.answer = ordinaryAnswer{}
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
 	if err := enrich(f); err != nil {
@@ -411,7 +420,7 @@ func TestEnrichEntities(t *testing.T) {
 func TestEnrichStoresEntityScores(t *testing.T) {
 	f := setup(t)
 	relevance, sentiment := 85, 0.5
-	f.llm.answer = answer{
+	f.llm.answer = ordinaryAnswer{
 		Summary:  goodAnswer.Summary,
 		Entities: []postgres.ExtractedEntity{{Key: "Volvo Cars", Name: "Volvo Cars", Term: "volvo cars", Kind: "company", Relevance: &relevance, Sentiment: &sentiment}},
 	}
@@ -597,7 +606,7 @@ func TestEnrichPeakHours(t *testing.T) {
 
 func TestEnrichProposalLimits(t *testing.T) {
 	f := setup(t)
-	f.llm.answer = answer{Summary: "s", Tags: []postgres.Proposal{
+	f.llm.answer = ordinaryAnswer{Summary: "s", Tags: []postgres.Proposal{
 		{Key: ""}, {Key: " - "}, {Key: "p1"}, {Key: "p2"}, {Key: "p3"}, {Key: "p4"}, {Key: "p5"}, {Key: "p6"},
 	}}
 	raw := f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
@@ -695,7 +704,7 @@ func TestEnrichProposalCategories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f.llm.answer = answer{Summary: "s", Tags: []postgres.Proposal{{Key: "solar_park", Term: "solpark", Categories: []string{"Energy ", "real estate", " - "}}}}
+	f.llm.answer = ordinaryAnswer{Summary: "s", Tags: []postgres.Proposal{{Key: "solar_park", Term: "solpark", Categories: []string{"Energy ", "real estate", " - "}}}}
 	f.rawPost(t, true, "https://own.example/1", domain.StatusAccepted, 0)
 
 	if err := enrich(f); err != nil {
@@ -968,5 +977,169 @@ func TestEnrichOpenSchedule(t *testing.T) {
 
 	if out, _ := steps[0].attrs["response"].(map[string]any); out["peak"] != nil {
 		t.Errorf("enrich output %v has peak while open", out)
+	}
+}
+
+func graphFixture(t *testing.T) (fixture, domain.RawPost, answer) {
+	t.Helper()
+	f := setup(t)
+	f.s.GraphExtraction = true
+	const role = "Anna Berg är vd för Volvo Cars."
+	raw := f.rawPostBody(t, true, "https://own.example/graph", domain.StatusAccepted, 0, role+" "+article)
+	a := answer{ordinaryAnswer: goodAnswer}
+	a.Entities = []postgres.ExtractedEntity{
+		{Key: "volvo_cars", Name: "Volvo Cars", Term: "Volvo Cars", Kind: "company"},
+		{Key: "northvolt", Name: "Northvolt", Term: "Northvolt", Kind: "company"},
+		{Key: "anna_berg", Name: "Anna Berg", Term: "Anna Berg", Kind: "person"},
+	}
+	a.Relations = []domain.ExtractedRelation{
+		{From: "anna_berg", To: "volvo_cars", Type: "employed_by", Quote: role, Statement: "assert", Props: map[string]any{"title": "vd"}},
+		{From: "volvo_cars", To: "northvolt", Type: "acquires", Quote: goodAnswer.Summary, Statement: "assert"},
+	}
+	f.llm.answer = a
+	return f, raw, a
+}
+
+func (f fixture) countRows(t *testing.T, table string, want int) {
+	t.Helper()
+	var got int
+	if err := f.db.QueryRow(context.Background(), "SELECT count(*) FROM "+table).Scan(&got); err != nil || got != want {
+		t.Fatalf("%s got %d want %d err %v", table, got, want, err)
+	}
+}
+
+func TestGraphPublication(t *testing.T) {
+	f, raw, a := graphFixture(t)
+	if err := enrich(f); err != nil || f.llm.calls != 1 {
+		t.Fatal(err, f.llm.calls)
+	}
+	f.countRows(t, "edges", 2)
+	f.countRows(t, "edges WHERE type='employed_by' AND props->>'title'='vd'", 1)
+	f.countRows(t, "post_entities", 3)
+	f.countRows(t, "entities WHERE kind='person'", 1)
+	f.countRows(t, "post_discovery WHERE linked::text LIKE '%volvo_cars%'", 1)
+	f.countRows(t, "post_discovery WHERE linked::text LIKE '%anna_berg%'", 0)
+	a.Relations = nil
+	f.llm.answer = a
+	f.replace(t, raw)
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+	f.countRows(t, "edge_assertions WHERE superseded_at IS NULL", 2)
+	f.s.GraphExtraction = false
+	raw.Content += " Rättelse: Uppgifterna var felaktiga."
+	f.replace(t, raw)
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+	f.countRows(t, "edges", 0)
+	f.countRows(t, "edge_assertions WHERE superseded_at IS NOT NULL", 2)
+}
+
+func TestGraphSuppressed(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		f, raw, a := graphFixture(t)
+		f.s.GraphExtraction = enabled
+		if enabled {
+			for i := range a.Relations {
+				a.Relations[i].Quote = "Made up."
+			}
+		}
+		if err := enrich(f); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := f.post(t, raw.URL); !ok {
+			t.Fatal("missing post")
+		}
+		f.countRows(t, "edges", 0)
+		f.countRows(t, "entities WHERE kind='person'", 0)
+		f.countRows(t, "post_entities", 2)
+	}
+}
+
+func TestGraphWriteFailure(t *testing.T) {
+	f, raw, _ := graphFixture(t)
+	if _, err := f.db.Exec(context.Background(), `ALTER TABLE edge_assertions ADD CHECK (false)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := enrich(f); err == nil || f.llm.calls != 1 {
+		t.Fatal(err, f.llm.calls)
+	}
+	for _, table := range []string{"posts", "entities", "edges", "edge_assertions", "tags WHERE key='new_factory'"} {
+		f.countRows(t, table, 0)
+	}
+	if f.raw(t, raw.ID).Status == domain.StatusPublished {
+		t.Fatal("published despite failure")
+	}
+}
+
+func TestGraphClaimAndRevisionGuards(t *testing.T) {
+	f, raw, _ := graphFixture(t)
+	ctx := context.Background()
+	p := f.raw(t, raw.ID)
+	p.ClaimID++
+	if err := f.s.Enrich(ctx, slog.Default(), p); err != nil {
+		t.Fatal(err)
+	}
+	f.countRows(t, "posts", 0)
+	f.countRows(t, "entities", 0)
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(ctx, `UPDATE raw_posts SET status='accepted' WHERE id=$1`, raw.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Enrich(ctx, slog.Default(), f.raw(t, raw.ID)); err == nil || !strings.Contains(err.Error(), "already stored") {
+		t.Fatalf("expected rejection, got %v", err)
+	}
+	f.countRows(t, "edge_assertions", 2)
+	f.countRows(t, "edges", 2)
+	f.countRows(t, "raw_posts WHERE status='accepted'", 1)
+}
+
+func TestGraphCorrectionKeepsOtherSource(t *testing.T) {
+	f, raw, a := graphFixture(t)
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+	second := f.rawPost(t, true, "https://own.example/second", domain.StatusAccepted, 0)
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+	f.countRows(t, "edge_assertions WHERE type='acquires' AND superseded_at IS NULL", 2)
+	a.Relations = a.Relations[:1]
+	f.llm.answer = a
+	raw.Content = a.Relations[0].Quote
+	f.replace(t, raw)
+	if err := enrich(f); err != nil {
+		t.Fatal(err)
+	}
+	f.countRows(t, "edges", 2)
+	f.countRows(t, "edge_assertions WHERE type='acquires' AND superseded_at IS NOT NULL", 1)
+	var url string
+	if err := f.db.QueryRow(context.Background(), `SELECT p.url FROM edge_assertions a JOIN posts p ON p.id=a.post_id WHERE a.type='acquires' AND a.superseded_at IS NULL`).Scan(&url); err != nil || url != second.URL {
+		t.Fatalf("surviving source %q %v", url, err)
+	}
+}
+
+func TestGraphToolSchema(t *testing.T) {
+	reflector := jsonschema.Reflector{Anonymous: true, DoNotReference: true, ExpandedStruct: true}
+	if _, ok := reflector.Reflect(&ordinaryAnswer{}).Properties.Get("relations"); ok {
+		t.Fatal("baseline tool requests relations")
+	}
+	graph := reflector.Reflect(&answer{})
+	for _, key := range []string{"summary", "tags", "events", "entities", "relations"} {
+		if _, ok := graph.Properties.Get(key); !ok {
+			t.Errorf("graph tool missing %s", key)
+		}
+	}
+	relations, ok := graph.Properties.Get("relations")
+	if !ok || relations.Items == nil {
+		t.Fatal("missing relation item schema")
+	}
+	for _, key := range []string{"qualifier", "from_date", "to_date", "props"} {
+		if _, ok := relations.Items.Properties.Get(key); !ok || slices.Contains(relations.Items.Required, key) {
+			t.Errorf("expected optional field %s", key)
+		}
 	}
 }

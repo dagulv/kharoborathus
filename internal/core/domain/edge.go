@@ -148,10 +148,10 @@ type ExtractedRelation struct {
 	Type      string         `json:"type"`
 	Quote     string         `json:"quote"`
 	Statement string         `json:"statement"`
-	Qualifier string         `json:"qualifier"`
-	FromDate  string         `json:"from_date"`
-	ToDate    string         `json:"to_date"`
-	Props     map[string]any `json:"props"`
+	Qualifier string         `json:"qualifier,omitempty"`
+	FromDate  string         `json:"from_date,omitempty"`
+	ToDate    string         `json:"to_date,omitempty"`
+	Props     map[string]any `json:"props,omitempty"`
 }
 
 type ValidatedAssertion struct {

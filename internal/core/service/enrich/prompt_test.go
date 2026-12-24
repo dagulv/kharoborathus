@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
 
 func TestSystemPrompt(t *testing.T) {
@@ -43,7 +46,7 @@ func TestUserPrompt(t *testing.T) {
 		keys[i] = fmt.Sprintf("k%d", i)
 	}
 
-	p, err := userPrompt("sv", "Volvo köper", []string{"TT", "Anna Berg"}, keys, []string{"acquisition"}, []string{"energy", "finance"}, strings.Repeat("å", 25_000), []string{"volvo_cars", "northvolt"})
+	_, p, err := promptsFor(domain.Post{Lang: "sv", Title: "Volvo köper", Authors: []string{"TT", "Anna Berg"}, Content: strings.Repeat("å", 25_000)}, keys, []string{"acquisition"}, []string{"energy", "finance"}, []string{"volvo_cars", "northvolt"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +63,7 @@ func TestUserPrompt(t *testing.T) {
 }
 
 func TestUserPromptNoCategories(t *testing.T) {
-	p, err := userPrompt("sv", "", nil, nil, nil, nil, "text", nil)
+	_, p, err := promptsFor(domain.Post{Lang: "sv", Content: "text"}, nil, nil, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,5 +72,34 @@ func TestUserPromptNoCategories(t *testing.T) {
 		if !strings.Contains(p, s) {
 			t.Errorf("user prompt misses %q", s)
 		}
+	}
+}
+
+func TestGraphPrompts(t *testing.T) {
+	fetch := time.Date(2026, 12, 24, 17, 0, 0, 0, time.FixedZone("CET", 3600))
+	future := fetch.Add(time.Hour)
+	post := domain.Post{FetchedAt: fetch, PostedAt: &future}
+	system, user, err := promptsFor(post, nil, nil, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"No company, person, product or place names", "three people", "five non-people", "eight relations", "quote", "qualifier", "from_date", "to_date", "deny", "change", "end", "assert", "conditions", "expected", "YYYY-Q1", "subject to approval", "denies"} {
+		if !strings.Contains(system, s) {
+			t.Errorf("missing %q", s)
+		}
+	}
+	for typ, rule := range domain.EdgeTypes {
+		for _, s := range append([]string{typ}, rule.Props...) {
+			if !strings.Contains(system, s) {
+				t.Errorf("missing %q", s)
+			}
+		}
+	}
+	if strings.Contains(system, "No people") || strings.Contains(system, "At most five entities") || !strings.Contains(user, "2026-12-24T16:00:00Z") {
+		t.Fatalf("graph prompt conflict %s", user)
+	}
+	base, user, err := promptsFor(post, nil, nil, nil, nil, false)
+	if err != nil || base != systemPrompt || strings.Contains(base+user, "relations:") || strings.Contains(user, "2026-") {
+		t.Fatal("graph instructions leaked", err)
 	}
 }

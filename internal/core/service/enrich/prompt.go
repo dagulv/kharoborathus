@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"strings"
 	"text/template"
+	"time"
 
+	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
+	"github.com/dagulv/kharoborathus/internal/core/domain"
 )
 
 const (
@@ -24,26 +27,37 @@ var prompts = template.Must(template.New("").
 // Static, so DeepSeek can cache it across calls.
 var systemPrompt = mustRender("enrich_system_prompt", map[string]any{"Events": discovery.EventsSystemPrompt})
 
-func userPrompt(lang, title string, authors, keys, qualityKeys, categoryKeys []string, markdown string, entityKeys []string) (string, error) {
+var graphSystemPrompt = mustRender("enrich_system_prompt", map[string]any{"Events": discovery.EventsSystemPrompt, "Graph": domain.EdgeTypes})
+
+func promptsFor(post domain.Post, keys, qualityKeys, categoryKeys, entityKeys []string, graph bool) (string, string, error) {
+	system := systemPrompt
+	var published string
+	if graph {
+		system = graphSystemPrompt
+		published = postgres.PostTime(post).Format(time.RFC3339)
+	}
+	markdown := post.Content
 	events, err := discovery.EventsUserPrompt(qualityKeys)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	if r := []rune(markdown); len(r) > maxArticleLLM {
 		markdown = string(r[:maxArticleLLM])
 	}
 
-	return render("enrich_user_prompt", map[string]any{
-		"Lang":       lang,
+	user, err := render("enrich_user_prompt", map[string]any{
+		"Lang":       post.Lang,
 		"Keys":       keys[:min(len(keys), maxTagKeys)],
 		"EntityKeys": entityKeys,
 		"Events":     events,
 		"Categories": categoryKeys,
-		"Title":      title,
-		"Authors":    authors,
+		"Title":      post.Title,
+		"Authors":    post.Authors,
 		"Article":    markdown,
+		"Published":  published,
 	})
+	return system, user, err
 }
 
 func render(name string, data any) (string, error) {

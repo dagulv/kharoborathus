@@ -55,7 +55,23 @@ func (s *PostStore) SaveReview(ctx context.Context, p domain.RawPost, version in
  AND coalesce((p.editorial_review->>'version')::int,0)<$4 RETURNING p.id`, output, p.URL, p.Revision, version, p.Content, p.Title, p.ID).Scan(&id); err != nil {
 			return fmt.Errorf("save review: %w", err)
 		}
-		return record(ctx, tx, domain.ChangePost, domain.OpUpdated, id)
+		if err := record(ctx, tx, domain.ChangePost, domain.OpUpdated, id); err != nil {
+			return err
+		}
+		keys, err := previousKeys(ctx, tx, id)
+		if err != nil || len(keys) == 0 {
+			return err
+		}
+		for _, k := range keys {
+			if err := lockEntity(ctx, tx, k); err != nil {
+				return err
+			}
+		}
+		var hidden bool
+		if err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM public_posts WHERE id=$1)`, id).Scan(&hidden); err != nil {
+			return err
+		}
+		return reconcilePost(ctx, tx, domain.Post{ID: id, Content: p.Content}, p.Revision, false, nil, hidden)
 	})
 }
 

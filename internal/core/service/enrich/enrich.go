@@ -27,13 +27,14 @@ func urgent(p domain.RawPost) bool {
 }
 
 type Service struct {
-	DB         *database.Database
-	RawPosts   *postgres.RawPostStore
-	Posts      *postgres.PostStore
-	Tags       *postgres.TagStore
-	Categories *postgres.CategoryStore
-	Entities   *postgres.EntityStore
-	LLM        port.LLM
+	GraphExtraction bool
+	DB              *database.Database
+	RawPosts        *postgres.RawPostStore
+	Posts           *postgres.PostStore
+	Tags            *postgres.TagStore
+	Categories      *postgres.CategoryStore
+	Entities        *postgres.EntityStore
+	LLM             port.LLM
 	// Nil when Jev is not configured. Posts then get proposed keys only.
 	Classifier port.Classifier
 	// Third-party requests and pipeline steps, one row each in the logs table.
@@ -42,7 +43,14 @@ type Service struct {
 	tags tagCache
 }
 
+// DeepSeek reflects the output type into its tool schema. Keep graph fields
+// out of both the schema and the prompt when extraction is disabled.
 type answer struct {
+	ordinaryAnswer
+	Relations []domain.ExtractedRelation `json:"relations"`
+}
+
+type ordinaryAnswer struct {
 	Summary  string                     `json:"summary"`
 	Tags     []postgres.Proposal        `json:"tags"`
 	Events   []discovery.Mention        `json:"events"`
@@ -119,7 +127,25 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, p domain.RawPost, 
 		categoryKeys[i] = c.Key
 	}
 
-	prompt, err := userPrompt(p.Lang, p.Title, p.Authors, set.keys, quality, categoryKeys, p.Content, set.entityKeys)
+	fetchedAt := p.CreatedAt
+	if p.FetchedAt != nil {
+		fetchedAt = *p.FetchedAt
+	}
+
+	post := domain.Post{
+		FetchedAt: fetchedAt,
+		SourceID:  p.SourceID,
+		URL:       p.URL,
+		Lang:      p.Lang,
+		DomainID:  p.DomainID,
+		Title:     p.Title,
+		Content:   p.Content,
+		PostedAt:  p.PostedAt,
+		Authors:   p.Authors,
+		Simhash:   p.Simhash,
+	}
+
+	system, prompt, err := promptsFor(post, set.keys, quality, categoryKeys, set.entityKeys, s.GraphExtraction)
 	if err != nil {
 		return domain.Post{}, err
 	}
@@ -139,10 +165,19 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, p domain.RawPost, 
 
 	var a answer
 
-	if err := s.LLM.Unmarshal(ctx, calls, port.Request{System: systemPrompt, Prompt: prompt, Temperature: &temp, Peak: *peak}, &a); err != nil {
+	var out any = &a.ordinaryAnswer
+	if s.GraphExtraction {
+		out = &a
+	}
+	if err := s.LLM.Unmarshal(ctx, calls, port.Request{System: system, Prompt: prompt, Temperature: &temp, Peak: *peak}, out); err != nil {
 		return domain.Post{}, fmt.Errorf("err enrich answer: %w", err)
 	}
 
+	if !s.GraphExtraction {
+		a.Entities = slices.DeleteFunc(a.Entities, func(e postgres.ExtractedEntity) bool {
+			return strings.EqualFold(strings.TrimSpace(e.Kind), domain.PersonKind)
+		})
+	}
 	trusted, err := s.Posts.Trusted(ctx, p.SourceID)
 	if err != nil {
 		return domain.Post{}, err
@@ -173,31 +208,17 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, p domain.RawPost, 
 		summary = excerpt(p.Content)
 	}
 
-	fetchedAt := p.CreatedAt
-	if p.FetchedAt != nil {
-		fetchedAt = *p.FetchedAt
-	}
-
-	post := domain.Post{
-		FetchedAt:    fetchedAt,
-		SourceID:     p.SourceID,
-		URL:          p.URL,
-		Lang:         p.Lang,
-		DomainID:     p.DomainID,
-		Title:        p.Title,
-		ShortContent: summary,
-		Content:      p.Content,
-		PostedAt:     p.PostedAt,
-		Authors:      p.Authors,
-		Simhash:      p.Simhash,
-	}
+	post.ShortContent = summary
 
 	var (
 		inserted domain.Post
 		promoted []string
 	)
 
-	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	publish := func(tx pgx.Tx) error {
+		inserted, promoted = domain.Post{}, nil
+		tags := slices.Clone(tags)
+
 		current, err := s.RawPosts.MarkPublished(ctx, tx, p)
 		if err != nil || !current {
 			return err
@@ -229,14 +250,24 @@ func (s *Service) enrich(ctx context.Context, l *slog.Logger, p domain.RawPost, 
 			return err
 		}
 
-		linked, err := s.Entities.LinkEntities(ctx, tx, post, trusted, p.Content, a.Entities)
+		linked, claims, err := s.Entities.LinkGraph(ctx, tx, post, trusted, p.Content, a.Entities, a.Relations)
 		if err != nil {
 			return err
 		}
 
+		if err := postgres.WriteEdges(ctx, tx, post, p.Revision, trusted, claims); err != nil {
+			return err
+		}
 		inserted = post
 		return discovery.QueuePost(ctx, tx, post.ID, p.ID, a.Events, linked)
-	})
+	}
+	// Only retry the transaction. Reuse the classifier and model answers.
+	for range 3 {
+		err = pgx.BeginFunc(ctx, s.DB, publish)
+		if !errors.Is(err, postgres.ErrGraphRetry) {
+			break
+		}
+	}
 	if err != nil {
 		return domain.Post{}, fmt.Errorf("err save post: %w", err)
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/core/service/auth"
 	"github.com/dagulv/kharoborathus/internal/core/service/categories"
 	"github.com/dagulv/kharoborathus/internal/core/service/changes"
+	"github.com/dagulv/kharoborathus/internal/core/service/edges"
 	"github.com/dagulv/kharoborathus/internal/core/service/enrich"
 	"github.com/dagulv/kharoborathus/internal/core/service/entities"
 	"github.com/dagulv/kharoborathus/internal/core/service/events"
@@ -138,6 +139,7 @@ func app(ctx context.Context) (err error) {
 	categoryStore := postgres.NewCategoryStore(db)
 	changeStore := postgres.NewChangeStore(db)
 	entityStore := postgres.NewEntityStore(db)
+	edgeStore := postgres.NewEdgeStore(db)
 	eventStore := postgres.NewEventStore(db)
 	sessionStore := postgres.NewSessionStore(db)
 	userStore := postgres.NewUserStore(db)
@@ -203,15 +205,16 @@ func app(ctx context.Context) (err error) {
 	}
 
 	enrichService := enrich.Service{
-		DB:         db,
-		RawPosts:   &rawPostStore,
-		Posts:      &postStore,
-		Tags:       &tagStore,
-		Categories: &categoryStore,
-		Entities:   &entityStore,
-		LLM:        llm,
-		Classifier: classifier,
-		Calls:      calls,
+		GraphExtraction: os.Getenv("GRAPH_EXTRACTION") == "true",
+		DB:              db,
+		RawPosts:        &rawPostStore,
+		Posts:           &postStore,
+		Tags:            &tagStore,
+		Categories:      &categoryStore,
+		Entities:        &entityStore,
+		LLM:             llm,
+		Classifier:      classifier,
+		Calls:           calls,
 	}
 
 	mux := http.NewServeMux()
@@ -219,13 +222,14 @@ func app(ctx context.Context) (err error) {
 	changes.Routes(mux, &changeStore, l.WithGroup("changes"))
 	categories.Routes(mux, &categoryStore, l.WithGroup("categories"))
 	entities.Routes(mux, &entityStore, l.WithGroup("entities"))
+	edges.Routes(mux, &edgeStore, l.WithGroup("edges"))
 	events.Routes(mux, &eventStore, l.WithGroup("events"))
 
 	// The port is public, so every admin route but login sits behind the session cookie.
 	protected := http.NewServeMux()
 	source.Routes(protected, &sourceStore, syncs, fetcher.NewProber(l.WithGroup("probe"), calls), l.WithGroup("source"))
 	traceStore := postgres.NewTraceStore(db)
-	admin.Routes(protected, sourceService.Resync, admin.Stores{Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore}, l.WithGroup("admin"))
+	admin.Routes(protected, sourceService.Resync, admin.Stores{Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore, Edges: &edgeStore}, l.WithGroup("admin"))
 
 	adminMux := http.NewServeMux()
 	auth.Routes(adminMux, protected, &userStore, &sessionStore, l.WithGroup("auth"))
