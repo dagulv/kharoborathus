@@ -83,7 +83,7 @@ func TestGraphPrompts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"No company, person, product or place names", "three people", "five non-people", "eight relations", "quote", "qualifier", "from_date", "to_date", "deny", "change", "end", "assert", "conditions", "expected", "YYYY-Q1", "subject to approval", "denies"} {
+	for _, s := range []string{"No company, person, product or place names", "three people", "five non-people", "eight relations", "quote", "qualifier", "from_date", "to_date", "deny", "change", "end", "assert", "conditions", "expected", "YYYY-Q1", "subject to approval", "denies", "asset seller", "Markdown", "future exit"} {
 		if !strings.Contains(system, s) {
 			t.Errorf("missing %q", s)
 		}

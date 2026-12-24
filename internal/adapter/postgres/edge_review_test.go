@@ -44,4 +44,3 @@ func TestGraphEditorialRevision(t *testing.T) {
 		}
 	}
 }
-

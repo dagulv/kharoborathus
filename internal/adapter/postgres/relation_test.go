@@ -283,3 +283,53 @@ func TestGraphRoleContext(t *testing.T) {
 		t.Fatal(facts)
 	}
 }
+
+func TestGraphRejectsUnsupportedInterpretations(t *testing.T) {
+	p := linkPlan{kinds: map[string]string{"a": "company", "b": "company"}, terms: map[string][]string{"a": {"Alpha"}, "b": {"Bravo"}}}
+	for _, tc := range []struct {
+		typ, statement, quote string
+		want                  bool
+	}{
+		{"owns", "end", "Alpha kommer framöver inte att äga Bravo.", false},
+		{"owns", "end", "Alpha will sell its stake in Bravo.", false},
+		{"owns", "end", "Alpha sold its stake in Bravo.", true},
+		{"acquires", "assert", "Alpha buys assets from Bravo.", false},
+		{"acquires", "assert", "Alpha förvärvar tillgångar av amerikanska Bravo.", false},
+		{"acquires", "assert", "Alpha denies acquiring Bravo.", false},
+		{"acquires", "deny", "Alpha denies acquiring Bravo.", true},
+		{"acquires", "assert", "Alpha acquires Bravo.", true},
+		{"partners_with", "assert", "Alpha and Bravo will merge.", false},
+		{"partners_with", "assert", "Alpha is running a Bravo contest.", false},
+		{"partners_with", "assert", "Alpha samarbetar med Bravo.", true},
+		{"partners_with", "assert", "Alpha and Bravo announced a partnership.", true},
+	} {
+		r := domain.ExtractedRelation{Type: tc.typ, Statement: tc.statement, Quote: tc.quote}
+		if _, ok := p.check(tc.quote, r, time.Now(), "a", "b", ""); ok != tc.want {
+			t.Errorf("%s: got %v", tc.quote, ok)
+		}
+	}
+}
+
+func TestGraphStagesNeedEvidence(t *testing.T) {
+	p := linkPlan{kinds: map[string]string{"a": "company", "b": "company"}, terms: map[string][]string{"a": {"Alpha"}, "b": {"Bravo"}}}
+	for _, tc := range []struct {
+		stage, quote string
+		keep         bool
+	}{
+		{"announced", "Alpha buys Bravo.", false},
+		{"announced", "Alpha lägger ett kontantbud på Bravo.", true},
+		{"announced", "Alpha announced a bid for Bravo.", true},
+		{"agreed", "Alpha agreed to acquire Bravo subject to approval.", true},
+		{"completed", "Alpha has completed its acquisition of Bravo.", true},
+		{"completed", "Alpha expects to acquire Bravo.", false},
+		{"cancelled", "Alpha may acquire Bravo.", false},
+		{"cancelled", "Alpha har avbrutit köpet av Bravo.", true},
+		{"rumoured", "Alpha is reportedly considering acquiring Bravo.", true},
+	} {
+		r := domain.ExtractedRelation{Type: "acquires", Statement: "assert", Quote: tc.quote, Props: map[string]any{"stage": tc.stage}}
+		a, ok := p.check(tc.quote, r, time.Now(), "a", "b", "")
+		if !ok || (a.Props["stage"] == tc.stage) != tc.keep {
+			t.Errorf("%s: %+v", tc.quote, a)
+		}
+	}
+}

@@ -51,6 +51,8 @@ relations: an array of at most eight relations, most important first. Use [] wit
   - {{ $type }}: {{ join $rule.From "/" }} -> {{ join $rule.To "/" }}{{ if $rule.TwoWay }} (two-way){{ end }}{{ if $rule.Props }}, props: {{ join $rule.Props ", " }}{{ end }}
 {{ end -}}
 - quote: one or two verbatim sentences from the article body, at most 400 characters, naming both endpoints and supporting every value.
+- Preserve Markdown punctuation and link text exactly. Select only sentences containing both names, without substituting a parent company or a subsidiary.
+- A purchase of assets does not imply a takeover of the asset seller. Omit mergers, hosting, sponsorship and shared platforms unless a separate partnership is explicit. Never turn a future exit into an actual end.
 - statement: assert, change, end or deny. "A denies acquiring B" is deny only. Never infer ownership from acquisition or an end from silence.
 - Optional qualifier: exact words identifying the contract, project, tenure, round or case in the quote, up to 100 characters.
 - Optional from_date and to_date: actual dates as YYYY, YYYY-MM or YYYY-MM-DD. Omit unknown or future dates.

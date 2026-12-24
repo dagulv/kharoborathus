@@ -379,6 +379,41 @@ func (p *linkPlan) mentions(quote, key string) bool {
 	return false
 }
 
+// These common errors survive a verbatim match of both names. A positive
+// result still needs the ordinary grounding and type checks below.
+var (
+	partnershipWords = regexp.MustCompile(`\b(?:partner(?:s|ed|ing|ship|ships|skap)?|collaborat\w*|cooperat\w*|joint venture|samarbet\w*|samverk\w*|allians\w*)\b`)
+	assetSeller      = regexp.MustCompile(`(?:assets?|properties|division|portfolio|business) (?:of|from) |(?:tillgångar|fastigheter|verksamhet|portfölj) (?:av|från) `)
+	denialWords      = regexp.MustCompile(`\b(?:denies|denied|deny|förnekar|förnekade|dementerar|dementerade)\b`)
+	futureExit       = regexp.MustCompile(`\b(?:will|plans? to|expected to|intends? to|kommer att|planerar att|framöver|avser att|ska sälja)\b`)
+)
+
+// A stage can close a transaction or replace an earlier forecast. A bare
+// acquisition verb cannot establish which milestone the parties reached.
+var stageWords = map[string]*regexp.Regexp{
+	"announced": regexp.MustCompile(`\b(?:announc\w*|bid|offer|propos\w*|offentliggjort|aviserat|meddelar|bjuder|(?:kontant|uppköps|budplikts)?bud(?:et)?)\b`),
+	"agreed":    regexp.MustCompile(`\b(?:agreed|agreement|signed|avtal\w*|undertecknat|överens|godkänt)\b`),
+	"completed": regexp.MustCompile(`\b(?:completed|closed|finalized|finalised|slutfört\w*|genomfört\w*|fullföljt\w*|tillträtt)\b`),
+	"cancelled": regexp.MustCompile(`\b(?:cancell?ed|terminated|abandoned|withdrawn|called off|avbrutit|avbröts|återkallat|inställt|ställt in|drar tillbaka)\b`),
+	"rumoured":  regexp.MustCompile(`\b(?:rumou?r\w*|reportedly|speculat\w*|uppges|rykt\w*|enligt uppgift)\b`),
+}
+
+func supportedStatement(a domain.ValidatedAssertion, q string) bool {
+	if a.Statement != domain.StatementDeny && denialWords.MatchString(q) {
+		return false
+	}
+	if (a.Statement == domain.StatementEnd || a.Props["stage"] == "cancelled" || a.Props["stage"] == "completed") && a.ValidTo == nil && futureExit.MatchString(q) {
+		return false
+	}
+	switch a.Type {
+	case "partners_with":
+		return partnershipWords.MatchString(q)
+	case "acquires":
+		return !assetSeller.MatchString(q)
+	}
+	return true
+}
+
 // A provisional person has no canonical key yet. Apply the same grounding
 // and domain checks before allowing a role to influence identity resolution.
 func (p *linkPlan) check(article string, r domain.ExtractedRelation, at time.Time, from, to, personTerm string) (domain.ValidatedAssertion, bool) {
@@ -396,7 +431,10 @@ func (p *linkPlan) check(article string, r domain.ExtractedRelation, at time.Tim
 	if q == "" || !p.mentions(q, to) || !(p.mentions(q, from) || wholeTerm(q, folded(personTerm))) || !strings.Contains(q, folded(r.Qualifier)) {
 		return empty, false
 	}
-	if !statedDate(q, r.FromDate, at) || !statedDate(q, r.ToDate, at) {
+	if stage, ok := a.Props["stage"].(string); ok && !stageWords[stage].MatchString(q) {
+		delete(a.Props, "stage")
+	}
+	if !supportedStatement(a, q) || !statedDate(q, r.FromDate, at) || !statedDate(q, r.ToDate, at) {
 		return empty, false
 	}
 	for _, k := range []string{"product", "title", "conditions", "price", "amount"} {
