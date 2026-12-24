@@ -59,6 +59,9 @@ type CaseQuestion struct {
 	Terms            []string `json:"terms"`
 }
 type CaseEvidence struct {
+	Rank        float64           `json:"rank,omitempty"`
+	FromName    string            `json:"fromName,omitempty"`
+	ToName      string            `json:"toName,omitempty"`
 	ID          string            `json:"id,omitempty"`
 	Kind        string            `json:"kind,omitempty"`
 	PostID      string            `json:"postID,omitempty"`
