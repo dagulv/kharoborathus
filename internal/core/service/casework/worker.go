@@ -11,6 +11,7 @@ import (
 )
 
 type Service struct {
+	Live  Discovery
 	Store postgres.CaseStore
 	Now   func() time.Time
 }
@@ -21,7 +22,7 @@ func (s *Service) Enqueue(ctx context.Context, key string, r domain.CaseRequest)
 	if !idem.MatchString(key) {
 		return "", ErrInput
 	}
-	if r.Mode == "live" {
+	if r.Mode == "live" && s.Live == nil {
 		return "", postgres.ErrCaseConflict
 	}
 	return s.Store.Enqueue(ctx, key, r, s.Now().UTC())
@@ -34,7 +35,11 @@ func (s *Service) Next(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	err = s.collectRound(ctx, &r)
+	if r.Status == "searching" || r.Status == "waiting" {
+		err = s.research(ctx, r)
+	} else {
+		err = s.collectRound(ctx, &r)
+	}
 	if err != nil && !errors.Is(err, postgres.ErrCaseLease) {
 		if e := s.Store.Fail(ctx, r, s.Now()); e != nil {
 			return false, e
@@ -73,7 +78,25 @@ func (s *Service) collectRound(ctx context.Context, r *domain.CaseRun) error {
 		}
 		r.Round++
 		r.Status = "finished"
-		r.StopReason = "local_only"
+		if r.Request.Mode == "local" {
+			r.StopReason = "local_only"
+		} else {
+			if r.Round > 1 {
+				var previous string
+				if err := tx.QueryRow(ctx, "SELECT manifest FROM case_rounds WHERE run_id=$1 AND round=$2", r.ID, r.Round-1).Scan(&previous); err != nil {
+					return err
+				}
+				if previous == r.Result.Fingerprint {
+					r.Stalled++
+				} else {
+					r.Stalled = 0
+				}
+			}
+			r.StopReason = stopLive(r, s.Live != nil, s.Now())
+			if r.StopReason == "" {
+				r.Status = "searching"
+			}
+		}
 		return postgres.CaseSave(ctx, tx, *r, s.Now())
 	})
 }

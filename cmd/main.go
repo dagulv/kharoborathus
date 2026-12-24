@@ -231,6 +231,14 @@ func app(ctx context.Context) (err error) {
 	source.Routes(protected, &sourceStore, syncs, fetcher.NewProber(l.WithGroup("probe"), calls), l.WithGroup("source"))
 	traceStore := postgres.NewTraceStore(db)
 	cases := &casework.Service{Now: time.Now, Store: postgres.CaseStore{DB: db}}
+	if os.Getenv("CASE_RESEARCH_LIVE") == "true" && searchErr == nil && classifier != nil {
+		// Keep case payloads out of both provider and HTTP diagnostics.
+		privateClassifier, err := adapter.NewJev(env, slog.New(slog.DiscardHandler), statsStore.Transport("jev"))
+		if err != nil {
+			return err
+		}
+		cases.Live = discovery.CaseSearch{Store: &discoveryStore, Now: time.Now, Brave: searcher, Classifier: privateClassifier}
+	}
 	admin.Routes(protected, sourceService.Resync, admin.Stores{Cases: cases, Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore, Edges: &edgeStore}, l.WithGroup("admin"))
 
 	adminMux := http.NewServeMux()
@@ -278,6 +286,20 @@ func app(ctx context.Context) (err error) {
 			}
 			return ok, nil
 		})
+	})
+	g.Go(func() error {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			if err := cases.Store.ExpireCaseCache(ctx, time.Now()); err != nil && ctx.Err() == nil {
+				l.Warn("case cache cleanup failed")
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
 	})
 	g.Go(func() error { logs.Prune(ctx, db, l.WithGroup("prune")); return nil })
 	g.Go(func() error {

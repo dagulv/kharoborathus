@@ -91,3 +91,13 @@ func CaseSave(ctx context.Context, tx pgx.Tx, r domain.CaseRun, now time.Time) e
 	}
 	return tx.SendBatch(ctx, b).Close()
 }
+
+// ExpireCaseCache removes raw provider payloads, retaining attempt accounting.
+// Do not discard work still owned by an eligible waiter.
+func (s CaseStore) ExpireCaseCache(ctx context.Context, now time.Time) error {
+	_, err := s.DB.Exec(ctx, `UPDATE case_queries q SET results=NULL,filters='{}'
+ WHERE q.created_at < $1::timestamptz-interval '24 hours' AND (results IS NOT NULL OR filters<>'{}')
+ AND NOT EXISTS(SELECT FROM case_run_queries j JOIN case_runs r ON r.id=j.run_id
+ WHERE j.query_id=q.id AND r.status IN ('collecting','waiting','searching') AND r.deadline>$1)`, now)
+	return err
+}
