@@ -161,3 +161,7 @@ PUBLIC_API_URL=https://api.kharoborathus.dagulv.me pnpm -C admin build
 infra/secrets.sh prod:bunny pnpm dlx @bunny.net/cli@0.19.0 sites deploy admin/build --site kharoborathus-admin
 infra/secrets.sh prod:bunny pnpm dlx @bunny.net/cli@0.19.0 sites deployments publish --site kharoborathus-admin --previous
 ```
+
+## Private research worker
+
+See the [research server runbook](../docs/market/research-server.md) for the private worker, isolated Market database and UpCloud object storage. The files under research/ are disabled examples. Existing OpenTofu and Haloy targets do not deploy this service.

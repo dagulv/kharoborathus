@@ -28,6 +28,7 @@ type searchStore interface {
 	PendingResults(ctx context.Context, windowDays int) (int, error)
 	SearchesLastDay(ctx context.Context) (int, error)
 	DepthSearchesLastDay(ctx context.Context) (int, error)
+	ReserveResearch(context.Context, string) error
 	MarkRejected(ctx context.Context, id string) error
 	SaveResults(ctx context.Context, id string, results []SearchResult) error
 	SaveKept(ctx context.Context, item SearchItem, kept []int, urls []string) ([]string, error)
@@ -63,6 +64,11 @@ func searchQuery(ctx context.Context, s searchStore, id string, se Searcher, f *
 	il := calls.With("discovery_search_query_id", id)
 
 	results := item.Results
+	if item.Research && item.SearchedAt != nil {
+		if err := s.ReserveResearch(ctx, id); err != nil {
+			return err
+		}
+	}
 	if item.SearchedAt == nil {
 		var searched bool
 
@@ -135,6 +141,12 @@ func search(ctx context.Context, s searchStore, item SearchItem, se Searcher, l,
 		q.Freshness = depthFreshness
 	}
 
+	if item.Research {
+		if err := s.ReserveResearch(ctx, item.ID); err != nil {
+			return nil, false, err
+		}
+		q.Freshness = "py"
+	}
 	results, err := se.Search(ctx, il, q)
 	if errors.Is(err, errSearchRejected) {
 		l.Warn("search rejected", "query", item.ID, "err", err)
@@ -151,6 +163,9 @@ func search(ctx context.Context, s searchStore, item SearchItem, se Searcher, l,
 	}
 
 	// Brave billed the search, so its results are kept even when the worker is shutting down.
+	if item.Research && len(results) > 5 {
+		results = results[:5]
+	}
 	if err := s.SaveResults(context.WithoutCancel(ctx), item.ID, results); err != nil {
 		return nil, false, fmt.Errorf("err save results %s: %w", item.ID, err)
 	}

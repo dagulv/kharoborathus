@@ -29,11 +29,12 @@ const readEdges = `
  JOIN entities f ON f.key=g.from_entity
  JOIN entities t ON t.key=g.to_entity
  CROSS JOIN LATERAL (
-   SELECT count(DISTINCT a.post_id) AS posts,min(a.published_at) AS first_at,max(a.published_at) AS latest_at,
-          jsonb_agg(` + evidenceJSON + ` ORDER BY a.rank) FILTER (WHERE $3 OR a.rank<=3) AS evidence
+   SELECT count(DISTINCT coalesce(a.post_id,a.raw_id)) AS posts,min(a.published_at) AS first_at,max(a.published_at) AS latest_at,
+          jsonb_agg(` + evidenceJSON + ` || CASE WHEN a.raw_id IS NULL THEN '{}'::jsonb
+ ELSE jsonb_build_object('rawId',a.raw_id,'url',a.url,'reviewUrl',a.review_url) END ORDER BY a.rank) FILTER (WHERE $3 OR a.rank<=3) AS evidence
    FROM (
      SELECT l.*,row_number() OVER (ORDER BY l.published_at DESC,l.id) AS rank
-     FROM live_assertions l WHERE l.edge_id=g.id
+     FROM graph_evidence l WHERE l.edge_id=g.id
    ) a
  ) stats
  WHERE ($1 OR (f.enabled AND t.enabled AND f.kind <> 'person' AND t.kind <> 'person'))
@@ -122,12 +123,10 @@ func (s *EdgeStore) GetAdmin(ctx context.Context, id string) (domain.AdminEdge, 
 	if err != nil {
 		return domain.AdminEdge{}, err
 	}
-	if len(entries) == 0 {
-		return domain.AdminEdge{}, pgx.ErrNoRows
-	}
+
 	result := domain.AdminEdge{History: entries}
 	edge, err := s.current(ctx, id, true)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) && len(entries) > 0 {
 		return result, nil
 	}
 	if err != nil {

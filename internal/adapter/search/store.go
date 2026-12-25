@@ -34,21 +34,21 @@ func (s *Store) GetQuery(ctx context.Context, id string) (i SearchItem, err erro
 	var results []byte
 
 	if err = s.db.QueryRow(ctx, `
-		SELECT q.id, q.normalized_entity, q.action, q.query, q.searched_at, p.lang, p.id, d.base_url,
-			q.result->'results', NOT COALESCE(e.enabled AND e.kind <> 'person', true) OR (q.searched_at IS NOT NULL AND (q.result IS NULL OR q.result ? 'kept'))
+		SELECT q.research_key IS NOT NULL, q.id, q.normalized_entity, q.action, q.query, q.searched_at, COALESCE(q.research_lang,p.lang), COALESCE(p.id::text,''), COALESCE(d.base_url,''),
+			q.result->'results', NOT COALESCE(e.enabled AND (e.kind <> 'person' AND (q.research_key IS NULL OR e.kind='company')), true) OR (q.searched_at IS NOT NULL AND (q.result IS NULL OR q.result ? 'kept'))
 		FROM discovery_search_queries q
 		LEFT JOIN entities e ON e.key = COALESCE((SELECT key FROM entity_aliases WHERE alias=q.normalized_entity), q.normalized_entity)
-		CROSS JOIN LATERAL (
+		LEFT JOIN LATERAL (
 			SELECT p.id, p.lang, p.domain_id
 			FROM discovery_search_query_posts qp
 			JOIN posts p ON p.id = qp.post_id
 			WHERE qp.query_id = q.id
 			ORDER BY p.created_at
 			LIMIT 1
-		) p
-		JOIN domains d ON d.id = p.domain_id
-		WHERE q.id = $1
-		`, id).Scan(&i.ID, &i.Entity, &i.Action, &i.Query, &i.SearchedAt, &i.Lang, &i.FromPostID, &i.BaseURL, &results, &i.Done); err != nil {
+		) p ON true
+		LEFT JOIN domains d ON d.id = p.domain_id
+		WHERE q.id = $1 AND (p.id IS NOT NULL OR q.research_key IS NOT NULL)
+		`, id).Scan(&i.Research, &i.ID, &i.Entity, &i.Action, &i.Query, &i.SearchedAt, &i.Lang, &i.FromPostID, &i.BaseURL, &results, &i.Done); err != nil {
 		return SearchItem{}, fmt.Errorf("err get search query: %w", err)
 	}
 
@@ -71,8 +71,9 @@ func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int) ([]st
 		LEFT JOIN entities e ON e.key = COALESCE((SELECT key FROM entity_aliases WHERE alias=q.normalized_entity), q.normalized_entity)
 		WHERE (q.searched_at IS NULL OR (q.result IS NOT NULL AND NOT q.result ? 'kept'))
 			AND q.next_attempt_at <= now() AND q.created_at > now() - make_interval(days => $1)
-			AND EXISTS (SELECT 1 FROM discovery_search_query_posts qp WHERE qp.query_id = q.id)
-			AND COALESCE(e.enabled AND e.kind <> 'person', true)
+			AND ((q.research_key IS NOT NULL AND q.research_attempts < 3 AND (q.research_attempts=0 OR q.searched_at IS NOT NULL))
+                OR (q.research_key IS NULL AND EXISTS (SELECT 1 FROM discovery_search_query_posts qp WHERE qp.query_id = q.id)))
+			AND COALESCE(e.enabled AND (e.kind <> 'person' AND (q.research_key IS NULL OR e.kind='company')), true)
 		ORDER BY q.searched_at IS NULL,
 			q.action = 'depth',
 			COALESCE(e.focus, false) DESC,
@@ -159,13 +160,15 @@ func (s *Store) SaveKept(ctx context.Context, item SearchItem, kept []int, urls 
 	}
 
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE discovery_search_queries SET result = jsonb_set(result, '{kept}', $2::jsonb) WHERE id = $1`, item.ID, b); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE discovery_search_queries SET result = jsonb_set(result, '{kept}', $2::jsonb)
+            || CASE WHEN research_key IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('urls',coalesce($3::text[],ARRAY[]::text[])) END
+            WHERE id = $1`, item.ID, b, urls); err != nil {
 			return fmt.Errorf("err save kept: %w", err)
 		}
 
 		rows, err := tx.Query(ctx, `
 			INSERT INTO discovery_posts (url, from_post_id, discovery_search_query_id)
-			SELECT u, $2, $3 FROM unnest($1::text[]) AS u
+			SELECT u, NULLIF($2::text,'')::uuid, $3 FROM unnest($1::text[]) AS u
 			WHERE NOT EXISTS (SELECT 1 FROM posts p WHERE p.url = u)
 			ON CONFLICT (url) DO NOTHING
 			RETURNING id
@@ -266,7 +269,7 @@ func LockEvent(ctx context.Context, tx pgx.Tx, entity, action string) error {
 func recentQuery(ctx context.Context, tx pgx.Tx, entity, action string, windowDays int) (id string, found bool, err error) {
 	err = tx.QueryRow(ctx, `
 		SELECT id FROM discovery_search_queries
-		WHERE normalized_entity = $1 AND action = $2 AND created_at > now() - make_interval(days => $3)
+		WHERE research_key IS NULL AND normalized_entity = $1 AND action = $2 AND created_at > now() - make_interval(days => $3)
 		ORDER BY created_at
 		LIMIT 1
 		`, entity, action, windowDays).Scan(&id)

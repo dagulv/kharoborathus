@@ -11,6 +11,7 @@ import (
 	"github.com/PuerkitoBio/goquery"
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/dagulv/kharoborathus/internal/lib/pipeline"
 )
 
 // Older links and pages are stale news.
@@ -82,6 +83,17 @@ func (s *Service) matchSource(ctx context.Context, p domain.RawPost, fromPostID 
 	stale := p.PostedAt != nil && p.PostedAt.Before(time.Now().AddDate(0, 0, -discoveredWindow))
 
 	if stale && !p.Override {
+		if fromPostID == "" {
+			archived, err := s.archive(ctx, p)
+			if err != nil {
+				return p, err
+			}
+			if archived {
+				s.step(ctx, p.ID, domain.StepDateWindow, domain.OutcomeStopped, "outside news window; archived for research", dateIn, map[string]bool{"archived": true})
+				p.Status = domain.StatusRejected
+				return p, pipeline.ErrSkip
+			}
+		}
 		reason := fmt.Sprintf("posted %s, older than %d days", p.PostedAt.Format(time.DateOnly), discoveredWindow)
 		return s.stop(ctx, p, domain.StatusRejected, domain.StepDateWindow, reason, dateIn, nil)
 	}

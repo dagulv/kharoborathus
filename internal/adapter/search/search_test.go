@@ -565,3 +565,40 @@ func TestSearchWorkerResumesPaidResults(t *testing.T) {
 		t.Fatalf("links %d searches %d", n, se.calls)
 	}
 }
+func (*fakeStore) ReserveResearch(context.Context, string) error { return nil }
+
+func TestResearchReservation(t *testing.T) {
+	ctx := t.Context()
+	db := testDB(t)
+	s := NewStore(db)
+	exec(t, db, "INSERT INTO discovery_search_queries(normalized_entity,action,query) VALUES('qbim','depth','orphan')")
+	a := Approval{Company: "qbim", Lang: "sv", Instrument: 2592, Query: "QBIM AB Q-Sales"}
+	id, err := s.QueueResearch(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReserveResearch(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReserveResearch(ctx, id); err == nil {
+		t.Error("redispatched unknown request")
+	}
+	if ready, err := s.ListUnfinished(ctx, 7, 5); err != nil || len(ready) > 0 {
+		t.Fatal(ready, err)
+	}
+	if err = s.SaveResults(ctx, id, searchResults); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err = s.ReserveResearch(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ready, err := s.ListUnfinished(ctx, 7, 5); err != nil || len(ready) > 0 {
+		t.Fatal(ready, err)
+	}
+	exec(t, db, "INSERT INTO entities(key,name,kind) VALUES('qbim','Test','person')")
+	if _, err = s.QueueResearch(ctx, a); err == nil {
+		t.Fatal("person allowed")
+	}
+}

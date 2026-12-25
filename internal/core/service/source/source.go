@@ -12,6 +12,7 @@ import (
 )
 
 type Service struct {
+	HistoryLLM   port.LLM
 	SourceStore  *postgres.SourceStore
 	DomainStore  *postgres.Store
 	RawPostStore *postgres.RawPostStore

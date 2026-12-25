@@ -3,6 +3,7 @@ package discovery
 import "time"
 
 type SearchItem struct {
+	Research   bool
 	ID         string
 	Entity     string
 	Action     string

@@ -203,6 +203,9 @@ type EdgeEndpoint struct {
 }
 
 type EdgeEvidence struct {
+	RawID       string         `json:"rawId,omitempty"`
+	URL         string         `json:"url,omitempty"`
+	ReviewURL   string         `json:"reviewUrl,omitempty"`
 	AssertionID string         `json:"assertionId"`
 	PostID      string         `json:"postId"`
 	Revision    int64          `json:"revision"`

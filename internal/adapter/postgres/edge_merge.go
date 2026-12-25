@@ -15,6 +15,15 @@ import (
 // Both endpoint locks are held. Read old and destination families under one
 // ordered lock set so a simultaneous article cannot race the fold.
 func mergeGraph(ctx context.Context, tx pgx.Tx, from, to string, ids, kinds map[string]string) error {
+	// A verified identity or reviewed endpoint must not silently change owner.
+	var reviewed bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM verified_issuers WHERE company=$1)
+ OR EXISTS(SELECT FROM edges WHERE relation_key='reviewed-research' AND (from_entity=$1 OR to_entity=$1))`, from).Scan(&reviewed); err != nil {
+		return err
+	}
+	if reviewed {
+		return domain.ErrEntityBoundary
+	}
 	if err := validateIdentifierMerge(ctx, tx, from, to, kinds[to]); err != nil {
 		if errors.Is(err, ErrIdentifierConflict) {
 			return domain.ErrEntityBoundary

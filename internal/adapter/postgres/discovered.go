@@ -30,7 +30,7 @@ type Discovered struct {
 
 // FromPost is the post a discovered link was found in.
 func (s *RawPostStore) FromPost(ctx context.Context, id string) (postID string, err error) {
-	if err = s.db.QueryRow(ctx, `SELECT from_post_id FROM discovery_posts WHERE id = $1`, id).Scan(&postID); err != nil {
+	if err = s.db.QueryRow(ctx, `SELECT coalesce(from_post_id::text,'') FROM discovery_posts WHERE id = $1`, id).Scan(&postID); err != nil {
 		return "", fmt.Errorf("err get discovered post %s source post: %w", id, err)
 	}
 
@@ -42,7 +42,7 @@ func (s *RawPostStore) FromPost(ctx context.Context, id string) (postID string, 
 func (s *DiscoveredStore) EnqueuePending(ctx context.Context, windowDays int) (d Discovered, found bool, err error) {
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
-			SELECT id, url, from_post_id, COALESCE(discovery_search_query_id::text, '')
+			SELECT id, url, coalesce(from_post_id::text,''), COALESCE(discovery_search_query_id::text, '')
 			FROM discovery_posts d
 			WHERE status = 'pending' AND created_at > now() - make_interval(days => $1)
 				AND NOT EXISTS (SELECT FROM raw_posts WHERE discovery_post_id = d.id)

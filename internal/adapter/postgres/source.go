@@ -183,6 +183,10 @@ func (s *SourceStore) CreateProposed(ctx context.Context, domainID, url, fromPos
 			return err
 		}
 
+		if fromPostID == "" {
+			return nil
+		} // Query provenance stays on discovery_posts.
+
 		if _, err := tx.Exec(ctx, `INSERT INTO source_discovered_by_post (source_id, post_id) VALUES ($1, $2)`, id, fromPostID); err != nil {
 			return fmt.Errorf("err insert source discovered by post: %w", err)
 		}

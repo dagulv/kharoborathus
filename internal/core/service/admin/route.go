@@ -10,6 +10,8 @@ import (
 	"net/http"
 
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
+	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
+	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/core/service/casework"
 	"github.com/dagulv/kharoborathus/internal/core/service/edges"
 )
@@ -17,13 +19,17 @@ import (
 type resyncFunc func(context.Context, string, bool) (bool, error)
 
 type Stores struct {
-	Cases   *casework.Service
-	Stats   *postgres.StatsStore
-	Sources *postgres.SourceStore
-	Posts   *postgres.PostStore
-	Tags    *postgres.TagStore
-	Logs    *postgres.LogStore
-	Traces  *postgres.TraceStore
+	Reviewers []string
+	Issuers   map[int64]domain.RegistryIssuer
+	Discovery *discovery.Store
+	Approvals map[string]discovery.Approval
+	Cases     *casework.Service
+	Stats     *postgres.StatsStore
+	Sources   *postgres.SourceStore
+	Posts     *postgres.PostStore
+	Tags      *postgres.TagStore
+	Logs      *postgres.LogStore
+	Traces    *postgres.TraceStore
 
 	Categories *postgres.CategoryStore
 	Entities   *postgres.EntityStore
@@ -31,6 +37,15 @@ type Stores struct {
 }
 
 func Routes(mux *http.ServeMux, resync resyncFunc, s Stores, l *slog.Logger) {
+	if s.Entities != nil {
+		evaluationRoutes(mux, s, l)
+	}
+	if s.Entities != nil && len(s.Issuers) > 0 {
+		verificationRoutes(mux, s, l)
+	}
+	if s.Discovery != nil {
+		discoveryRoutes(mux, s, l)
+	}
 	if s.Cases != nil {
 		caseRoutes(mux, s.Cases, l)
 	}

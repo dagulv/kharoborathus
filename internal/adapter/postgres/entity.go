@@ -347,9 +347,10 @@ func (s *EntityStore) ListPublic(ctx context.Context, f domain.EntityFilter) ([]
 			JOIN categories c ON c.key = ct.category AND c.enabled
 			WHERE et.entity = e.key AND c.key = $3
 		))
+		AND ($6 = '' OR strpos(lower(e.name), lower($6)) > 0 OR strpos(e.key, lower($6)) > 0)
 		ORDER BY strength DESC, e.key
 		LIMIT $4 OFFSET $5
-		`, f.Kind, f.Tag, f.Category, f.GetLimit(), f.GetOffset())
+		`, f.Kind, f.Tag, f.Category, f.GetLimit(), f.GetOffset(), f.Search)
 	if err != nil {
 		return nil, fmt.Errorf("err query public entities: %w", err)
 	}
@@ -376,6 +377,15 @@ func (s *EntityStore) GetPublic(ctx context.Context, key string) (domain.PublicE
 		return domain.PublicEntity{}, fmt.Errorf("err get public entity %s: %w", key, err)
 	}
 
+	identities, err := s.db.Query(ctx, `SELECT v.company,e.name,v.ticker,v.instrument,v.isin,v.orgnr,v.registry_url FROM current_issuers v JOIN entities e ON e.key=v.company
+ WHERE v.company=$1 ORDER BY instrument`, e.Key)
+	if err != nil {
+		return e, err
+	}
+	e.VerifiedIssuers, err = pgx.CollectRows(identities, pgx.RowToStructByPos[domain.RegistryIssuer])
+	if err != nil {
+		return e, err
+	}
 	e.Edges, err = NewEdgeStore(s.db).previews(ctx, e.Key, false)
 	if err != nil {
 		return domain.PublicEntity{}, err

@@ -78,7 +78,7 @@ func caseOperation(s *casework.Service, r *http.Request) (any, int, error) {
 			return nil, 400, casework.ErrInput
 		}
 		for _, k := range types {
-			if _, ok := domain.EdgeTypes[k]; !ok {
+			if _, ok := domain.EdgeTypes[k]; !ok && k != "certified_adviser_for" && k != "issuing_agent_for" {
 				return nil, 400, casework.ErrInput
 			}
 		}

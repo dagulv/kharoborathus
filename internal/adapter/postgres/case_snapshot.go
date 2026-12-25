@@ -78,6 +78,8 @@ func (r CaseReader) Families(ctx context.Context, id string) ([]domain.CaseFamil
 	rows, err := r.Tx.Query(ctx, `SELECT DISTINCT a.from_id::text,a.to_id::text,a.type FROM edge_assertions a
  WHERE (a.from_id=$1 OR a.to_id=$1) AND a.recorded_at<=$2 AND a.published_at<=$2
  AND (a.superseded_at IS NULL OR a.superseded_at>$2)
+ UNION SELECT from_id::text,to_id::text,type FROM verified_research
+ WHERE (from_id=$1 OR to_id=$1) AND recorded_at<=$2 AND published_at<=$2
  ORDER BY 3,1,2 LIMIT 101`, id, r.Known)
 	if err != nil {
 		return nil, nil, err
@@ -108,7 +110,13 @@ func (r CaseReader) Families(ctx context.Context, id string) ([]domain.CaseFamil
  WHERE a.from_id=$1 AND a.to_id=$3 AND a.type=$4 AND f.enabled AND t.enabled
  AND a.recorded_at<=$2 AND a.published_at<=$2 AND (a.superseded_at IS NULL OR a.superseded_at>$2)
  AND (a.superseded_at IS NOT NULL OR a.body_digest=encode(sha256(convert_to(p.content,'UTF8')),'hex'))
- ORDER BY a.recorded_at,a.id LIMIT 501`, k.from, r.Known, k.to, k.typ)
+ UNION ALL
+ SELECT a.id::text,a.from_id::text,a.to_id::text,a.type,''::text,'research:'||a.raw_id::text,a.domain_id::text,a.quote,a.digest,
+ a.revision,true,'{}'::jsonb,NULL::date,NULL::date,a.published_at,a.recorded_at,'assert',
+ f.name,f.kind,t.name,t.kind,a.url,a.lang,'','',a.quote
+ FROM verified_research a JOIN entities f ON f.id=a.from_id JOIN entities t ON t.id=a.to_id
+ WHERE a.from_id=$1 AND a.to_id=$3 AND a.type=$4 AND a.recorded_at<=$2 AND a.published_at<=$2
+ ORDER BY 16,1 LIMIT 501`, k.from, r.Known, k.to, k.typ)
 		if err != nil {
 			return nil, nil, err
 		}

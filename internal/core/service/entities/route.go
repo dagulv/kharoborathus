@@ -30,6 +30,7 @@ func listEntities(s Store, l *slog.Logger) http.HandlerFunc {
 		entities, err := s.ListPublic(r.Context(), domain.EntityFilter{
 			Filter: query.Filter{
 				Limit:  q.Get("limit"),
+				Search: q.Get("search"),
 				Offset: q.Get("offset"),
 			},
 			Kind:     q.Get("kind"),

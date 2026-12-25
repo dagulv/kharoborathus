@@ -17,7 +17,7 @@ var topics = []topic{
 	{"ownership", "ownership", "Which capital and voting shares changed?", "owns", "ownership voting", "ägare röster", ""},
 	{"ownership", "leadership", "Who served when?", "board_member_of employed_by founded holds_office", "management board", "ledning styrelse", ""},
 	{"ownership", "insiders", "Check incentives, top ten owners, insider trades over 12 months and short positions", "", "insider incentives short", "insyn incitament blankning", "step3"},
-	{"business_model", "contracts", "Which customers, suppliers and partners are documented?", "supplies partners_with", "customer contract supplier supply agreement", "kund avtal leverantör", ""},
+	{"business_model", "contracts", "Which customers, suppliers and partners are documented?", "supplies partners_with certified_adviser_for issuing_agent_for", "customer contract supplier supply agreement", "kund avtal leverantör", ""},
 	{"business_model", "transactions", "What was announced, agreed or completed?", "acquires invests_in subsidiary_of", "acquisition subsidiary", "förvärv dotterbolag", ""},
 	{"business_model", "economics", "What is recurring, concentrated or capital intensive?", "", "recurring segment margin revenue", "återkommande segment marginal omsättning", "step3"},
 	{"market", "competitors", "Which competitors are named?", "competes_with", "competitors competition", "konkurrenter konkurrens", ""},

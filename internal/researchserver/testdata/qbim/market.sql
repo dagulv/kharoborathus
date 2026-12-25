@@ -1,0 +1,4 @@
+CREATE TABLE current_instruments AS SELECT 2592 ins_id,'QBIM AB' AS name,'QBIM' ticker,'SE0025667009' isin,1 sector_id,1 branch_id,1 market_id,'SEK' price_currency,'SEK' report_currency,'fixture' AS source,DATE '2025-01-02' observed_at;
+CREATE TABLE prices AS SELECT 2592 ins_id,'fixture' AS source,DATE '2025-01-02' observed_at,DATE '2025-01-01' AS day,1 AS open,1 AS high,1 AS low,1 AS close,0 volume;
+CREATE TABLE insiders(ins_id int,source varchar,observed_at date,transaction_date date,verification_date date,transaction_type varchar,shares int,price int,amount int,currency varchar,ordinal int);
+CREATE TABLE reports AS SELECT 2592 ins_id,'fixture' AS source,DATE '2025-01-02' observed_at,'Quarter' kind,2024 fiscal_year,4 AS period,DATE '2024-12-31' period_end,DATE '2025-01-01' reported_on,'SEK' currency,123 revenues,2 operating_income,1 eps,3 free_cash_flow,0 net_debt,'{}' payload;

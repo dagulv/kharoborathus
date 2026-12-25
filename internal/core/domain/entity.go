@@ -28,14 +28,15 @@ type Entity struct {
 
 // What the public API shows of an entity. Status, focus and enabled stay internal.
 type PublicEntity struct {
-	Edges    []EdgePreview       `json:"edges,omitzero"`
-	ID       string              `json:"id"`
-	Key      string              `json:"key"`
-	Name     string              `json:"name"`
-	Kind     string              `json:"kind"`
-	Terms    map[string][]string `json:"terms"` // lang to terms
-	Tags     []string            `json:"tags"`
-	Strength int                 `json:"strength"` // Posts relevantly linked in the last 30 days, from any source
+	VerifiedIssuers []RegistryIssuer    `json:"verifiedIssuers,omitempty"`
+	Edges           []EdgePreview       `json:"edges,omitzero"`
+	ID              string              `json:"id"`
+	Key             string              `json:"key"`
+	Name            string              `json:"name"`
+	Kind            string              `json:"kind"`
+	Terms           map[string][]string `json:"terms"` // lang to terms
+	Tags            []string            `json:"tags"`
+	Strength        int                 `json:"strength"` // Posts relevantly linked in the last 30 days, from any source
 }
 
 // An entity a post was linked to.

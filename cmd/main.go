@@ -199,6 +199,7 @@ func app(ctx context.Context) (err error) {
 	syncs := make(chan domain.Source, source.SyncQueue)
 
 	sourceService := source.NewService(&sourceStore, &domainStore, &rawPostStore, extractor, classifier, fetcher.NewPages(pacer), schedule.Always, syncs, calls)
+	sourceService.HistoryLLM = llm
 
 	discovered := source.Discovered{
 		Service: &sourceService,
@@ -239,7 +240,24 @@ func app(ctx context.Context) (err error) {
 		}
 		cases.Live = discovery.CaseSearch{Store: &discoveryStore, Now: time.Now, Brave: searcher, Classifier: privateClassifier}
 	}
-	admin.Routes(protected, sourceService.Resync, admin.Stores{Cases: cases, Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore, Edges: &edgeStore}, l.WithGroup("admin"))
+	approvals, approvalErr := discovery.Approvals(os.Getenv("RESEARCH_QUERIES"))
+	if approvalErr != nil {
+		l.Error("research query approvals disabled", "err", approvalErr)
+	}
+	issuers, err := admin.Issuers(os.Getenv("RESEARCH_ISSUERS"))
+	if err != nil {
+		return err
+	}
+	if file := os.Getenv("RESEARCH_REGISTRY_FILE"); file != "" {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if err = entityStore.ImportRegistry(ctx, data); err != nil {
+			return err
+		}
+	}
+	admin.Routes(protected, sourceService.Resync, admin.Stores{Reviewers: strings.Fields(os.Getenv("RESEARCH_REVIEWER_IDS")), Issuers: issuers, Discovery: &discoveryStore, Approvals: approvals, Cases: cases, Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore, Edges: &edgeStore}, l.WithGroup("admin"))
 
 	adminMux := http.NewServeMux()
 	auth.Routes(adminMux, protected, &userStore, &sessionStore, l.WithGroup("auth"))
