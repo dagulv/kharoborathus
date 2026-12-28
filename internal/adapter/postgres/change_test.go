@@ -575,8 +575,9 @@ func TestFlushScales(t *testing.T) {
 		t.Fatalf("err commit: %v", err)
 	}
 
-	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("commit of %d pending changes took %v, want under 2s", n, took)
+	// A quadratic flush takes over 50s. A loaded CI runner took 4s for a linear one.
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("commit of %d pending changes took %v, want under 10s", n, took)
 	}
 
 	var count, lo, hi int64
