@@ -13,6 +13,10 @@
 
 Migrations 012 through 018 add private research. They run through the same rehearsal and downtime as above. Core keeps running when the issuer registry is missing or invalid and logs the cause. Release lists are read while Brave stays at zero. Turn the registry on in a second release, after its file is on the server. See the [research server guide](../market/research-server.md).
 
+Rehearsed on 2026-12-28 with the production backup from 2026-12-27, 1.8 GB. The seven migrations took 2 to 3 seconds. The new API returned the same posts, events and entities as the old one.
+
+The old API also works on schema 18, so going back needs no restore. Roll back the image with `infra/secrets.sh prod:app infra/haloy.sh rollback api -- <id>`. Do not push a plain revert. It removes migrations 012 through 018, and `migrate` then refuses schema 18. If the old code must be pushed, keep `internal/migrations` as it is.
+
 ## Daily spending
 
 The initial application budget is **$5 per UTC day**, up to $155 over 31 days. It resets at 00:00 UTC. This excludes hosting and any other clients using the same API accounts.
