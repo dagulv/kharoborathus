@@ -5,7 +5,15 @@ infra/tofu/.terraform/
 infra/tofu/*.tfstate*
 infra/tofu/*.tfplan
 infra/tofu/terraform.tfvars
+infra/tofu-research/.terraform/
+infra/tofu-research/*.tfstate*
+# Only covers saved plans with "plan" in the name.
+infra/tofu-research/*plan*
+infra/tofu-research/terraform.tfvars
+infra/tofu-research/terraform.tfvars.json
+infra/tofu-research/*.auto.tfvars*
 infra/secrets/*/vault.open/
+/bin/
 admin/.svelte-kit
 admin/build
 admin/node_modules

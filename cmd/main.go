@@ -116,6 +116,21 @@ func addUser(ctx context.Context) error {
 	return nil
 }
 
+// Returns a nil interface when paid search is off, as searcher may hold a typed nil.
+func searcherFor(se discovery.Searcher, err error, enabled bool, l *slog.Logger) discovery.Searcher {
+	if err != nil {
+		l.Warn("paid search off", "reason", err.Error())
+		return nil
+	}
+
+	if !enabled {
+		l.Info("paid search off", "reason", "zero budget")
+		return nil
+	}
+
+	return se
+}
+
 func app(ctx context.Context) (err error) {
 	env, err := config.Load(true)
 	if err != nil {
@@ -197,8 +212,9 @@ func app(ctx context.Context) (err error) {
 	resultFilter := discovery.NewResultFilter(classifier)
 	searcher, searchErr := discovery.NewBrave(env, statsStore.Transport("brave"))
 	syncs := make(chan domain.Source, source.SyncQueue)
+	pages := fetcher.NewPages(pacer)
 
-	sourceService := source.NewService(&sourceStore, &domainStore, &rawPostStore, extractor, classifier, fetcher.NewPages(pacer), schedule.Always, syncs, calls)
+	sourceService := source.NewService(&sourceStore, &domainStore, &rawPostStore, extractor, classifier, pages, schedule.Always, syncs, calls)
 	sourceService.HistoryLLM = llm
 
 	discovered := source.Discovered{
@@ -248,15 +264,7 @@ func app(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	if file := os.Getenv("RESEARCH_REGISTRY_FILE"); file != "" {
-		data, err := os.ReadFile(file)
-		if err != nil {
-			return err
-		}
-		if err = entityStore.ImportRegistry(ctx, data); err != nil {
-			return err
-		}
-	}
+	importRegistry(ctx, &entityStore, os.Getenv("RESEARCH_REGISTRY_FILE"), l)
 	admin.Routes(protected, sourceService.Resync, admin.Stores{Reviewers: strings.Fields(os.Getenv("RESEARCH_REVIEWER_IDS")), Issuers: issuers, Discovery: &discoveryStore, Approvals: approvals, Cases: cases, Stats: &statsStore, Sources: &sourceStore, Posts: &postStore, Tags: &tagStore, Logs: &logStore, Traces: &traceStore, Categories: &categoryStore, Entities: &entityStore, Edges: &edgeStore}, l.WithGroup("admin"))
 
 	adminMux := http.NewServeMux()
@@ -354,11 +362,6 @@ func app(ctx context.Context) (err error) {
 			})
 
 			g.Go(func() error {
-				if searchErr != nil {
-					l.Warn("search discovery off", "err", searchErr)
-					return nil
-				}
-
 				// Jev filters the results, and ingest could not fetch the kept ones anyway.
 				if classifier == nil {
 					l.Warn("search discovery off", "reason", "no classifier")
@@ -369,11 +372,8 @@ func app(ctx context.Context) (err error) {
 				if err != nil {
 					return err
 				}
-				if !enabled {
-					l.Info("search discovery off", "reason", "zero budget")
-					return nil
-				}
-				return discovery.RunSearch(ctx, &discoveryStore, searcher, resultFilter, l.WithGroup("search"), calls)
+				log := l.WithGroup("search")
+				return discovery.RunSearch(ctx, &discoveryStore, searcherFor(searcher, searchErr, enabled, log), pages, resultFilter, log, calls)
 			})
 
 			return g.Wait()

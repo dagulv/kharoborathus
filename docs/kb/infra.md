@@ -9,8 +9,9 @@ Runs the whole stack on one UpCloud VPS. OpenTofu creates the server and cloud-i
 
 ## Current state
 
-- [infra/tofu](../../infra/tofu) creates the server. It has not been applied or run through `tofu validate` yet.
-- [infra/haloy.yaml](../../infra/haloy.yaml) runs the stack. It passes `haloy validate-config` but has not been deployed.
+- [infra/tofu](../../infra/tofu) created the server. Its encrypted state is kept outside git.
+- [infra/haloy.yaml](../../infra/haloy.yaml) runs the stack, which is live.
+- [infra/tofu-research](../../infra/tofu-research) describes a second, private server for [company research](../market/research-server.md#production-on-upcloud). It has not been created yet.
 - [infra/README.md](../../infra/README.md) lists the first-time steps.
 - [docker-compose.yaml](../../docker-compose.yaml) runs the dev database, with the Swedish dictionary baked into the image. `go run ./cmd migrate` creates the schema.
 
@@ -59,6 +60,7 @@ Haloy's proxy routes by hostname only. It has no path rules, no auth and no comp
 - The site domain serves the public feed at `/`, paged by `GET /posts?after=<post id>` on the Go app at `api:3001` over the `haloy` network. Haloy checks the web app's health at `/healthz`.
 - The Go app uses static naming, so its container is always called `api`. That forces the replace strategy, which also keeps two scrapers from overlapping. Feeds are down for a few seconds per Go deploy. The web app deploys rolling.
 - Responses are not compressed.
+- `RESEARCH_QUERIES` in `haloy.yaml` holds the release lists that [private research](../market/mcp.md) may collect. Allowing a list starts nothing. The issuer registry is a private file at `/srv/kharo-core/registry.json` on the server, mounted read-only. Its lines in `haloy.yaml` stay off until the file exists. Until then every list is rejected.
 
 Deploy:
 

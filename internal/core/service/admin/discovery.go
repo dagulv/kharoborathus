@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -38,7 +39,20 @@ func discoveryRoutes(mux *http.ServeMux, s Stores, l *slog.Logger) {
 		}
 	}
 	mux.HandleFunc("GET "+path+"/{id}", read(s.Discovery.ResearchStatus))
-	mux.HandleFunc("GET "+path+"/{id}/history", read(s.Discovery.History))
+	mux.HandleFunc("GET "+path+"/{id}/history", func(w http.ResponseWriter, r *http.Request) {
+		offset := 0
+		if v := r.URL.Query().Get("offset"); v != "" {
+			var err error
+			offset, err = strconv.Atoi(v)
+			if err != nil || offset < 0 || offset > 1000 {
+				http.Error(w, "invalid offset", 400)
+				return
+			}
+		}
+		read(func(ctx context.Context, id string) (json.RawMessage, error) {
+			return s.Discovery.History(ctx, id, offset)
+		})(w, r)
+	})
 	if len(s.Approvals) > 0 {
 		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
 			var in struct {

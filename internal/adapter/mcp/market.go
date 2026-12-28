@@ -26,8 +26,9 @@ type series struct {
 	Offset     int    `json:"offset,omitempty"`
 }
 type reports struct {
-	Series series `json:"series"`
-	Kind   string `json:"kind" jsonschema:"Quarter or Year or R12"`
+	Series  series `json:"series"`
+	Kind    string `json:"kind" jsonschema:"Quarter or Year or R12"`
+	Undated bool   `json:"undated,omitempty" jsonschema:"Only rows without a report date"`
 }
 
 func marketTools(s *mcp.Server, path string) {
@@ -42,24 +43,30 @@ func marketTools(s *mcp.Server, path string) {
  FROM current_instruments,term WHERE contains(lower(name),needle) OR lower(ticker)=needle OR lower(isin)=needle OR ins_id::varchar=needle
  ORDER BY (lower(ticker)=needle OR lower(isin)=needle OR ins_id::varchar=needle) DESC,ins_id LIMIT 10`, hex.EncodeToString([]byte(term))))
 	})
-	add(s, "get_fundamentals", "Local reports by provider report date. Up to 20 rows. Check currency, units, net sales and observed_at against filings.", false, func(ctx context.Context, in reports) (json.RawMessage, error) {
+	add(s, "get_fundamentals", "Local reports by provider report date. One row per period, up to 20. Do not combine undated with through. Check currency, units, net sales and observed_at against filings.", false, func(ctx context.Context, in reports) (json.RawMessage, error) {
 		switch in.Kind {
 		case "Quarter", "Year", "R12":
 		default:
 			return nil, invalid
 		}
+		where := "kind='" + in.Kind + "' AND "
+		if in.Undated {
+			where += "reported_on IS NULL AND "
+		}
 		return in.Series.read(ctx, path, `SELECT ins_id,source,observed_at,kind,fiscal_year,period,period_end,reported_on,currency,
- revenues,operating_income,eps,free_cash_flow,net_debt,payload FROM reports WHERE kind='`+in.Kind+"' AND ", "reported_on", "fiscal_year DESC,period DESC", 20)
+ revenues,operating_income,eps,free_cash_flow,net_debt,payload FROM reports WHERE `+where,
+			" QUALIFY row_number() OVER (PARTITION BY ins_id,kind,fiscal_year,period ORDER BY observed_at DESC,source)=1",
+			"reported_on", "fiscal_year DESC,period DESC", 20)
 	})
 	add(s, "get_prices", "Local daily OHLC and volume, newest first. Up to 100 rows.", false, func(ctx context.Context, in series) (json.RawMessage, error) {
-		return in.read(ctx, path, "SELECT ins_id,source,observed_at,day,open,high,low,close,volume FROM prices WHERE ", "day", "source", 100)
+		return in.read(ctx, path, "SELECT ins_id,source,observed_at,day,open,high,low,close,volume FROM prices WHERE ", "", "day", "source", 100)
 	})
 	add(s, "get_insiders", "Local trades by verification date, up to 50. Empty coverage is inconclusive.", false, func(ctx context.Context, in series) (json.RawMessage, error) {
-		return in.read(ctx, path, "SELECT ins_id,source,observed_at,transaction_date,verification_date,transaction_type,shares,price,amount,currency FROM insiders WHERE ", "verification_date", "source,ordinal", 50)
+		return in.read(ctx, path, "SELECT ins_id,source,observed_at,transaction_date,verification_date,transaction_type,shares,price,amount,currency FROM insiders WHERE ", "", "verification_date", "source,ordinal", 50)
 	})
 }
 
-func (in series) read(ctx context.Context, path, selectSQL, date, tie string, maxRows int) (json.RawMessage, error) {
+func (in series) read(ctx context.Context, path, selectSQL, qualify, date, tie string, maxRows int) (json.RawMessage, error) {
 	if in.Instrument <= 0 || in.Limit < 0 || in.Limit > maxRows || in.Offset < 0 || in.Offset > 10000 {
 		return nil, invalid
 	}
@@ -74,7 +81,7 @@ func (in series) read(ctx context.Context, path, selectSQL, date, tie string, ma
 		}
 		sql += " AND " + date + " <= DATE '" + d.Format(time.DateOnly) + "'"
 	}
-	return duck(ctx, path, sql+fmt.Sprintf(" ORDER BY %s DESC NULLS LAST,%s LIMIT %d OFFSET %d", date, tie, in.Limit, in.Offset))
+	return duck(ctx, path, sql+qualify+fmt.Sprintf(" ORDER BY %s DESC NULLS LAST,%s LIMIT %d OFFSET %d", date, tie, in.Limit, in.Offset))
 }
 
 func duck(ctx context.Context, path, sql string) (json.RawMessage, error) {

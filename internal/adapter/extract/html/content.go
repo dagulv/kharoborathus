@@ -57,6 +57,7 @@ type extraction struct {
 	Failures []string
 
 	completeProse bool
+	release       bool
 	linkDensity   float64
 	paragraphs    []string
 }
@@ -128,18 +129,40 @@ func contentRule(c *compiledRule, title FieldRule, page []byte) (e extraction) {
 	return e
 }
 
-func contentGeneric(page []byte, title FieldRule) (e extraction) {
+func contentGeneric(page []byte, title FieldRule) extraction {
 	doc, err := parse(page)
 	if err != nil {
 		return extraction{Failures: []string{FailParse}}
 	}
 
+	return genericContent(doc, title)
+}
+
+// releaseDocument parses the page when it holds exactly one release body.
+func releaseDocument(page []byte) (document, bool) {
+	// Spares ordinary pages a second parse.
+	if !bytes.Contains(page, []byte("full-item")) {
+		return document{}, false
+	}
+
+	doc, err := parse(page)
+
+	return doc, err == nil && len(cascadia.QueryAll(doc.body, releaseBody)) == 1
+}
+
+// genericContent consumes doc.
+func genericContent(doc document, title FieldRule) (e extraction) {
 	e.Title = readTitle(doc, title)
 
 	// A short post can have fewer paragraphs than its comments or an author bio.
 	// Only use a unique body, since archive pages can contain many entries.
 	var content *nethtml.Node
 	entries := cascadia.QueryAll(doc.body, entryBody)
+	releases := cascadia.QueryAll(doc.body, releaseBody)
+	if len(releases) == 1 {
+		entries = releases
+	}
+
 	if len(entries) == 1 {
 		content = entries[0]
 		for _, n := range cascadia.QueryAll(content, entryWidgets) {
@@ -157,6 +180,9 @@ func contentGeneric(page []byte, title FieldRule) (e extraction) {
 	}
 
 	output(&e, content)
+	// Releases often end on a web address or attachment names, and short ones are mostly links.
+	e.release = len(releases) == 1
+
 	sanity(&e)
 
 	return e
@@ -164,6 +190,7 @@ func contentGeneric(page []byte, title FieldRule) (e extraction) {
 
 var (
 	entryBody      = cascadia.MustCompile(".entry-content, .wp-block-post-content")
+	releaseBody    = cascadia.MustCompile("article.full-item > .content.s-beq, article.full-item > .content.s-mfn")
 	entryWidgets   = cascadia.MustCompile(".sharedaddy, .jp-relatedposts, #jp-relatedposts, .wp-block-comments, .comments-area")
 	headline       = mustParse("h1")
 	publishedTime  = mustParse("time[datetime]")
@@ -297,7 +324,7 @@ func sanity(e *extraction) {
 		return
 	}
 
-	if e.linkDensity >= maxLinkDensity {
+	if e.linkDensity >= maxLinkDensity && !e.release {
 		e.Failures = append(e.Failures, FailLinkDensity)
 	}
 
@@ -316,7 +343,7 @@ func sanity(e *extraction) {
 		}
 	}
 
-	if !terminated(e.Text) && !e.completeProse {
+	if !terminated(e.Text) && !e.completeProse && !e.release {
 		e.Failures = append(e.Failures, FailUnterminated)
 	}
 }

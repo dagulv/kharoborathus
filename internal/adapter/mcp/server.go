@@ -24,6 +24,10 @@ type Options struct {
 type detail struct {
 	ID string `json:"id" jsonschema:"UUID or canonical key for get_entity"`
 }
+type historyRead struct {
+	ID     string `json:"id"`
+	Offset int    `json:"offset,omitempty" jsonschema:"0 to 1000"`
+}
 type page struct {
 	Limit  int `json:"limit,omitempty" jsonschema:"1 to 10"`
 	Offset int `json:"offset,omitempty" jsonschema:"0 to 1000"`
@@ -52,6 +56,10 @@ type events struct {
 }
 type cursor struct {
 	After string `json:"after,omitempty"`
+}
+type decisions struct {
+	Instrument int64  `json:"instrument"`
+	After      string `json:"after,omitempty"`
 }
 type caseRead struct {
 	ID       string `json:"id"`
@@ -187,7 +195,12 @@ func New(api coreapi.Client, o Options) (*mcp.Server, error) {
 		details["get_trace"] = "Inspect private intake steps for a raw post UUID."
 		details["get_raw_post"] = "Read a private raw post by UUID. It may be unreviewed."
 		details["get_private_edge"] = "Read private relationship evidence. Proposals are not accepted facts."
-		details["get_history"] = "Read private historical report and announcement excerpts for one discovery job UUID. Relations are unverified proposals."
+		add(s, "get_history", "Read private historical report and announcement excerpts for one discovery job UUID, ten documents from offset with the total. Relations are unverified proposals.", false, func(ctx context.Context, in historyRead) (json.RawMessage, error) {
+			if in.Offset < 0 || in.Offset > 1000 {
+				return nil, invalid
+			}
+			return c.Call(ctx, "get_history", in.ID, url.Values{"offset": {strconv.Itoa(in.Offset)}}, nil, "")
+		})
 		details["get_discovery"] = "Poll a research job and inspect zero-based retained ranks, intake and public post IDs."
 		list[struct{}](s, c, "list_discovery", "List operator-approved queries keyed by approval hash.")
 		add(s, "get_case", "Read private case status and paged evidence. Supply nextCursor as cursor or select one evidenceId.", false, func(ctx context.Context, in caseRead) (json.RawMessage, error) {
@@ -239,6 +252,12 @@ func New(api coreapi.Client, o Options) (*mcp.Server, error) {
 				return c.Call(ctx, op, "", nil, observation, "")
 			})
 		}
+		add(s, "list_decisions", "List up to 300 relation decisions for one instrument by ID. Pass the last ID as after for the next page. Evaluate first.", false, func(ctx context.Context, in decisions) (json.RawMessage, error) {
+			if in.Instrument <= 0 {
+				return nil, invalid
+			}
+			return c.Call(ctx, "list_decisions", "", url.Values{"instrument": {strconv.FormatInt(in.Instrument, 10)}, "after": {in.After}}, nil, "")
+		})
 	}
 	if o.Reviews {
 		list[struct{}](s, c, "list_verification_reviews", "List unresolved identity and relationship exceptions.")

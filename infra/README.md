@@ -21,6 +21,7 @@ The dev db also builds from `infra/db/Dockerfile`.
 | prod | `kharoborathus/app.yaml` | The dev keys plus `POSTGRES_CONNECTION_STRING` |
 | prod | `kharoborathus/tofu.yaml` | `UPCLOUD_TOKEN`, `TF_VAR_state_passphrase` |
 | prod | `kharoborathus/bunny.yaml` | `BUNNYNET_API_KEY` |
+| prod | `kharoborathus/research.yaml` | The [research server's](../docs/market/research-server.md#create-the-server) keys. Not created yet |
 
 Each file is a Kubernetes `Secret` with the keys under `stringData`. [.sops.yaml](.sops.yaml) encrypts only `data` and `stringData`, so key names stay readable. Nothing here deploys to a cluster.
 
@@ -164,4 +165,4 @@ infra/secrets.sh prod:bunny pnpm dlx @bunny.net/cli@0.19.0 sites deployments pub
 
 ## Private research worker
 
-See the [research server runbook](../docs/market/research-server.md) for the private worker, isolated Market database and UpCloud object storage. The files under research/ are disabled examples. Existing OpenTofu and Haloy targets do not deploy this service.
+See the [research server runbook](../docs/market/research-server.md) for the private worker. It has its own server and OpenTofu state in [tofu-research](tofu-research) and is deployed with [research/deploy.sh](research/deploy.sh). The OpenTofu config and Haloy targets for the news site do not touch it.

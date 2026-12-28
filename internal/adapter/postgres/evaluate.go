@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -28,14 +27,6 @@ type Registry struct {
 	Issuers    []Binding
 }
 
-// Only canonical paths under the registered publisher prefix are eligible.
-func registryOrigin(raw, origin string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || !reference(raw) || !strings.HasPrefix(raw, origin+"/") || strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "%") {
-		return false
-	}
-	return path.Clean(u.Path) == strings.TrimSuffix(u.Path, "/")
-}
 func (s *EntityStore) ImportRegistry(ctx context.Context, data []byte) error {
 	var r Registry
 	if json.Unmarshal(data, &r) != nil || r.Observed.After(time.Now()) || r.MaxAgeDays < 1 || r.MaxAgeDays > 365 || len(r.Issuers) == 0 {
@@ -49,7 +40,7 @@ func (s *EntityStore) ImportRegistry(ctx context.Context, data []byte) error {
 	stocks := map[string]bool{}
 	origins := map[string]string{}
 	for _, v := range r.Issuers {
-		if v.Instrument < 1 || seen[v.Instrument] || stocks[v.ISIN] || !verificationKey.MatchString(v.Company) || !tickerFormat.MatchString(v.Ticker) || !reference(v.RegistryURL) || strings.TrimSpace(v.Name) == "" {
+		if v.Instrument < 1 || seen[v.Instrument] || stocks[v.ISIN] || !verificationKey.MatchString(v.Company) || !tickerFormat.MatchString(v.Ticker) || !policy.Reference(v.RegistryURL) || strings.TrimSpace(v.Name) == "" {
 			return ErrVerification
 		}
 		seen[v.Instrument] = true
@@ -65,13 +56,13 @@ func (s *EntityStore) ImportRegistry(ctx context.Context, data []byte) error {
 			}
 			origins[o] = v.Company
 			u, e := url.Parse(o)
-			if e != nil || !reference(o) || o != "https://"+u.Host+u.EscapedPath() || strings.HasSuffix(o, "/") || strings.Contains(o, "..") {
+			if e != nil || !policy.Reference(o) || o != "https://"+u.Host+u.EscapedPath() || strings.HasSuffix(o, "/") || strings.Contains(o, "..") {
 				return ErrVerification
 			}
 		}
 		keys := map[string]bool{}
 		for _, p := range v.Parties {
-			if !verificationKey.MatchString(p.Key) || p.Key == v.Company || keys[p.Key] || !reference(p.URL) || p.Name == "" || (p.Kind != "company" && p.Kind != "person") {
+			if !verificationKey.MatchString(p.Key) || p.Key == v.Company || keys[p.Key] || !policy.Reference(p.URL) || p.Name == "" || (p.Kind != "company" && p.Kind != "person") {
 				return ErrVerification
 			}
 			keys[p.Key] = true
@@ -128,10 +119,15 @@ func registry(ctx context.Context, tx pgx.Tx, in domain.Evaluation, legacy domai
 	return v, &digest, "", nil
 }
 
+const (
+	decisionColumns  = `id,fingerprint,coalesce(edge_id::text,''),resolution IS NOT NULL,CASE resolution WHEN 'accept' THEN 'verified' WHEN 'reject' THEN 'rejected' ELSE outcome END,reason`
+	currentRelations = `FROM research_decisions WHERE instrument=$1 AND fact<>'issuer' AND superseded_at IS NULL`
+)
+
 func decide(ctx context.Context, tx pgx.Tx, fact string, a assessment, reg *string, out, reason string, extra any) (domain.Decision, error) {
 	d := domain.Decision{Outcome: out, Reason: reason, Fingerprint: domain.CaseHash([]any{policy.Version, a, reg, out, reason, extra})}
 	var old, fp string
-	err := tx.QueryRow(ctx, `SELECT id,fingerprint,coalesce(edge_id::text,''),resolution IS NOT NULL,CASE resolution WHEN 'accept' THEN 'verified' WHEN 'reject' THEN 'rejected' ELSE outcome END,reason FROM research_decisions WHERE instrument=$1 AND fact=$2 AND superseded_at IS NULL FOR UPDATE`, a.Input.Instrument, fact).Scan(&old, &fp, &d.Edge, &d.Human, &d.Outcome, &d.Reason)
+	err := tx.QueryRow(ctx, `SELECT `+decisionColumns+` FROM research_decisions WHERE instrument=$1 AND fact=$2 AND superseded_at IS NULL FOR UPDATE`, a.Input.Instrument, fact).Scan(&old, &fp, &d.Edge, &d.Human, &d.Outcome, &d.Reason)
 	if err == nil && fp == d.Fingerprint {
 		d.ID = old
 		d.Reused = true
@@ -247,6 +243,43 @@ func (s *EntityStore) Evaluate(ctx context.Context, in domain.Evaluation, legacy
 	return
 }
 
+func (s *EntityStore) EvaluateRelations(ctx context.Context, in domain.Evaluation, legacy domain.RegistryIssuer) (domain.Evaluated, error) {
+	ds, err := s.Evaluate(ctx, in, legacy, true)
+	if err != nil {
+		return domain.Evaluated{}, fmt.Errorf("evaluate relations: %w", err)
+	}
+	// A repeated claim reuses the decision this call just made.
+	seen := map[string]bool{}
+	reused := []string{}
+	for _, d := range ds {
+		if d.Reused && !seen[d.ID] {
+			reused = append(reused, d.ID)
+		}
+		seen[d.ID] = true
+	}
+	var out domain.Evaluated
+	if err = s.db.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE id=ANY($2::uuid[])) `+currentRelations, in.Instrument, reused).Scan(&out.Total, &out.Reused); err != nil {
+		return domain.Evaluated{}, fmt.Errorf("count relation decisions: %w", err)
+	}
+	return out, nil
+}
+
+// Decisions does not filter stale rows. Evaluate first.
+func (s *EntityStore) Decisions(ctx context.Context, instrument int64, after string) ([]domain.Decision, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+decisionColumns+` `+currentRelations+` AND id>coalesce(nullif($2,'')::uuid,'00000000-0000-0000-0000-000000000000') ORDER BY id LIMIT 300`, instrument, after)
+	if err != nil {
+		return nil, fmt.Errorf("query relation decisions: %w", err)
+	}
+	ds, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (d domain.Decision, err error) {
+		err = row.Scan(&d.ID, &d.Fingerprint, &d.Edge, &d.Human, &d.Outcome, &d.Reason)
+		return d, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read relation decisions: %w", err)
+	}
+	return ds, nil
+}
+
 type claim struct {
 	assessment
 	state, group, fact string
@@ -291,12 +324,12 @@ func assessRelations(ctx context.Context, tx pgx.Tx, in domain.Evaluation, v Bin
 		r.ReviewURL = ""
 		r.CounterpartyKey = ""
 		other, issuer := r.From, r.To
-		if strings.EqualFold(r.From, v.Name) || strings.EqualFold(r.From, v.Ticker) {
+		if policy.IssuerName(r.From, v.Company, v.Ticker, v.Name) {
 			other, issuer = r.To, r.From
 		}
 		trusted := false
 		for _, o := range v.Origins {
-			if registryOrigin(c.URL, o) {
+			if policy.Origin(c.URL, o) {
 				trusted = true
 			}
 		}
@@ -317,12 +350,12 @@ func assessRelations(ctx context.Context, tx pgx.Tx, in domain.Evaluation, v Bin
 		}
 		if c.state != "rejected" {
 			switch {
-			case !trusted || !reference(c.URL) || matches == 0:
+			case !trusted || !policy.Reference(c.URL) || matches == 0:
 				c.state = "insufficient"
 			case matches > 1:
 				c.state = "ambiguous"
 				r.CounterpartyKey = ""
-			case !strings.EqualFold(issuer, v.Name) && !strings.EqualFold(issuer, v.Ticker):
+			case !policy.IssuerName(issuer, v.Company, v.Ticker, v.Name):
 				c.state = "rejected"
 			default:
 				if _, _, _, e := reviewedEndpoints(*r, v.Company, v.Ticker, v.Name); e != nil && c.state != "denied" {

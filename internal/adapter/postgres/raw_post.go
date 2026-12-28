@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/lib/database"
 	"github.com/jackc/pgx/v5"
@@ -18,6 +19,8 @@ const (
 	duplicateWindowDays  = 7
 	maxDuplicateDistance = 3
 )
+
+const listLinks = discovery.ListLinks
 
 const rawPostColumns = `
 	id,
@@ -79,11 +82,21 @@ func enqueue(ctx context.Context, q interface {
 		)
 		INSERT INTO raw_posts (source_id, discovery_post_id, url, lang, domain_id, content)
 		SELECT NULLIF($2, '')::uuid, NULLIF($3, '')::uuid, $4, $5, d.id, $6 FROM d
+		-- A redirect moved the list's row away, so this address would get a public one.
+		WHERE NOT EXISTS (
+			SELECT FROM `+listLinks+` AND p.url = $4
+				AND EXISTS (SELECT FROM raw_posts r WHERE r.discovery_post_id = p.id AND r.url <> $4)
+		)
 		ON CONFLICT (url) DO UPDATE
 		SET status = 'pending', revision_at = now(), revision = raw_posts.revision + 1,
 			retry_count = 0, last_error = NULL, next_attempt_at = now(), duplicate_of = NULL, urgency = NULL,
-			content = EXCLUDED.content, manual_override = false, source_id = EXCLUDED.source_id,
-			discovery_post_id = EXCLUDED.discovery_post_id, lang = EXCLUDED.lang, domain_id = EXCLUDED.domain_id
+			content = EXCLUDED.content, manual_override = false, lang = EXCLUDED.lang, domain_id = EXCLUDED.domain_id,
+			-- A release list's link keeps the row private, whoever finds the address again.
+			(source_id, discovery_post_id) = (
+				SELECT CASE WHEN listed THEN raw_posts.source_id ELSE EXCLUDED.source_id END,
+					CASE WHEN listed THEN raw_posts.discovery_post_id ELSE EXCLUDED.discovery_post_id END
+				FROM (SELECT EXISTS (SELECT FROM `+listLinks+` AND p.id = raw_posts.discovery_post_id) AS listed) l
+			)
 		WHERE raw_posts.content IS NULL AND raw_posts.status IN ('failed', 'missing')
 		RETURNING `+rawPostColumns,
 		baseURL, c.SourceID, c.DiscoveryPostID, c.URL, c.Lang, feed,

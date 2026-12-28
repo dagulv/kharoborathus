@@ -3,12 +3,12 @@ package postgres
 import (
 	"context"
 	"errors"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
+	policy "github.com/dagulv/kharoborathus/internal/core/service/verification"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -16,11 +16,6 @@ import (
 var ErrVerification = errors.New("identity or evidence could not be verified")
 var executiveRole = regexp.MustCompile(`\b(vd|ceo)\b`)
 var verificationKey = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,99}$`)
-
-func reference(s string) bool {
-	u, err := url.Parse(s)
-	return err == nil && len(s) <= 1000 && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == ""
-}
 
 // Caller holds the sorted entity locks. Do not silently adopt a colliding
 // key, alias, homonym, disabled node or identity of another kind.
@@ -62,7 +57,7 @@ func (s *EntityStore) VerifyIssuer(ctx context.Context, v domain.RegistryIssuer,
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error { return verifyIssuer(ctx, tx, v, d, nil) })
 }
 func verifyIssuer(ctx context.Context, tx pgx.Tx, v domain.RegistryIssuer, d domain.DirectoryIdentity, decision *string) error {
-	if v.Instrument != d.Instrument || v.Instrument <= 0 || v.ISIN != d.ISIN || v.Ticker != d.Ticker || !tickerFormat.MatchString(v.Ticker) || !reference(v.RegistryURL) || strings.TrimSpace(d.Source) == "" || len(d.Source) > 500 {
+	if v.Instrument != d.Instrument || v.Instrument <= 0 || v.ISIN != d.ISIN || v.Ticker != d.Ticker || !tickerFormat.MatchString(v.Ticker) || !policy.Reference(v.RegistryURL) || strings.TrimSpace(d.Source) == "" || len(d.Source) > 500 {
 		return ErrVerification
 	}
 	keys := []IdentifierKey{{Scheme: "isin", Value: v.ISIN}, {Scheme: "orgnr", Namespace: "SE", Value: v.OrgNr}}
@@ -107,7 +102,7 @@ func verifyIssuer(ctx context.Context, tx pgx.Tx, v domain.RegistryIssuer, d dom
 // subscription commitments, guarantees, anonymous buyers or completed deals.
 func reviewedEndpoints(r domain.RelationReview, company, ticker, name string) (family, string, string, error) {
 	issuer := func(s string) bool {
-		return strings.EqualFold(s, ticker) || strings.EqualFold(s, name) || strings.EqualFold(s, ticker+" Aktiebolag") || strings.EqualFold(s, strings.ReplaceAll(company, "_", " "))
+		return policy.IssuerName(s, company, ticker, name)
 	}
 	var zero family
 	if issuer(r.From) == issuer(r.To) || r.CounterpartyKey == company {
@@ -159,7 +154,7 @@ func (s *EntityStore) PromoteResearch(ctx context.Context, r domain.RelationRevi
 	return edge, err
 }
 func promote(ctx context.Context, tx pgx.Tx, r domain.RelationReview, decision *string, edge *string) error {
-	if uuid.Validate(r.RawID) != nil || r.Revision < 1 || len(r.Digest) != 64 || (decision == nil && !reference(r.ReviewURL)) || !verificationKey.MatchString(r.CounterpartyKey) {
+	if uuid.Validate(r.RawID) != nil || r.Revision < 1 || len(r.Digest) != 64 || (decision == nil && !policy.Reference(r.ReviewURL)) || !verificationKey.MatchString(r.CounterpartyKey) {
 		return ErrVerification
 	}
 

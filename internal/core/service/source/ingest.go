@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
@@ -58,7 +59,8 @@ func (s *Service) fetch(ctx context.Context, p domain.RawPost) (domain.RawPost, 
 	output := map[string]any{"bytes": len(page), "finalUrl": finalURL, "feedChars": len(p.Content)}
 
 	if err != nil && p.Content == "" {
-		return s.stop(ctx, p, domain.StatusFailed, domain.StepFetch, "fetch failed: "+err.Error(), input, output)
+		p, stopErr := s.stop(ctx, p, domain.StatusFailed, domain.StepFetch, "fetch failed: "+err.Error(), input, output)
+		return p, fmt.Errorf("%w: fetch failed: %v", stopErr, err)
 	}
 
 	reason := ""

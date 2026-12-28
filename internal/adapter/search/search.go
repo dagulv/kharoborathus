@@ -29,21 +29,23 @@ type searchStore interface {
 	SearchesLastDay(ctx context.Context) (int, error)
 	DepthSearchesLastDay(ctx context.Context) (int, error)
 	ReserveResearch(context.Context, string) error
+	ReleaseOrigin(ctx context.Context, id string) (bool, error)
 	MarkRejected(ctx context.Context, id string) error
 	SaveResults(ctx context.Context, id string, results []SearchResult) error
 	SaveKept(ctx context.Context, item SearchItem, kept []int, urls []string) ([]string, error)
 }
 
 // Only one instance may check the budget and submit a paid search at a time.
-func RunSearch(ctx context.Context, s *Store, se Searcher, f *ResultFilter, l, calls *slog.Logger) error {
+// A nil se collects release lists only.
+func RunSearch(ctx context.Context, s *Store, se Searcher, pages Pages, f *ResultFilter, l, calls *slog.Logger) error {
 	return schedule.Always.Poll(ctx, l, func(ctx context.Context) (bool, error) {
-		return s.nextSearch(ctx, se, f, l, calls)
+		return s.nextSearch(ctx, se, pages, f, l, calls)
 	})
 }
 
-func (s *Store) nextSearch(ctx context.Context, se Searcher, f *ResultFilter, l, calls *slog.Logger) (bool, error) {
+func (s *Store) nextSearch(ctx context.Context, se Searcher, pages Pages, f *ResultFilter, l, calls *slog.Logger) (bool, error) {
 	return s.db.Exclusive(ctx, "search", func() (bool, error) {
-		ids, err := s.ListUnfinished(ctx, dedupeWindow, 1)
+		ids, err := s.ListUnfinished(ctx, dedupeWindow, 1, se == nil)
 		if err != nil || len(ids) == 0 {
 			return false, err
 		}
@@ -51,17 +53,21 @@ func (s *Store) nextSearch(ctx context.Context, se Searcher, f *ResultFilter, l,
 		if _, err = s.db.Exec(ctx, `UPDATE discovery_search_queries SET next_attempt_at = now() + interval '1 minute' WHERE id = $1`, ids[0]); err != nil {
 			return false, err
 		}
-		return true, searchQuery(ctx, s, ids[0], se, f, l, calls)
+		return true, searchQuery(ctx, s, ids[0], se, pages, f, l, calls)
 	})
 }
 
-func searchQuery(ctx context.Context, s searchStore, id string, se Searcher, f *ResultFilter, l, calls *slog.Logger) error {
+func searchQuery(ctx context.Context, s searchStore, id string, se Searcher, pages Pages, f *ResultFilter, l, calls *slog.Logger) error {
 	item, err := s.GetQuery(ctx, id)
 	if err != nil || item.Done {
 		return err
 	}
 
 	il := calls.With("discovery_search_query_id", id)
+
+	if item.Research && ReleaseList(item.Query) {
+		return collectReleases(ctx, s, item, pages, l, il)
+	}
 
 	results := item.Results
 	if item.Research && item.SearchedAt != nil {
@@ -83,6 +89,10 @@ func searchQuery(ctx context.Context, s searchStore, id string, se Searcher, f *
 		return fmt.Errorf("err filter results %s: %w", id, err)
 	}
 
+	return saveKept(ctx, s, item, results, kept, l)
+}
+
+func saveKept(ctx context.Context, s searchStore, item SearchItem, results []SearchResult, kept []int, l *slog.Logger) error {
 	urls := make([]string, len(kept))
 	for i, k := range kept {
 		urls[i] = results[k].URL
@@ -93,12 +103,11 @@ func searchQuery(ctx context.Context, s searchStore, id string, se Searcher, f *
 		kept = []int{}
 	}
 
-	_, err = s.SaveKept(context.WithoutCancel(ctx), item, kept, links.Filter(urls, item.BaseURL))
-	if err != nil {
-		return fmt.Errorf("err save kept %s: %w", id, err)
+	if _, err := s.SaveKept(context.WithoutCancel(ctx), item, kept, links.Filter(urls, item.BaseURL)); err != nil {
+		return fmt.Errorf("err save kept %s: %w", item.ID, err)
 	}
 
-	l.Info("search query", "query", id, "results", len(results), "kept", len(kept))
+	l.Info("search query", "query", item.ID, "results", len(results), "kept", len(kept))
 
 	return nil
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/dagulv/kharoborathus/internal/core/domain"
 	"github.com/dagulv/kharoborathus/internal/core/service/research"
+	"github.com/dagulv/kharoborathus/internal/core/service/verification"
 	"github.com/dagulv/kharoborathus/internal/market"
 	"github.com/jackc/pgx/v5"
 )
@@ -26,6 +27,7 @@ type Request struct {
 	Discover  bool   `json:"discover,omitempty"`
 	Draft     bool   `json:"draft,omitempty"`
 	LocalCase bool   `json:"localCase,omitempty"`
+	Cutoff    string `json:"cutoff,omitempty"`
 }
 type Profile struct {
 	Company, Ticker, ISIN, Lang              string
@@ -33,6 +35,8 @@ type Profile struct {
 	Queries                                  []string
 	AllowDiscovery, AllowDraft, AllowHistory bool
 	Case                                     map[string]any
+	// Names withheld from the model. An empty list keeps the profile's hash.
+	Private []string `json:",omitempty"`
 }
 type Tools interface {
 	Call(context.Context, string, any) (json.RawMessage, error)
@@ -51,6 +55,7 @@ type Server struct {
 	Discover, Cases bool
 	Limit           int
 	Poll, Deadline  time.Duration
+	Now             func() time.Time
 }
 
 var valid = regexp.MustCompile("^[A-Za-z0-9._-]{1,128}$")
@@ -61,7 +66,7 @@ func Profiles(list []Profile) (map[string]Profile, error) {
 		return nil, Invalid
 	}
 	for _, p := range list {
-		if !valid.MatchString(p.Company) || !valid.MatchString(p.Ticker) || p.Instrument <= 0 || len(p.ISIN) != 12 || len(p.Queries) > 5 || len(p.Queries) > 0 && (p.Lang != "sv" && p.Lang != "en") {
+		if !valid.MatchString(p.Company) || !valid.MatchString(p.Ticker) || p.Instrument <= 0 || len(p.ISIN) != 12 || len(p.Private) > 50 || len(p.Queries) > 5 || len(p.Queries) > 0 && (p.Lang != "sv" && p.Lang != "en") {
 			return nil, Invalid
 		}
 		seen := map[string]bool{}
@@ -70,6 +75,12 @@ func Profiles(list []Profile) (map[string]Profile, error) {
 				return nil, Invalid
 			}
 			seen[q] = true
+		}
+		for _, name := range p.Private {
+			name = strings.TrimSpace(name)
+			if len(name) < 2 || len(name) > 150 || verification.IssuerName(name, p.Company, p.Ticker, "") {
+				return nil, Invalid
+			}
 		}
 		for _, alias := range []string{p.Company, p.Ticker} {
 			k := strings.ToLower(alias)
@@ -92,9 +103,21 @@ func (s *Server) Submit(ctx context.Context, r Request) (market.Session, error) 
 	if !valid.MatchString(r.Key) || !valid.MatchString(r.Company) {
 		return market.Session{}, Invalid
 	}
+	if _, e := time.Parse(time.DateOnly, r.Cutoff); r.Cutoff != "" && e != nil {
+		return market.Session{}, Invalid
+	}
 	hash := domain.CaseHash(r)
 	if session, e := s.Queue.Lookup(ctx, r.Key, hash); !errors.Is(e, pgx.ErrNoRows) {
 		return session, e
+	}
+	// After the lookup, so a replay on a later day still finds its session.
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	today := day(now())
+	if r.Cutoff > today || r.LocalCase && r.Cutoff != "" && r.Cutoff < today {
+		return market.Session{}, Invalid
 	}
 	p, ok := s.Profiles[r.Company]
 	if !ok {
@@ -126,6 +149,8 @@ type progress struct {
 	Sources   map[string][]string
 	Cursor    string
 	Page      int
+	Series    int
+	Offset    int
 }
 type Status struct {
 	market.Session
@@ -182,12 +207,11 @@ func (s *Server) Next(ctx context.Context) error {
 	switch {
 	case j.State == "cancelling":
 		w.j.State = "cancelled"
-	case j.Phase == "draft" && j.Launched:
-		w.block("launch_unknown")
 	case domain.CaseHash(s.Profiles[w.r.Company]) != j.ProfileHash || !s.permitted(w.r, w.p):
 		w.block("profile_changed")
 	default:
 		if err := w.step(); err != nil {
+			slog.Error("research step failed", "session", j.ID, "phase", j.Phase, "err", err)
 			w.x.Failures++
 			if w.x.Failures >= 4 {
 				w.block("dependency_unavailable")

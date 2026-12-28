@@ -48,7 +48,7 @@ get_insiders      {"instrument":2592}
 
 Confirm QBIM's ISIN SE0025667009 and check whether Core has a matching company. The instrument number and Core entity key belong to separate namespaces. Use short full-text searches when long queries return nothing. Post and entity pages support limit 1–10 and offset 0–1000. Use a canonical key in `get_entity` as id and in `search_events` as entity. Follow UUIDs into post, event and edge detail. Cite the original URL, date, revision and quote. Keep proposed and accepted evidence separate. Count syndicated reports once.
 
-For reports use Quarter, Year or R12. Limits are 20 reports, 100 prices and 50 insider rows, default 10, offset up to 10000. The inclusive through filter excludes undated rows and uses reported_on, day or verification_date respectively. These views show the current snapshot. Earlier date filters cannot reconstruct what was available then. Inspect observed_at, source, payload, currency and period. Reconcile provider revenues with filing net sales and capitalized development. An empty insider array indicates missing evidence.
+For reports use Quarter, Year or R12. Limits are 20 reports, 100 prices and 50 insider rows, default 10, offset up to 10000. `get_fundamentals` returns one row per period, the latest observed row that matches the filters. The inclusive through filter excludes undated rows and uses reported_on, day or verification_date respectively. `undated` returns only reports without reported_on. It cannot be combined with `through`, since the result is then always empty. These views show the current snapshot. Earlier date filters cannot reconstruct what was available then. Inspect observed_at, source, payload, currency and period. Reconcile provider revenues with filing net sales and capitalized development. An empty insider array indicates missing evidence.
 
 ## Optional discovery without a post
 
@@ -68,13 +68,35 @@ Poll `get_discovery {"id":"<job UUID>"}` at intervals of several seconds. The us
 
 The seven-day cutoff still applies to news. Only the parentless company jobs above can archive historical reports and announcements. Recent articles continue through the usual news checks. Ordinary news queries cannot populate the archive.
 
+### Issuer release lists
+
+A query that starts with `https://` is an issuer's release page. Core reads that page itself instead of searching.
+
+```json
+[{"instrument":2592,"company":"qbim","lang":"sv","query":"https://mfn.se/beq/a/qbim"}]
+```
+
+- The page must be an MFN company page. Other layouts give no releases.
+- The address must equal one of the issuer's `origins` in the [registry](research-server.md#core-preparation), for the same instrument and company. Use no trailing slash and no parameters.
+- Read the site's `robots.txt` before approving. Core does not check it. MFN disallows feeds and JSON, so Core reads only the normal page and skips such links.
+- One approval gives one job per company and UTC day. The next day needs a new submission.
+- Core reads the page once and keeps the newest 60 releases from the last 24 months. Nothing goes to Brave or the result classifier. A list is also read while paid search is off. The classifier must still be configured.
+- Each release is fetched and read by DeepSeek under the normal budget. Expect up to 60 model calls per list. A page that cannot be fetched is tried once, and a later list does not try it again. Its gap shows as `missing_<job>` in the session. Resync it in the admin. A model error is tried up to ten times.
+- An unregistered or expired origin, a failed fetch, a redirect or an empty list ends the job as rejected.
+
+Releases from a list are archived privately, also recent ones. They are never published as news. An address Core already knows from news, a search or a case keeps its first path and its public post. Core reads that page once more and archives a private copy for the job.
+
+In `get_discovery`, `known` shows how that extra reading goes. `pending` means Core will still try. `failed` means it gave up, after three attempts or an unusable page. It is empty in all other cases. Attempts are ten minutes apart. When DeepSeek is unavailable or in its peak hours, Core tries again after an hour and does not count the attempt. The same goes for a used-up daily budget, so a session can pass its poll deadline and need a resume. A list made at least ten minutes after a failure starts over with three attempts. A second submission on the same UTC day is the same list.
+
+A release keeps up to 12 excerpts, other documents four. Core adds up to four sentences with figures on authorisations, share counts and subscriptions when the model leaves them out. It recognises common Swedish and English wordings only. Text after the first 40,000 characters is not read. Documents saved before this version keep their four.
+
 ## Historical research
 
 After a successful fetch and date extraction, an older company result goes through a separate DeepSeek classification under the normal provider budget and schedule. This can incur additional model charges. The supported documents are HTML disclosures and substantive financial results coverage. Search snippets, inaccessible bodies, generic news and undated records cannot substitute for dated evidence. Direct PDF processing is outside this path. Discovery still searches the past year.
 
 The raw news disposition remains rejected. An independent `archived: true` in the intake record indicates successful historical ingestion. Core stores the normalized body, digest, document kind, original publication date, capture time, final URL and revision privately. It checks excerpts against the source text. Proposed roles require named endpoints and supporting excerpts. They can still be wrong. No automatic trust, public events, accepted edges or company creation follows. A local case still needs an eligible company.
 
-On the authenticated operator MCP server call `get_history {"id":"<job UUID>"}` once for each completed job. It returns matching current revisions with excerpts, proposed relations and citation metadata. It excludes blocked domains. Shared URLs are scoped to the same company and instrument. Existing jobs are idempotent. For an older rejected company result from before migration 015, use the existing admin resync without override to fetch a new revision. Migration alone makes no calls.
+On the authenticated operator MCP server call `get_history {"id":"<job UUID>"}` for each completed job. It returns ten documents a page and their `total`. Read the next page with `"offset":10`, up to 1000. Start again if `total` changes between pages. It returns matching current revisions with excerpts, proposed relations and citation metadata. It excludes blocked domains. Shared URLs are scoped to the same company and instrument. Existing jobs are idempotent. For an older rejected company result from before migration 015, use the existing admin resync without override to fetch a new revision. Migration alone makes no calls.
 
 To supply evidence to the query-only harness, save each JSON tool result as a separate file in a private directory. Use the same issuer across all jobs. The following command sends the selected excerpts and other model inputs to DeepSeek. Keep admin credentials out of the harness.
 
@@ -128,4 +150,4 @@ A superseded document, disabled endpoint, blocked domain or retired identifier l
 
 ## Research worker and exception profiles
 
-See the [Step 2 server runbook](research-server.md). KHARO_WORKER=true registers evaluate_company and evaluate_relations against Core migration 017. KHARO_REVIEWS=true adds the three human exception tools on a separate operator instance. These profiles are mutually exclusive. The worker uses authoritative evidence decisions independently of the earlier manual verification tools. Keep the six research-mcp session tools off all model profiles.
+See the [Step 2 server runbook](research-server.md). KHARO_WORKER=true registers evaluate_company, evaluate_relations and list_decisions against Core migration 017. KHARO_REVIEWS=true adds the three human exception tools on a separate operator instance. These profiles are mutually exclusive. The worker uses authoritative evidence decisions independently of the earlier manual verification tools. Keep the six research-mcp session tools off all model profiles.

@@ -18,3 +18,10 @@ func TestRoles(t *testing.T) {
 		}
 	}
 }
+
+// Stored decisions are evaluated again only under a new version.
+func TestVersion(t *testing.T) {
+	if Version != "issuer-v3" {
+		t.Errorf("version = %s, want issuer-v3", Version)
+	}
+}

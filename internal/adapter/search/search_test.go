@@ -3,6 +3,7 @@ package discovery
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -28,6 +29,9 @@ type fakeStore struct {
 	kept       [][]int
 	urls       [][]string
 	savedCtx   error
+	registered bool
+	originErr  error
+	reserved   int
 }
 
 func (s *fakeStore) GetQuery(context.Context, string) (SearchItem, error) { return s.item, nil }
@@ -60,6 +64,10 @@ func (s *fakeStore) SaveKept(_ context.Context, _ SearchItem, kept []int, urls [
 	return urls, nil
 }
 
+func (s *fakeStore) ReleaseOrigin(context.Context, string) (bool, error) {
+	return s.registered, s.originErr
+}
+
 func (s *fakeStore) writes() int { return len(s.rejected) + len(s.saved) + len(s.kept) }
 
 type fakeSearcher struct {
@@ -87,7 +95,7 @@ func testItem() SearchItem {
 
 func runSearch(ctx context.Context, s *fakeStore, se *fakeSearcher, c *fakeClassifier) error {
 	l := slog.New(slog.DiscardHandler)
-	return searchQuery(ctx, s, "q", se, NewResultFilter(c), l, l)
+	return searchQuery(ctx, s, "q", se, nil, NewResultFilter(c), l, l)
 }
 
 func TestSearchSkipsDone(t *testing.T) {
@@ -242,7 +250,7 @@ func TestStoreSearch(t *testing.T) {
 		t.Errorf("item %+v", item)
 	}
 
-	if unfinished, err := s.ListUnfinished(ctx, dedupeWindow, 10); err != nil || !slices.Equal(unfinished, ids[:1]) {
+	if unfinished, err := s.ListUnfinished(ctx, dedupeWindow, 10, false); err != nil || !slices.Equal(unfinished, ids[:1]) {
 		t.Errorf("unfinished before search %v, %v", unfinished, err)
 	}
 
@@ -255,7 +263,7 @@ func TestStoreSearch(t *testing.T) {
 		t.Errorf("saved %+v, %v", saved, err)
 	}
 
-	if unfinished, err := s.ListUnfinished(ctx, dedupeWindow, 10); err != nil || !slices.Equal(unfinished, ids[:1]) {
+	if unfinished, err := s.ListUnfinished(ctx, dedupeWindow, 10, false); err != nil || !slices.Equal(unfinished, ids[:1]) {
 		t.Errorf("unfinished before filter %v, %v", unfinished, err)
 	}
 
@@ -276,7 +284,7 @@ func TestStoreSearch(t *testing.T) {
 		t.Errorf("filtered %+v, %v", filtered, err)
 	}
 
-	if unfinished, err := s.ListUnfinished(ctx, dedupeWindow, 10); err != nil || len(unfinished) != 0 {
+	if unfinished, err := s.ListUnfinished(ctx, dedupeWindow, 10, false); err != nil || len(unfinished) != 0 {
 		t.Errorf("unfinished after filter %v, %v", unfinished, err)
 	}
 
@@ -372,7 +380,7 @@ func TestListUnfinishedPriority(t *testing.T) {
 	}
 
 	store := NewStore(db)
-	got, err := store.ListUnfinished(ctx, dedupeWindow, 10)
+	got, err := store.ListUnfinished(ctx, dedupeWindow, 10, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +432,7 @@ func TestCatchUpOrderRelevant(t *testing.T) {
 	}
 
 	store := NewStore(db)
-	got, err := store.ListUnfinished(ctx, dedupeWindow, 10)
+	got, err := store.ListUnfinished(ctx, dedupeWindow, 10, false)
 	if want := []string{ids["relevant"], ids["noisy"]}; err != nil || !slices.Equal(got, want) {
 		t.Errorf("got %v, %v, want the entity with one link at 80 before the one with two links at 10: %v", got, err, want)
 	}
@@ -440,7 +448,7 @@ func TestSearchHeldBackLogged(t *testing.T) {
 		var buf bytes.Buffer
 		l := slog.New(slog.NewTextHandler(&buf, nil))
 
-		if err := searchQuery(context.Background(), s, "q", &fakeSearcher{}, NewResultFilter(&fakeClassifier{}), l, l); err != nil {
+		if err := searchQuery(context.Background(), s, "q", &fakeSearcher{}, nil, NewResultFilter(&fakeClassifier{}), l, l); err != nil {
 			t.Fatal(err)
 		}
 
@@ -486,7 +494,7 @@ func TestSearchDepthBudget(t *testing.T) {
 	s := &fakeStore{item: depthItem(), depthUsed: 50}
 	se := &fakeSearcher{}
 
-	if err := searchQuery(context.Background(), s, "q", se, NewResultFilter(&fakeClassifier{}), l, l); err != nil || se.calls != 0 || s.writes() != 0 {
+	if err := searchQuery(context.Background(), s, "q", se, nil, NewResultFilter(&fakeClassifier{}), l, l); err != nil || se.calls != 0 || s.writes() != 0 {
 		t.Errorf("err %v, calls %d, writes %d", err, se.calls, s.writes())
 	}
 
@@ -524,7 +532,7 @@ func TestSearchSkipsDisabledEntity(t *testing.T) {
 	se := &fakeSearcher{results: searchResults}
 	l := slog.New(slog.DiscardHandler)
 
-	if err := searchQuery(ctx, &s, id, se, NewResultFilter(&fakeClassifier{}), l, l); err != nil || se.calls != 0 {
+	if err := searchQuery(ctx, &s, id, se, nil, NewResultFilter(&fakeClassifier{}), l, l); err != nil || se.calls != 0 {
 		t.Errorf("err %v, calls %d", err, se.calls)
 	}
 
@@ -541,7 +549,7 @@ func TestSearchWorkerResumesPaidResults(t *testing.T) {
 	s := NewStore(db)
 	se := &fakeSearcher{results: searchResults}
 	l := slog.New(slog.DiscardHandler)
-	work := func() (bool, error) { return s.nextSearch(ctx, se, NewResultFilter(keepNorthvolt()), l, l) }
+	work := func() (bool, error) { return s.nextSearch(ctx, se, nil, NewResultFilter(keepNorthvolt()), l, l) }
 	if _, err := db.Exclusive(ctx, "search", func() (bool, error) {
 		ok, err := work()
 		if ok || err != nil {
@@ -551,7 +559,7 @@ func TestSearchWorkerResumesPaidResults(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := s.nextSearch(ctx, se, NewResultFilter(&fakeClassifier{err: port.ErrUnavailable}), l, l); !ok || err == nil {
+	if ok, err := s.nextSearch(ctx, se, nil, NewResultFilter(&fakeClassifier{err: port.ErrUnavailable}), l, l); !ok || err == nil {
 		t.Fatal(ok, err)
 	}
 	if ok, err := work(); ok || err != nil {
@@ -565,7 +573,10 @@ func TestSearchWorkerResumesPaidResults(t *testing.T) {
 		t.Fatalf("links %d searches %d", n, se.calls)
 	}
 }
-func (*fakeStore) ReserveResearch(context.Context, string) error { return nil }
+func (s *fakeStore) ReserveResearch(context.Context, string) error {
+	s.reserved++
+	return nil
+}
 
 func TestResearchReservation(t *testing.T) {
 	ctx := t.Context()
@@ -583,7 +594,7 @@ func TestResearchReservation(t *testing.T) {
 	if err = s.ReserveResearch(ctx, id); err == nil {
 		t.Error("redispatched unknown request")
 	}
-	if ready, err := s.ListUnfinished(ctx, 7, 5); err != nil || len(ready) > 0 {
+	if ready, err := s.ListUnfinished(ctx, 7, 5, false); err != nil || len(ready) > 0 {
 		t.Fatal(ready, err)
 	}
 	if err = s.SaveResults(ctx, id, searchResults); err != nil {
@@ -594,11 +605,123 @@ func TestResearchReservation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if ready, err := s.ListUnfinished(ctx, 7, 5); err != nil || len(ready) > 0 {
+	if ready, err := s.ListUnfinished(ctx, 7, 5, false); err != nil || len(ready) > 0 {
 		t.Fatal(ready, err)
 	}
 	exec(t, db, "INSERT INTO entities(key,name,kind) VALUES('qbim','Test','person')")
 	if _, err = s.QueueResearch(ctx, a); err == nil {
 		t.Fatal("person allowed")
+	}
+}
+
+func TestHistoryPublishedRoles(t *testing.T) {
+	ctx := t.Context()
+	db := testDB(t)
+	s := NewStore(db)
+
+	exec(t, db, `INSERT INTO research_registry(digest,snapshot,expires_at) VALUES('fixture',
+ '{"Observed":"2026-12-01T00:00:00Z","MaxAgeDays":30,"Issuers":[{"company":"qbim","name":"QBIM AB","ticker":"QBIM","instrument":2592,"Origins":["https://mfn.se/beq/a/qbim"]}]}',
+ now()+interval '1 day')`)
+	exec(t, db, `INSERT INTO domains(base_url) VALUES('https://tradevenue.se'),('https://mfn.se') ON CONFLICT DO NOTHING`)
+
+	archive := func(query, base, url, relations string) (id string) {
+		t.Helper()
+		if err := db.QueryRow(ctx, `INSERT INTO discovery_search_queries(normalized_entity,action,query,research_key,instrument_id,research_lang,result)
+ VALUES('qbim','depth',$1::text,$1::text,2592,'sv',jsonb_build_object('urls',jsonb_build_array($2::text))) RETURNING id`, query, url).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		exec(t, db, `WITH d AS (INSERT INTO discovery_posts(url,discovery_search_query_id) VALUES($2,$1) RETURNING id),
+ r AS (INSERT INTO raw_posts(url,domain_id,lang,status,discovery_post_id)
+  SELECT $2,o.id,'sv','rejected',d.id FROM domains o, d WHERE o.base_url=$3 RETURNING id,revision,url,domain_id)
+ INSERT INTO research_documents(raw_id,revision,query_id,domain_id,url,title,published_at,body,digest,evidence)
+ SELECT id,revision,$1,domain_id,url,'QBIM',now()-interval '30 days','QBIM',repeat('a',64),jsonb_build_object('relations',$4::jsonb) FROM r`,
+			id, url, base, relations)
+		return id
+	}
+	job := archive("news", "https://tradevenue.se", "https://tradevenue.se/a", `[
+ {"from":"Niklas Forsberg","to":"QBIM","type":"employed_by","quote":"q"},
+ {"from":"Niklas Forsberg","to":"United Spaces","type":"board_member_of","quote":"q"},
+ {"from":"Anna Test","to":"QBIM","type":"board_member_of","quote":"q"},
+ {"from":"Anna Test","to":"ACME AB","type":"board_member_of","quote":"q"},
+ {"from":"Eva Test","to":"QBIM","type":"board_member_of","quote":"q"},
+ {"from":"Sara Test","to":"QBIM","type":"board_member_of","quote":"q"},
+ {"from":"QBIM","to":"United Spaces","type":"partners_with","quote":"q"}]`)
+	const release = "https://mfn.se/beq/a/qbim/b"
+	archive("release", "https://mfn.se", release, `[
+ {"from":"NIKLAS FORSBERG","to":"Qbim Aktiebolag","type":"employed_by","quote":"q"},
+ {"from":"Niklas Forsberg","to":"Qbim Aktiebolag","type":"board_member_of","quote":"q"},
+ {"from":"Anna Test","to":"Acme AB","type":"board_member_of","quote":"q"},
+ {"from":"Sara Test","to":"QBIM AB (publ)","type":"board_member_of","quote":"q"},
+ {"from":"Eva Test","to":"QBIM","type":"employed_by","quote":"q"}]`)
+
+	// Keyed by person, type and organisation.
+	relations := func(t *testing.T) map[string]map[string]any {
+		t.Helper()
+		raw, err := s.History(ctx, job, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var h struct {
+			Documents []struct {
+				Evidence struct{ Relations []map[string]any }
+			}
+		}
+		if err := json.Unmarshal(raw, &h); err != nil {
+			t.Fatal(err)
+		}
+		if len(h.Documents) != 1 || len(h.Documents[0].Evidence.Relations) != 7 {
+			t.Fatalf("history %s", raw)
+		}
+		out := map[string]map[string]any{}
+		for _, r := range h.Documents[0].Evidence.Relations {
+			out[fmt.Sprint(r["from"], "/", r["type"], "/", r["to"])] = r
+		}
+		return out
+	}
+	published := func(t *testing.T, key string, want bool) {
+		t.Helper()
+		if r := relations(t)[key]; r["issuerPublished"] != want {
+			t.Errorf("%s: issuerPublished = %v, want %v", key, r["issuerPublished"], want)
+		}
+	}
+
+	published(t, "Niklas Forsberg/employed_by/QBIM", true)
+	published(t, "Niklas Forsberg/board_member_of/United Spaces", false)
+	published(t, "Anna Test/board_member_of/QBIM", false)
+	published(t, "Anna Test/board_member_of/ACME AB", true)
+	published(t, "Eva Test/board_member_of/QBIM", false)
+	published(t, "Sara Test/board_member_of/QBIM", true)
+	if r := relations(t)["QBIM/partners_with/United Spaces"]; r["type"] != "partners_with" {
+		t.Error("partnership missing", r)
+	} else if v, ok := r["issuerPublished"]; ok {
+		t.Error("partnership marked", v)
+	}
+
+	for _, c := range []struct{ name, apply, undo string }{
+		{"expired registry",
+			`UPDATE research_registry SET expires_at=now()-interval '1 second'`,
+			`UPDATE research_registry SET expires_at=now()+interval '1 day'`},
+		{"revised origin document",
+			`UPDATE raw_posts SET revision=revision+1 WHERE url='` + release + `'`,
+			`UPDATE raw_posts SET revision=revision-1 WHERE url='` + release + `'`},
+		{"other instrument",
+			`UPDATE discovery_search_queries SET instrument_id=1 WHERE query='release'`,
+			`UPDATE discovery_search_queries SET instrument_id=2592 WHERE query='release'`},
+		{"other company on the same instrument",
+			`UPDATE discovery_search_queries SET normalized_entity='other' WHERE query='release'`,
+			`UPDATE discovery_search_queries SET normalized_entity='qbim' WHERE query='release'`},
+		{"inactive registry",
+			`UPDATE research_registry SET active=false`,
+			`UPDATE research_registry SET active=true`},
+		{"disabled origin source",
+			`INSERT INTO sources(domain_id,adapter,url) SELECT id,'rss','https://mfn.se/feed' FROM domains WHERE base_url='https://mfn.se'`,
+			`DELETE FROM sources WHERE url='https://mfn.se/feed'`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			published(t, "Niklas Forsberg/employed_by/QBIM", true)
+			exec(t, db, c.apply)
+			published(t, "Niklas Forsberg/employed_by/QBIM", false)
+			exec(t, db, c.undo)
+		})
 	}
 }

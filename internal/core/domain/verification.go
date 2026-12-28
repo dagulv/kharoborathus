@@ -10,6 +10,13 @@ type RegistryIssuer struct {
 	OrgNr       string `json:"orgnr"`
 	RegistryURL string `json:"registryUrl"`
 }
+
+// ResearchTarget is what the research job behind a discovery post asks for.
+type ResearchTarget struct {
+	Company string
+	List    bool
+	Origins []string
+}
 type DirectoryIdentity struct {
 	Instrument int64  `json:"instrument"`
 	ISIN       string `json:"isin"`
@@ -43,6 +50,10 @@ type Decision struct {
 	Edge        string `json:"edgeId,omitempty"`
 	Human       bool   `json:"human,omitempty"`
 	Reused      bool   `json:"reused,omitempty"`
+}
+type Evaluated struct {
+	Total  int `json:"total"`
+	Reused int `json:"reused"`
 }
 type Resolution struct {
 	Candidate string `json:"candidate,omitempty"`

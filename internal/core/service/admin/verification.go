@@ -1,14 +1,17 @@
 package admin
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/dagulv/kharoborathus/internal/adapter/postgres"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
+	"github.com/google/uuid"
 )
 
 func Issuers(raw string) (map[int64]domain.RegistryIssuer, error) {
@@ -70,21 +73,45 @@ func verificationRoutes(mux *http.ServeMux, s Stores, l *slog.Logger) {
 }
 
 func evaluationRoutes(mux *http.ServeMux, s Stores, l *slog.Logger) {
-	for _, op := range []string{"evaluate_company", "evaluate_relations"} {
+	for op, evaluate := range map[string]func(context.Context, domain.Evaluation, domain.RegistryIssuer) (any, error){
+		"evaluate_company": func(ctx context.Context, in domain.Evaluation, legacy domain.RegistryIssuer) (any, error) {
+			return s.Entities.Evaluate(ctx, in, legacy, false)
+		},
+		"evaluate_relations": func(ctx context.Context, in domain.Evaluation, legacy domain.RegistryIssuer) (any, error) {
+			return s.Entities.EvaluateRelations(ctx, in, legacy)
+		},
+	} {
 		mux.HandleFunc("POST /admin/research/"+op, func(w http.ResponseWriter, r *http.Request) {
 			var in domain.Evaluation
 			if readJSON(w, r, &in) != nil {
 				http.Error(w, "invalid evaluation", 400)
 				return
 			}
-			result, e := s.Entities.Evaluate(r.Context(), in, s.Issuers[in.Instrument], op == "evaluate_relations")
+			result, e := evaluate(r.Context(), in, s.Issuers[in.Instrument])
 			if e != nil {
+				l.Error("evaluation failed", "operation", op, "instrument", in.Instrument, "err", e)
 				http.Error(w, "evaluation unavailable", 409)
 				return
 			}
 			writeJSON(w, l, result)
 		})
 	}
+	mux.HandleFunc("GET /admin/research/decisions", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		instrument, err := strconv.ParseInt(q.Get("instrument"), 10, 64)
+		after := q.Get("after")
+		if err != nil || instrument <= 0 || after != "" && (len(after) != 36 || uuid.Validate(after) != nil) {
+			http.Error(w, "invalid instrument or cursor", 400)
+			return
+		}
+		data, err := s.Entities.Decisions(r.Context(), instrument, after)
+		if err != nil {
+			serverError(w, l, "decisions", err)
+			return
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeJSON(w, l, data)
+	})
 	for _, path := range []string{"", "/{id}"} {
 		mux.HandleFunc("GET /admin/research/reviews"+path, func(w http.ResponseWriter, r *http.Request) {
 			data, err := s.Entities.Reviews(r.Context(), r.PathValue("id"))

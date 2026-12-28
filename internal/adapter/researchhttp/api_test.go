@@ -1,6 +1,7 @@
 package researchhttp
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -61,6 +62,29 @@ func TestAPI(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "scratchFreeBytes") {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	unknown := func(want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, metrics)
+		var got struct{ Unknown int }
+		if e := json.Unmarshal(w.Body.Bytes(), &got); e != nil || got.Unknown != want {
+			t.Errorf("unknown = %d, want %d: %v %s", got.Unknown, want, e, w.Body.String())
+		}
+	}
+	unlaunched, e := s.Submit(ctx, rs.Request{Company: "qbim", Key: "unlaunched"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	// A draft input that is too large leaves the gap without a launch.
+	if _, e = db.Exec(ctx, `UPDATE research_sessions SET launched=(id=$1), progress='{"gaps":["draft_unavailable"]}'`, j.ID); e != nil {
+		t.Fatal(e)
+	}
+	unknown(1)
+	// Sessions blocked before the gap existed still count.
+	if _, e = db.Exec(ctx, "UPDATE research_sessions SET reason='launch_unknown' WHERE id=$1", unlaunched.ID); e != nil {
+		t.Fatal(e)
+	}
+	unknown(2)
 	var visits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { visits++; http.Redirect(w, r, "/other", 302) }))
 	defer srv.Close()

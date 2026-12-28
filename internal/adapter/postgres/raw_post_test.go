@@ -844,3 +844,428 @@ func TestUrgentClaimAndResync(t *testing.T) {
 		t.Fatal("stale claim", err)
 	}
 }
+
+// A search can find the address a failed release was redirected to.
+func TestEnqueuePendingRedirectedRelease(t *testing.T) {
+	const (
+		from = "https://a.example/release"
+		to   = "https://a.example/release-new"
+	)
+
+	for _, c := range []struct {
+		name, query string
+		// The first link keeps the raw post, so the search's link has nothing left to do.
+		kept bool
+	}{
+		{"failed list release keeps its link", "https://lists.example/releases/fiktivia", true},
+		{"failed search result is taken over", "Fiktivia AB nyemission", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, s, _ := rawPostDB(t)
+			ctx := t.Context()
+			intake := NewDiscoveredStore(db)
+
+			id := func(sql string, args ...any) (out string) {
+				t.Helper()
+				if err := db.QueryRow(ctx, sql, args...).Scan(&out); err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			link := func(query, url string) string {
+				t.Helper()
+				queryID := id(`INSERT INTO discovery_search_queries (normalized_entity, action, query, research_key, instrument_id, research_lang)
+					VALUES ('fiktivia', 'depth', $1, $2, 1, 'sv') RETURNING id`, query, url)
+				return id(`INSERT INTO discovery_posts (url, discovery_search_query_id) VALUES ($1, $2) RETURNING id`, url, queryID)
+			}
+			status := func(linkID string) string {
+				t.Helper()
+				return id(`SELECT status FROM discovery_posts WHERE id = $1`, linkID)
+			}
+			raw := func(rawID string) domain.RawPost {
+				t.Helper()
+				p, err := s.GetRawPost(ctx, rawID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			fail := func(rawID string) {
+				t.Helper()
+				if err := s.Stop(ctx, raw(rawID), domain.StatusFailed, "fetch failed"); err != nil {
+					t.Fatal(err)
+				}
+				if got := raw(rawID).Status; got != domain.StatusFailed {
+					t.Fatalf("raw status %q", got)
+				}
+			}
+			pending := func() (Discovered, bool) {
+				t.Helper()
+				d, ok, err := intake.EnqueuePending(ctx, 7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return d, ok
+			}
+
+			first := link(c.query, from)
+			d, ok := pending()
+			if !ok || d.ID != first || d.RawID == "" {
+				t.Fatalf("first claim %v, %+v", ok, d)
+			}
+			// An ordinary claim leaves its link waiting for the fetch.
+			if got := raw(d.RawID); got.DiscoveryPostID != first || status(first) != domain.StatusPending {
+				t.Fatalf("first claim: discovery post %q, link status %q", got.DiscoveryPostID, status(first))
+			}
+			rawID := d.RawID
+			if moved, err := s.MoveURL(ctx, raw(rawID), to); err != nil || !moved {
+				t.Fatal("redirect", moved, err)
+			}
+			fail(rawID)
+
+			search := link("Fiktivia AB emission", to)
+			d, ok = pending()
+			if !ok || d.ID != search {
+				t.Fatalf("retry %v, %+v", ok, d)
+			}
+
+			keeper, linkStatus := search, domain.StatusPending
+			if c.kept {
+				keeper, linkStatus = first, domain.StatusDuplicate
+			}
+			if got := raw(rawID); got.Status != domain.StatusPending || got.DiscoveryPostID != keeper {
+				t.Errorf("raw status %q discovery post %q, want pending %q", got.Status, got.DiscoveryPostID, keeper)
+			}
+			if got := status(search); got != linkStatus {
+				t.Errorf("search link %q, want %q", got, linkStatus)
+			}
+			if !c.kept {
+				if d.RawID != rawID {
+					t.Errorf("raw id %q, want %q", d.RawID, rawID)
+				}
+				return
+			}
+
+			if d, ok := pending(); ok {
+				t.Errorf("picked again while the retry runs: %+v", d)
+			}
+			fail(rawID)
+			if d, ok := pending(); ok {
+				t.Errorf("picked again after failing: %+v", d)
+			}
+			if got := status(search); got != domain.StatusDuplicate {
+				t.Errorf("search link %q after failing again", got)
+			}
+		})
+	}
+}
+
+// A redirect stores a list release under another address, which must not make its own address news.
+func TestListAddressAfterRedirect(t *testing.T) {
+	const (
+		from = "https://a.example/release"
+		to   = "https://a.example/release-new"
+		list = "https://lists.example/releases/fiktivia"
+	)
+
+	type fixture struct {
+		db   *database.Database
+		s    RawPostStore
+		feed domain.RawPost
+		// link keeps url for a query. An unapproved query has no research key.
+		link func(t *testing.T, query, url string, approved bool, parent string) string
+	}
+	setup := func(t *testing.T) fixture {
+		t.Helper()
+		db, s, base := rawPostDB(t)
+		return fixture{
+			db: db, s: s,
+			feed: domain.RawPost{URL: from, SourceID: base.SourceID, Lang: "sv", Title: "Feed title", Content: "Feed text"},
+			link: func(t *testing.T, query, url string, approved bool, parent string) (id string) {
+				t.Helper()
+				key := ""
+				if approved {
+					key = url
+				}
+				if err := db.QueryRow(t.Context(), `WITH q AS (
+					INSERT INTO discovery_search_queries (normalized_entity, action, query, research_key, instrument_id, research_lang)
+					VALUES ('fiktivia', 'depth', $1, NULLIF($2::text, ''), CASE WHEN $2::text <> '' THEN 1 END, CASE WHEN $2::text <> '' THEN 'sv' END)
+					RETURNING id)
+					INSERT INTO discovery_posts (url, from_post_id, discovery_search_query_id)
+					SELECT $3, NULLIF($4::text, '')::uuid, id FROM q RETURNING id`, query, key, url, parent).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				return id
+			},
+		}
+	}
+
+	// firstClaim takes the pending link for from, as the discovered worker does.
+	firstClaim := func(t *testing.T, f fixture, linkID string) domain.RawPost {
+		t.Helper()
+		intake := NewDiscoveredStore(f.db)
+		d, ok, err := intake.EnqueuePending(t.Context(), 7)
+		if err != nil || !ok || d.ID != linkID || d.RawID == "" {
+			t.Fatalf("first claim %v, %+v, %v", ok, d, err)
+		}
+		p, err := f.s.GetRawPost(t.Context(), d.RawID)
+		if err != nil || p.URL != from || p.DiscoveryPostID != linkID || p.Status != domain.StatusPending {
+			t.Fatalf("first claim: %+v, %v", p, err)
+		}
+		var status string
+		if err := f.db.QueryRow(t.Context(), `SELECT status FROM discovery_posts WHERE id = $1`, linkID).Scan(&status); err != nil || status != domain.StatusPending {
+			t.Fatalf("link status %q, %v", status, err)
+		}
+		return p
+	}
+
+	stop := func(status string) func(*testing.T, fixture, domain.RawPost) {
+		return func(t *testing.T, f fixture, p domain.RawPost) {
+			t.Helper()
+			if err := f.s.Stop(t.Context(), p, status, "stopped"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	archive := func(t *testing.T, f fixture, p domain.RawPost) {
+		t.Helper()
+		posted := time.Now()
+		p.Title, p.PostedAt = "t", &posted
+		if ok, err := f.s.ArchiveResearch(t.Context(), p, "body", "digest", map[string]any{}); err != nil || !ok {
+			t.Fatal("archive", ok, err)
+		}
+	}
+
+	// redirected leaves the first claim's row under to, ended.
+	redirected := func(t *testing.T, f fixture, linkID string, end func(*testing.T, fixture, domain.RawPost)) string {
+		t.Helper()
+		p := firstClaim(t, f, linkID)
+		if moved, err := f.s.MoveURL(t.Context(), p, to); err != nil || !moved {
+			t.Fatal("redirect", moved, err)
+		}
+		p.URL = to
+		end(t, f, p)
+		return p.ID
+	}
+
+	row := func(t *testing.T, f fixture, id string) (out string) {
+		t.Helper()
+		if err := f.db.QueryRow(t.Context(), `SELECT to_jsonb(r)::text FROM raw_posts r WHERE id = $1`, id).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	for _, c := range []struct {
+		name, status string
+		end          func(*testing.T, fixture, domain.RawPost)
+	}{
+		{"rejected", domain.StatusRejected, stop(domain.StatusRejected)},
+		{"failed", domain.StatusFailed, stop(domain.StatusFailed)},
+		{"missing", domain.StatusMissing, stop(domain.StatusMissing)},
+		{"archived", domain.StatusRejected, archive},
+	} {
+		for _, caller := range []string{"feed", "search"} {
+			t.Run(c.name+" list release found by a "+caller, func(t *testing.T) {
+				f := setup(t)
+				id := redirected(t, f, f.link(t, list, from, true, ""), c.end)
+
+				incoming := f.feed
+				if caller == "search" {
+					incoming = domain.RawPost{URL: from, Lang: "sv", DiscoveryPostID: f.link(t, "Fiktivia AB nyemission", "https://b.example/other", true, "")}
+				}
+				before := row(t, f, id)
+				var status string
+				if err := f.db.QueryRow(t.Context(), `SELECT status FROM raw_posts WHERE id = $1`, id).Scan(&status); err != nil || status != c.status {
+					t.Fatalf("status %q, %v", status, err)
+				}
+
+				if p, ok, err := f.s.EnqueueRawPost(t.Context(), incoming); err != nil || ok {
+					t.Errorf("claimed %v, %+v, %v", ok, p, err)
+				}
+
+				var n int
+				if err := f.db.QueryRow(t.Context(), `SELECT count(*) FROM raw_posts`).Scan(&n); err != nil || n != 1 {
+					t.Errorf("raw posts %d, %v, want 1", n, err)
+				}
+				if after := row(t, f, id); after != before {
+					t.Errorf("redirected row changed:\n%s\n%s", before, after)
+				}
+			})
+		}
+	}
+
+	claimsFrom := func(t *testing.T, f fixture) {
+		t.Helper()
+		p, ok, err := f.s.EnqueueRawPost(t.Context(), f.feed)
+		if err != nil || !ok {
+			t.Fatalf("claimed %v, %v", ok, err)
+		}
+		if p.URL != from || p.SourceID != f.feed.SourceID || p.DiscoveryPostID != "" || p.Status != domain.StatusPending {
+			t.Errorf("got %+v", p)
+		}
+	}
+
+	for _, c := range []struct {
+		name, query     string
+		approved, child bool
+	}{
+		{"ordinary search result", "Fiktivia AB nyemission", true, false},
+		{"list address nobody approved", list, false, false},
+		{"list link found in a post", list, true, true},
+	} {
+		t.Run(c.name+" leaves its old address to a feed", func(t *testing.T) {
+			f := setup(t)
+			parent := ""
+			if c.child {
+				if err := f.db.QueryRow(t.Context(), `INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content)
+					SELECT id, 'https://a.example/from', 'sv', domain_id, 't', 's', 'c' FROM sources RETURNING id`).Scan(&parent); err != nil {
+					t.Fatal(err)
+				}
+			}
+			redirected(t, f, f.link(t, c.query, from, c.approved, parent), stop(domain.StatusFailed))
+			claimsFrom(t, f)
+		})
+	}
+
+	t.Run("list link without a row leaves its address to a feed", func(t *testing.T) {
+		f := setup(t)
+		f.link(t, list, from, true, "")
+		claimsFrom(t, f)
+	})
+
+	t.Run("redirected list release leaves other addresses to a feed", func(t *testing.T) {
+		f := setup(t)
+		redirected(t, f, f.link(t, list, from, true, ""), stop(domain.StatusFailed))
+		f.feed.URL = "https://a.example/another"
+		if _, ok, err := f.s.EnqueueRawPost(t.Context(), f.feed); err != nil || !ok {
+			t.Fatalf("claimed %v, %v", ok, err)
+		}
+	})
+}
+
+// A release from a private list stays on its list when something else finds it again.
+func TestFailedReleaseStaysPrivate(t *testing.T) {
+	db, s, base := rawPostDB(t)
+	ctx := t.Context()
+
+	const list = "https://lists.example/releases/fiktivia"
+
+	id := func(sql string, args ...any) (out string) {
+		t.Helper()
+		if err := db.QueryRow(ctx, sql, args...).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	fromPost := id(`INSERT INTO posts (source_id, url, lang, domain_id, title, short_content, content)
+		VALUES ($1, 'https://a.example/from', 'sv', $2, 't', 's', 'c') RETURNING id`, base.SourceID, base.DomainID)
+
+	n := 0
+	// A discovery post kept by a query. No query means a plain link from a post; unapproved means no research key.
+	link := func(query string, approved bool, parent string) domain.RawPost {
+		t.Helper()
+		n++
+
+		queryID := ""
+		if query != "" {
+			key := ""
+			if approved {
+				key = fmt.Sprintf("key-%d", n)
+			}
+			queryID = id(`INSERT INTO discovery_search_queries (normalized_entity, action, query, research_key, instrument_id, research_lang)
+				VALUES ('fiktivia', 'depth', $1, NULLIF($2::text, ''), CASE WHEN $2::text <> '' THEN 1 END, CASE WHEN $2::text <> '' THEN 'sv' END)
+				RETURNING id`, fmt.Sprintf("%s?n=%d", query, n), key)
+		}
+
+		return domain.RawPost{Lang: "sv", DiscoveryPostID: id(`INSERT INTO discovery_posts (url, from_post_id, discovery_search_query_id)
+			VALUES ($1, NULLIF($2::text, '')::uuid, NULLIF($3::text, '')::uuid) RETURNING id`,
+			fmt.Sprintf("https://b.example/link/%d", n), parent, queryID)}
+	}
+
+	feed := domain.RawPost{SourceID: base.SourceID, Lang: "sv", Title: "Feed title", Content: "Feed text"}
+
+	// ended is a raw post whose attempt ended with status, as the article worker leaves it.
+	ended := func(t *testing.T, url, status string, c domain.RawPost) domain.RawPost {
+		t.Helper()
+		c.URL = url
+		p, ok, err := s.EnqueueRawPost(ctx, c)
+		if err != nil || !ok {
+			t.Fatalf("first claim %v, %v", ok, err)
+		}
+		if err := s.Stop(ctx, p, status, "stopped"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetRawPost(ctx, p.ID)
+		if err != nil || got.Status != status {
+			t.Fatalf("status %q, %v", got.Status, err)
+		}
+		return got
+	}
+
+	for i, c := range []struct {
+		name, status    string
+		first, incoming domain.RawPost
+		// The first finder keeps the raw post.
+		kept bool
+	}{
+		{"failed list release found by a feed", domain.StatusFailed, link(list, true, ""), feed, true},
+		{"missing list release found by a feed", domain.StatusMissing, link(list, true, ""), feed, true},
+		{"failed list release found by a search", domain.StatusFailed, link(list, true, ""), link("Fiktivia AB nyemission", true, ""), true},
+		{"ordinary search result", domain.StatusFailed, link("Fiktivia AB nyemission", true, ""), feed, false},
+		{"query with an address further in", domain.StatusFailed, link("Fiktivia "+list, true, ""), feed, false},
+		{"list address nobody approved", domain.StatusFailed, link(list, false, ""), feed, false},
+		{"list link found in a post", domain.StatusFailed, link(list, true, fromPost), feed, false},
+		{"link without a query", domain.StatusMissing, link("", false, fromPost), feed, false},
+		{"feed row found by a list", domain.StatusFailed, feed, link(list, true, ""), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			url := fmt.Sprintf("https://a.example/release/%d", i)
+			first := ended(t, url, c.status, c.first)
+
+			incoming := c.incoming
+			incoming.URL = url
+			want := incoming
+			if c.kept {
+				want = first
+			}
+
+			// Failing again must not give the row away the next time.
+			for attempt := 1; attempt <= 2; attempt++ {
+				again, ok, err := s.EnqueueRawPost(ctx, incoming)
+				if err != nil || !ok {
+					t.Fatalf("attempt %d: claimed %v, %v", attempt, ok, err)
+				}
+				if again.ID != first.ID || again.Status != domain.StatusPending {
+					t.Errorf("attempt %d: id %q status %q", attempt, again.ID, again.Status)
+				}
+				if again.DiscoveryPostID != want.DiscoveryPostID || again.SourceID != want.SourceID {
+					t.Errorf("attempt %d: discovery post %q source %q, want %q %q", attempt, again.DiscoveryPostID, again.SourceID, want.DiscoveryPostID, want.SourceID)
+				}
+				// The new finder's text is what gets ingested.
+				if again.Title != incoming.Title || again.Content != incoming.Content {
+					t.Errorf("attempt %d: title %q content %q", attempt, again.Title, again.Content)
+				}
+				if err := s.Stop(ctx, again, c.status, "stopped"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+
+	t.Run("archived list release is not claimed", func(t *testing.T) {
+		const url = "https://a.example/release/archived"
+		first := ended(t, url, domain.StatusRejected, link(list, true, ""))
+
+		incoming := feed
+		incoming.URL = url
+		if _, ok, err := s.EnqueueRawPost(ctx, incoming); err != nil || ok {
+			t.Fatalf("claimed %v, %v", ok, err)
+		}
+		got, err := s.GetRawPost(ctx, first.ID)
+		if err != nil || got.Status != domain.StatusRejected || got.DiscoveryPostID != first.DiscoveryPostID || got.SourceID != "" {
+			t.Errorf("got %+v, %v", got, err)
+		}
+	})
+}

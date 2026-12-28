@@ -1,0 +1,27 @@
+[Unit]
+Description=Private company research worker
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+# Keep trying while Core is down.
+StartLimitIntervalSec=0
+
+[Service]
+User=research
+Group=research
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/kharo/worker.env
+EnvironmentFile=/etc/kharo/worker.secrets
+ExecStart=/opt/kharo/current/researchd
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+KillMode=control-group
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

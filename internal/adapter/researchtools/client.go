@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dagulv/kharoborathus/internal/adapter/coreapi"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -41,7 +42,7 @@ func (c *Client) connect(ctx context.Context) error {
 	}
 	cmd := exec.Command(c.Path)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "KHARO_WORKER=true", "KHARO_API=" + c.API, "KHARO_DUCKDB=" + c.Duck, "KHARO_ADMIN_SESSION=" + c.Session}
-	names := "find_instrument get_entity evaluate_company evaluate_relations search_posts search_events get_fundamentals get_prices get_insiders list_discovery get_edge get_private_edge"
+	names := "find_instrument get_entity evaluate_company evaluate_relations list_decisions search_posts search_events get_fundamentals get_prices get_insiders list_discovery get_edge get_private_edge"
 	if c.Discovery {
 		cmd.Env = append(cmd.Env, "KHARO_DISCOVERY=true")
 		names += " queue_discovery get_discovery get_history get_raw_post get_trace get_post"
@@ -125,9 +126,24 @@ func (c *Client) Call(ctx context.Context, name string, in any) (json.RawMessage
 	return json.RawMessage(text.Text), nil
 }
 
+func (c *Client) checkSession(ctx context.Context) error {
+	core, err := coreapi.New(c.API)
+	if err != nil {
+		return err
+	}
+	research, err := core.Research(c.Session)
+	if err != nil {
+		return err
+	}
+	return research.CheckSession(ctx)
+}
+
 // Readiness never starts discovery or a model. An active call owns the connection.
 func (c *Client) Ready(ctx context.Context) error {
 	if _, e := os.Stat(c.Duck); e != nil {
+		return e
+	}
+	if e := c.checkSession(ctx); e != nil {
 		return e
 	}
 	if !c.mu.TryLock() {

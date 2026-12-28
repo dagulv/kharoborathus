@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -14,7 +16,7 @@ import (
 	"github.com/dagulv/kharoborathus/internal/adapter/researchstore"
 	discovery "github.com/dagulv/kharoborathus/internal/adapter/search"
 	"github.com/dagulv/kharoborathus/internal/core/domain"
-	"github.com/dagulv/kharoborathus/internal/core/service/research"
+	"github.com/dagulv/kharoborathus/internal/core/service/verification"
 	"github.com/dagulv/kharoborathus/internal/market"
 	"github.com/google/uuid"
 )
@@ -184,18 +186,19 @@ func (w *work) step() error {
 		if e := w.entity(); e != nil {
 			return e
 		}
-		var ds []domain.Decision
-		if e := w.call("evaluate_relations", "decisions", w.issuer(), &ds); e != nil {
+		var evaluated domain.Evaluated
+		if e := w.call("evaluate_relations", "", w.issuer(), &evaluated); e != nil {
 			return e
 		}
-		w.x.Counts = map[string]int{}
+		ds, e := w.decisions(evaluated.Total)
+		if e != nil {
+			return e
+		}
+		w.x.Counts = map[string]int{"reused": evaluated.Reused}
 		w.x.Reviews = nil
 		w.x.Decisions = ds
 		for _, d := range ds {
 			w.x.Counts[d.Outcome]++
-			if d.Reused {
-				w.x.Counts["reused"]++
-			}
 			if d.Human {
 				w.x.Counts["human"]++
 			}
@@ -210,6 +213,8 @@ func (w *work) step() error {
 		w.j.Phase = "snapshot"
 	case "snapshot":
 		return w.snapshot()
+	case "series":
+		return w.series()
 	case "case":
 		if w.x.CaseID == "" {
 			if e := w.entity(); e != nil {
@@ -263,9 +268,40 @@ func (w *work) step() error {
 	return nil
 }
 
+// decisions reads every page in one step. Decisions may change between steps.
+func (w *work) decisions(total int) ([]domain.Decision, error) {
+	// A failed attempt may have saved more pages than this one reads.
+	maps.DeleteFunc(w.x.Evidence, func(k string, _ json.RawMessage) bool { return strings.HasPrefix(k, "decisions-") })
+	ds := []domain.Decision{}
+	after := ""
+	for n := 0; ; n++ {
+		key := fmt.Sprintf("decisions-%03d", n)
+		var page []domain.Decision
+		if err := w.call("list_decisions", key, args{"instrument": w.p.Instrument, "after": after}, &page); err != nil {
+			return nil, fmt.Errorf("err list %s: %w", key, err)
+		}
+		for _, d := range page {
+			if d.ID <= after {
+				return nil, fmt.Errorf("err read %s: decision %q repeats or is out of order: %w", key, d.ID, Invalid)
+			}
+			after = d.ID
+		}
+		ds = append(ds, page...)
+		// Core returns at most 300 decisions per page.
+		if len(page) < 300 {
+			break
+		}
+	}
+	if len(ds) != total {
+		return nil, fmt.Errorf("err read decisions: %d of %d: %w", len(ds), total, Invalid)
+	}
+	return ds, nil
+}
+
 type intake struct {
 	URL, Status, RawID, RawStatus, PublicPostID string
 	Archived                                    bool
+	Known                                       string // Core's attempts to read a stored post: pending, failed or empty
 }
 
 func (w *work) intake() error {
@@ -275,6 +311,8 @@ func (w *work) intake() error {
 			Company, Query, State string
 			Instrument            int64
 			Intake                []intake
+			Results               []json.RawMessage
+			KeptIndexes           []int
 		}
 		if e := w.call("get_discovery", "job-"+j.ID, args{"id": j.ID}, &r); e != nil {
 			return e
@@ -288,11 +326,15 @@ func (w *work) intake() error {
 			if len(r.Intake) == 0 {
 				w.gap("empty_" + j.ID)
 			}
+			list := discovery.ReleaseList(r.Query)
+			if list && len(r.Results) > len(r.KeptIndexes) {
+				w.gap("releases_truncated_" + j.ID)
+			}
 			for _, item := range r.Intake {
-				if item.Archived || item.PublicPostID != "" {
+				if item.Archived || (!list && item.PublicPostID != "") {
 					continue
 				}
-				if item.Status == "pending" || item.RawStatus == "pending" || item.RawStatus == "processing" {
+				if item.Status == "pending" || item.RawStatus == "pending" || item.RawStatus == "processing" || (list && item.Known == "pending") {
 					pending = true
 				} else {
 					w.gap("missing_" + j.ID)
@@ -315,12 +357,20 @@ func (w *work) snapshot() error {
 	if e := w.entity(); e != nil {
 		return e
 	}
-	for _, op := range []string{"search_posts", "search_events"} {
-		if e := w.call(op, op, args{"entity": w.p.Company}, nil); e != nil {
-			return e
-		}
+	if w.past() {
+		w.gap("provider_history_unavailable")
 	}
-	for _, j := range w.x.Jobs {
+	if e := w.search("posts", "postedAt"); e != nil {
+		return e
+	}
+	if e := w.search("events", "latestAt"); e != nil {
+		return e
+	}
+	for i, j := range w.x.Jobs {
+		// History holds the releases' evidence, and the tool rate limit is low.
+		if discovery.ReleaseList(w.p.Queries[i]) {
+			continue
+		}
 		var job struct{ Intake []intake }
 		if e := json.Unmarshal(w.x.Evidence["job-"+j.ID], &job); e != nil {
 			return e
@@ -343,66 +393,128 @@ func (w *work) snapshot() error {
 		if d.Edge == "" || d.Outcome != "verified" {
 			continue
 		}
-		if e := w.call("get_edge", "edge-"+d.Edge, args{"id": d.Edge}, nil); e != nil {
-			if e = w.call("get_private_edge", "private-"+d.Edge, args{"id": d.Edge}, nil); e != nil {
-				w.gap("edge_unavailable")
-			}
-		}
-	}
-	series := args{"instrument": w.p.Instrument, "through": w.j.Created.UTC().Format(time.DateOnly)}
-	for _, op := range []string{"Quarter", "Year", "R12", "get_prices", "get_insiders"} {
-		name, a := op, series
-		if !strings.HasPrefix(op, "get_") {
-			name = "get_fundamentals"
-			a = args{"series": series, "kind": op}
-		}
-		var rows []json.RawMessage
-		if e := w.call(name, op, a, &rows); e != nil {
+		if e := w.edge(d.Edge); e != nil {
 			return e
 		}
-		if len(rows) == 0 {
-			w.gap(op + "_missing")
-		}
-		if len(rows) == 10 {
-			w.gap(op + "_possibly_truncated")
-		}
 	}
-	w.j.Phase = "draft"
-	if w.r.LocalCase {
-		w.j.Phase = "case"
-	}
+	w.j.Phase = "series"
 	return nil
 }
 
 func (w *work) artifact(id, kind string, b []byte) {
 	w.stage = append(w.stage, market.Artifact{ID: id, Kind: kind, Digest: researchstore.Hash(b), Size: len(b), Bytes: b})
 }
-func (w *work) draft() error {
-	var histories []json.RawMessage
-	w.x.Sources = map[string][]string{}
-	seen := map[string]string{}
-	for i, j := range w.x.Jobs {
-		if j.State != "filtered" {
-			continue
+
+// launch stages a paid draft. A failed draft leaves only a gap.
+func (w *work) launch(docs []historyDoc) error {
+	// A worker stopped after Reserve. The provider may have charged already.
+	if w.j.Launched {
+		slog.Error("err draft interrupted after launch", "session", w.j.ID)
+		w.gap("draft_unavailable")
+		return nil
+	}
+	if err := w.entity(); err != nil {
+		return err
+	}
+	if _, err := w.approved(); err != nil {
+		return err
+	}
+	input := w.draftInput
+	if !w.p.AllowHistory {
+		input = func(docs []historyDoc) ([]byte, error) { return w.encodeInput(docs, []historyDoc{}) }
+	}
+	prompt, err := input(docs)
+	if err != nil {
+		slog.Error("err build draft input", "session", w.j.ID, "err", err)
+		w.gap("draft_unavailable")
+		return nil
+	}
+	if err = w.Queue.Reserve(w.ctx, w.j, w.Limit); err != nil {
+		if errors.Is(err, market.ErrIdle) {
+			w.block("budget")
+			return nil
+		}
+		return err
+	}
+	normalized, _ := json.Marshal(args{"prompt": string(prompt), "version": "session-v1"})
+	w.artifact("input", "input", normalized)
+	result, err := w.Runner.Run(w.ctx, prompt)
+	if err == nil && (len(result) > 65536 || !utf8.Valid(result) || len(bytes.TrimSpace(result)) == 0) {
+		err = fmt.Errorf("invalid draft output of %d bytes", len(result))
+	}
+	if err != nil {
+		slog.Error("err run draft", "session", w.j.ID, "err", err)
+		w.gap("draft_unavailable")
+		return nil
+	}
+	draft, _ := json.Marshal(args{"unverifiedDraft": string(result)})
+	w.artifact("draft", "draft", draft)
+	w.gap("draft_citations_unverified")
+	return nil
+}
+
+// history reads a job's documents in pages. Documents may change between pages,
+// so an inconsistent read fails the attempt.
+func (w *work) history(id, query string) ([]historyDoc, error) {
+	var docs []historyDoc
+	total := 0
+	seen := map[string]bool{}
+	// Core refuses a larger offset.
+	for len(docs) <= 1000 {
+		key, a := "history-"+id, args{"id": id}
+		if offset := len(docs); offset > 0 {
+			key = fmt.Sprintf("%s-%d", key, offset)
+			a["offset"] = offset
 		}
 		var h struct {
 			Company, Query string
 			Instrument     int64
-			Documents      []struct {
-				RawID, Digest, Title, Published string
-				Evidence                        struct{ Relations []struct{ Type string } }
-			}
+			Total          int
+			Documents      []historyDoc
 		}
-		key := "history-" + j.ID
-		if e := w.call("get_history", key, args{"id": j.ID}, &h); e != nil {
-			return e
+		if err := w.call("get_history", key, a, &h); err != nil {
+			return nil, fmt.Errorf("err get %s: %w", key, err)
 		}
-		if h.Company != w.p.Company || h.Instrument != w.p.Instrument || h.Query != w.p.Queries[i] {
-			return Forbidden
+		if h.Company != w.p.Company || h.Instrument != w.p.Instrument || h.Query != query {
+			return nil, Forbidden
 		}
-		sensitive := false
+		if len(docs) > 0 && h.Total != total {
+			return nil, fmt.Errorf("err read %s: total changed from %d to %d", key, total, h.Total)
+		}
+		total = h.Total
 		for _, d := range h.Documents {
-			group := d.Published + " " + strings.ToLower(strings.Join(strings.Fields(d.Title), " "))
+			if seen[d.RawID] {
+				return nil, fmt.Errorf("err read %s: document %s repeats", key, d.RawID)
+			}
+			seen[d.RawID] = true
+		}
+		docs = append(docs, h.Documents...)
+		if len(docs) >= total {
+			return docs, nil
+		}
+		if len(h.Documents) == 0 {
+			return nil, fmt.Errorf("err read %s: empty page at %d of %d", key, len(docs), total)
+		}
+	}
+	w.gap("history_incomplete")
+	return docs, nil
+}
+func (w *work) draft() error {
+	var docs []historyDoc
+	w.x.Sources = map[string][]string{}
+	seen := map[string]string{}
+	// An earlier attempt's pages may hold documents since removed.
+	maps.DeleteFunc(w.x.Evidence, func(k string, _ json.RawMessage) bool { return strings.HasPrefix(k, "history-") })
+	for i, j := range w.x.Jobs {
+		if j.State != "filtered" {
+			continue
+		}
+		history, err := w.history(j.ID, w.p.Queries[i])
+		if err != nil {
+			return err
+		}
+		for _, d := range history {
+			group := d.group()
 			hash := d.Digest
 			if prior := seen[group]; prior != "" && d.Title != "" {
 				hash = prior
@@ -411,56 +523,16 @@ func (w *work) draft() error {
 			if !slices.Contains(w.x.Sources[hash], d.RawID) {
 				w.x.Sources[hash] = append(w.x.Sources[hash], d.RawID)
 			}
-			for _, r := range d.Evidence.Relations {
-				if r.Type == "employed_by" || r.Type == "board_member_of" {
-					sensitive = true
-				}
-			}
 		}
-		if sensitive {
-			w.gap("restricted_history")
-		}
-		if w.p.AllowHistory && !sensitive {
-			histories = append(histories, w.x.Evidence[key])
-		}
+		docs = append(docs, history...)
 	}
 	if w.r.Draft {
-		if err := w.entity(); err != nil {
+		if err := w.launch(docs); err != nil {
 			return err
 		}
-		if _, err := w.approved(); err != nil {
-			return err
-		}
-		var input any = w.p.Queries
-		if len(histories) > 0 {
-			input = args{"queries": w.p.Queries, "history": histories}
-		}
-		raw, err := json.Marshal(input)
-		if err != nil {
-			return err
-		}
-		prompt, err := research.QueryPrompt(bytes.NewReader(raw))
-		if err != nil {
-			w.block("invalid_prompt")
+		if w.j.State == "blocked" {
 			return nil
 		}
-		if err = w.Queue.Reserve(w.ctx, w.j, w.Limit); err != nil {
-			if errors.Is(err, market.ErrIdle) {
-				w.block("budget")
-				return nil
-			}
-			return err
-		}
-		result, err := w.Runner.Run(w.ctx, prompt)
-		if err != nil || len(result) > 65536 || !utf8.Valid(result) || len(bytes.TrimSpace(result)) == 0 {
-			w.block("launch_unknown")
-			return nil
-		}
-		draft, _ := json.Marshal(args{"unverifiedDraft": string(result)})
-		normalized, _ := json.Marshal(args{"prompt": string(prompt), "version": "company-v1"})
-		w.artifact("input", "input", normalized)
-		w.artifact("draft", "draft", draft)
-		w.gap("draft_citations_unverified")
 	}
 	// Split only between complete JSON records. Never truncate a source.
 	keys := make([]string, 0, len(w.x.Evidence))
@@ -514,7 +586,7 @@ func (w *work) upload() error {
 	if e != nil {
 		return e
 	}
-	manifest, e := json.Marshal(args{"version": 1, "session": w.j.ID, "cutoff": w.j.Created.UTC(), "request": w.r, "profileHash": w.j.ProfileHash, "instrument": w.p.Instrument, "isin": w.p.ISIN, "summary": w.x.Summary, "decisions": w.x.Decisions, "policy": "issuer-v1", "sources": w.x.Sources, "artifacts": files})
+	manifest, e := json.Marshal(args{"version": 1, "session": w.j.ID, "cutoff": w.through(), "request": w.r, "profileHash": w.j.ProfileHash, "instrument": w.p.Instrument, "isin": w.p.ISIN, "summary": w.x.Summary, "decisions": w.x.Decisions, "policy": verification.Version, "sources": w.x.Sources, "artifacts": files})
 	if e != nil || len(manifest) > researchstore.Limit {
 		return Invalid
 	}

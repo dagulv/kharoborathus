@@ -11,12 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
 
-	"github.com/dagulv/kharoborathus/internal/adapter/harness"
 	api "github.com/dagulv/kharoborathus/internal/adapter/researchhttp"
 	"github.com/dagulv/kharoborathus/internal/adapter/researchstore"
 	"github.com/dagulv/kharoborathus/internal/adapter/researchtools"
@@ -83,16 +80,8 @@ func run() error {
 	}
 	defer tools.Close()
 	s.Tools = tools
-	if env("RESEARCH_DRAFT") == "true" {
-		path := env("RESEARCH_DSH")
-		s.Limit, e = strconv.Atoi(env("RESEARCH_DAILY_LIMIT"))
-		if !prod || e != nil || s.Limit <= 0 || !filepath.IsAbs(path) || env("DEEPSEEK_API_KEY") == "" {
-			return errors.New("drafts require configured production worker and launch limit")
-		}
-		if _, e = exec.LookPath(path); e != nil {
-			return e
-		}
-		s.Runner = harness.Runner{API: tools.API, MCP: tools.Path, DSH: path, Key: env("DEEPSEEK_API_KEY")}
+	if s.Runner, s.Limit, e = draftRunner(env); e != nil {
+		return e
 	}
 	db, e := market.Open(ctx, env("MARKET_DATABASE_URL"))
 	if e != nil {

@@ -43,7 +43,7 @@ Market calculates each simple return as end divided by start minus one. The exam
 Install the tested CLI in a worker environment with Node satisfying the package engine range (`^24.22.3 || >=26.13.1`). Put its executable and the Go binaries on an absolute PATH. Supply `DEEPSEEK_API_KEY` from the worker secret store. The research command sends evidence and tool results to the model provider and incurs API charges.
 
 ```sh
-npm install --prefix "$PWD/bin/harness" @deepseek-ai/dsh@0.3.0-rc.4
+pnpm add --dir "$PWD/bin/harness" @deepseek-ai/dsh@0.3.0-rc.4
 export PATH="$PWD/bin/harness/node_modules/.bin:$PATH"
 research -entity volvo-cars -daily-limit 10
 market -entity volvo-cars
@@ -65,4 +65,4 @@ Market follows public events. It has no provider subscriptions, instrument direc
 
 ## Persistent research sessions
 
-Use the [research server runbook](research-server.md) to submit and recover company research by ID. The operator machine needs only the CLI or jobs MCP client. Install dsh exclusively on the remote production worker when enabling paid drafts.
+Use the [research server runbook](research-server.md) to submit and recover company research by ID. The operator machine needs only the CLI or jobs MCP client. Paid drafts need a runner on the research worker, DeepSeek Harness by default or Claude Code for local drafts.

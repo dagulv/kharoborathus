@@ -59,7 +59,8 @@ func (s *DiscoveredStore) EnqueuePending(ctx context.Context, windowDays int) (d
 		if err != nil {
 			return err
 		}
-		if !ok {
+		// The row may keep an earlier link, which leaves this one with nothing to do.
+		if !ok || p.DiscoveryPostID != d.ID {
 			_, err = tx.Exec(ctx, `
 				UPDATE discovery_posts SET status = 'duplicate', checked_at = now()
 				WHERE id = $1 AND NOT EXISTS (SELECT FROM raw_posts WHERE discovery_post_id = $1)

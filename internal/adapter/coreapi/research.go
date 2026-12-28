@@ -32,6 +32,26 @@ func (c Client) Research(session string) (Research, error) {
 	return Research{c, session}, nil
 }
 
+// CheckSession fails only when Core rejects the session. A Core that is down or slow says nothing about it.
+func (c Research) CheckSession(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", c.base+"/admin/categories", nil)
+	if err != nil {
+		return err
+	}
+	req.AddCookie(&http.Cookie{Name: "session", Value: c.session})
+	res, err := noRedirect.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 401 || res.StatusCode == 403 {
+		return errors.New("Core rejects the admin session")
+	}
+	return nil
+}
+
 // Call accepts operation names, never URLs. Public calls never carry a session.
 func (c Research) Call(ctx context.Context, op, id string, q url.Values, body any, idem string) (json.RawMessage, error) {
 	method := "GET"
@@ -49,6 +69,8 @@ func (c Research) Call(ctx context.Context, op, id string, q url.Values, body an
 	case "evaluate_company", "evaluate_relations":
 		path = "/admin/research/" + op
 		method = "POST"
+	case "list_decisions":
+		path = "/admin/research/decisions"
 	case "list_verification_reviews", "resolve_verification_review":
 		path = "/admin/research/reviews"
 		if op == "resolve_verification_review" {

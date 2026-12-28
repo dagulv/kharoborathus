@@ -1,0 +1,69 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+
+packages:
+  - ufw
+  - unattended-upgrades
+  - postgresql
+  - unzip
+  - xz-utils
+  - rsync
+
+write_files:
+  # sshd keeps the first value it reads, so this must sort before cloud-init's 50-cloud-init.conf.
+  - path: /etc/ssh/sshd_config.d/01-hardening.conf
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      # Ends a session whose client vanished, which also frees the deploy lock.
+      ClientAliveInterval 30
+
+runcmd:
+  # runcmd ignores failures, so the setup runs under set -e and writes the done file last.
+  # Every step can be repeated, so a failed setup can be run again.
+  - - sh
+    - -c
+    - |
+      set -eu
+      rm -f /var/lib/kharo-setup-done
+
+      # The SSH rule comes before enable, or a failure here would lock everyone out.
+      ufw default deny incoming
+      ufw default allow outgoing
+      ufw allow OpenSSH
+      ufw --force enable
+      systemctl restart ssh
+
+      tmp=$(mktemp -d)
+      curl -fsSL --retry 5 https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz -o "$tmp/node.tar.xz"
+      echo "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17  $tmp/node.tar.xz" | sha256sum -c -
+      curl -fsSL --retry 5 https://github.com/duckdb/duckdb/releases/download/v1.5.1/duckdb_cli-linux-amd64.zip -o "$tmp/duckdb.zip"
+      echo "7414b29d4e77ae833ff170a489a59b74331f96d3fde72aa3bb8437dedbcea180  $tmp/duckdb.zip" | sha256sum -c -
+      # The archive's own uid could match the deploy user, who could then change node.
+      install -d -m 755 /opt/node
+      tar -xJf "$tmp/node.tar.xz" -C /opt/node --strip-components=1 --no-same-owner
+      ln -sf /opt/node/bin/node /usr/local/bin/node
+      unzip -q "$tmp/duckdb.zip" -d "$tmp"
+      install -m 755 "$tmp/duckdb" /usr/local/bin/duckdb
+      rm -r "$tmp"
+
+      adduser --system --group research
+      install -d -m 755 /opt/kharo/releases
+      install -d -m 750 -g research /etc/kharo /srv/market
+
+      # Ubuntu's defaults give peer login on the socket and listen on loopback only. The role has no password.
+      sql() { runuser -u postgres -- psql -tAc "$1"; }
+      test "$(sql "SELECT 1 FROM pg_roles WHERE rolname = 'research'")" || runuser -u postgres -- createuser research
+      test "$(sql "SELECT 1 FROM pg_database WHERE datname = 'market'")" || runuser -u postgres -- createdb --owner research market
+      test "$(sql 'SHOW listen_addresses')" = localhost
+
+      firewall=$(ufw status)
+      echo "$firewall" | grep -q '^Status: active'
+      echo "$firewall" | grep -q '^OpenSSH  *ALLOW'
+      ssh=$(sshd -T)
+      for key in permitrootlogin passwordauthentication kbdinteractiveauthentication; do
+        echo "$ssh" | grep -qx "$key no"
+      done
+      touch /var/lib/kharo-setup-done

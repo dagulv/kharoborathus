@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -147,13 +148,15 @@ func TestQueryOnly(t *testing.T) {
 		}
 		ids = append(ids, got)
 	}
-	ready, err := ds.ListUnfinished(ctx, 7, 10)
+	ready, err := ds.ListUnfinished(ctx, 7, 10, false)
 	if err != nil || len(ready) != 3 {
 		t.Fatal(ready, err)
 	}
 	run, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- discovery.RunSearch(run, &ds, provider{}, discovery.NewResultFilter(provider{}), l, l) }()
+	go func() {
+		done <- discovery.RunSearch(run, &ds, provider{}, nil, discovery.NewResultFilter(provider{}), l, l)
+	}()
 	defer func() { stop(); <-done }()
 	deadline := time.Now().Add(10 * time.Second)
 	for _, id := range ids {
@@ -239,6 +242,67 @@ func TestDuckDB(t *testing.T) {
 	}
 	call(t, c, "get_prices", `{"instrument":2592,"through":"x' or true"}`, true)
 	call(t, c, "get_fundamentals", `{"series":{"instrument":2592},"kind":"bad"}`, true)
+}
+
+func TestReportRows(t *testing.T) {
+	if _, err := exec.LookPath("duckdb"); err != nil {
+		t.Skip("DuckDB CLI unavailable")
+	}
+	path := filepath.Join(t.TempDir(), "fixture.duckdb")
+	const fixture = `create table reports as select 162 ins_id,source,observed_at::date observed_at,kind,fiscal_year,period,
+ null::date period_end,reported_on::date reported_on,'SEK' currency,revenues,0 operating_income,0 eps,0 free_cash_flow,0 net_debt,'{}' payload
+ from (values
+ ('Year',2023,5,'a','2026-01-01','2024-02-01',1),
+ ('Year',2023,5,'b','2026-02-01','2024-02-01',2),
+ ('Year',2024,5,'a','2026-01-01','2025-02-01',3),
+ ('Year',2024,5,'b','2026-02-01','2026-11-01',4),
+ ('Year',2025,5,'a','2026-01-01',null,5),
+ ('Quarter',2024,1,'a','2026-01-01','2024-05-01',6),
+ ('Quarter',2024,2,'a','2026-01-01','2024-08-01',7)
+ ) t(kind,fiscal_year,period,source,observed_at,reported_on,revenues)`
+	if b, err := exec.Command("duckdb", "-init", "/dev/null", path, fixture).CombinedOutput(); err != nil {
+		t.Fatal(string(b), err)
+	}
+	c := connect(t, "http://127.0.0.1", Options{DuckDB: path})
+
+	type row struct {
+		Source     string `json:"source"`
+		ObservedAt string `json:"observed_at"`
+		Revenues   int    `json:"revenues"`
+	}
+	read := func(t *testing.T, args string) (rows []row, revenues []int) {
+		t.Helper()
+		if err := json.Unmarshal([]byte(call(t, c, "get_fundamentals", args, false)), &rows); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			revenues = append(revenues, r.Revenues)
+		}
+		return rows, revenues
+	}
+
+	for _, tc := range []struct {
+		name, args string
+		want       []int
+	}{
+		{"latest correction wins", `{"series":{"instrument":162},"kind":"Year"}`, []int{4, 2, 5}},
+		{"later correction keeps earlier row", `{"series":{"instrument":162,"through":"2026-10-02"},"kind":"Year"}`, []int{3, 2}},
+		{"undated only", `{"series":{"instrument":162},"kind":"Year","undated":true}`, []int{5}},
+		{"periods stay apart", `{"series":{"instrument":162},"kind":"Quarter"}`, []int{7, 6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, got := read(t, tc.args); !slices.Equal(got, tc.want) {
+				t.Fatalf("revenues %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("provenance kept", func(t *testing.T) {
+		rows, _ := read(t, `{"series":{"instrument":162},"kind":"Year"}`)
+		if len(rows) == 0 || rows[0].Source != "b" || rows[0].ObservedAt != "2026-02-01" {
+			t.Fatal(rows)
+		}
+	})
 }
 
 func TestRateLimit(t *testing.T) {

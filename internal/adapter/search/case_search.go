@@ -86,7 +86,7 @@ func (c CaseSearch) Search(ctx context.Context, r domain.CaseRun, t domain.CaseT
 			return false, e
 		}
 		if fresh {
-			work, e := c.Store.ListUnfinished(ctx, dedupeWindow, 1)
+			work, e := c.Store.ListUnfinished(ctx, dedupeWindow, 1, false)
 			if e != nil || len(work) > 0 {
 				return false, e
 			}

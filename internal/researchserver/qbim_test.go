@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -52,7 +53,7 @@ type fakeDraft struct{ calls int }
 
 func (f *fakeDraft) Run(_ context.Context, b []byte) ([]byte, error) {
 	f.calls++
-	if !strings.Contains(string(b), "United Spaces") || strings.Contains(string(b), "session=test") {
+	if !strings.Contains(string(b), "United Spaces") || !strings.Contains(string(b), `"revenues":123`) || strings.Contains(string(b), "session=test") {
 		return nil, rs.Invalid
 	}
 	return []byte("Unverified synthetic QBIM report"), nil
@@ -210,7 +211,7 @@ func TestQBIM(t *testing.T) {
 	caseRun := false
 	restarted := false
 	worker := *s
-	for range 32 {
+	for range 48 {
 		session, e := s.Queue.Get(ctx, id)
 		check(e)
 		t.Log(session.Phase, session.State, session.Reason)
@@ -223,7 +224,9 @@ func TestQBIM(t *testing.T) {
 		if session.Phase == "intake" && !started {
 			started = true
 			client.Close()
-			go func() { done <- discovery.RunSearch(run, &ds, provider{}, discovery.NewResultFilter(provider{}), l, l) }()
+			go func() {
+				done <- discovery.RunSearch(run, &ds, provider{}, nil, discovery.NewResultFilter(provider{}), l, l)
+			}()
 			deadline := time.Now().Add(10 * time.Second)
 			for {
 				var n int
@@ -247,7 +250,7 @@ func TestQBIM(t *testing.T) {
 			p := domain.RawPost{ID: d.RawID, URL: d.URL, Title: "QBIM", PostedAt: &published}
 			check(core.QueryRow(ctx, "SELECT domain_id,revision,claim_id FROM raw_posts WHERE id=$1", p.ID).Scan(&p.DomainID, &p.Revision, &p.ClaimID))
 			const quote = "QBIM samarbetar med United Spaces"
-			archived, e = raw.ArchiveResearch(ctx, p, quote, researchstore.Hash([]byte(strings.ToLower(quote))), json.RawMessage(`{"kind":"announcement","relations":[{"from":"QBIM","type":"partners_with","to":"United Spaces","quote":"QBIM samarbetar med United Spaces"}]}`))
+			archived, e = raw.ArchiveResearch(ctx, p, quote, researchstore.Hash([]byte(strings.ToLower(quote))), json.RawMessage(`{"kind":"announcement","relations":[{"from":"QBIM","type":"partners_with","to":"United Spaces","quote":"QBIM samarbetar med United Spaces"},{"from":"Eva Ek","type":"board_member_of","to":"QBIM","quote":"Eva Ek, ledamot, QBIM"}]}`))
 			check(e)
 		}
 		if session.Phase == "case" && rs.Describe(session).CaseID != "" && !caseRun {
@@ -283,6 +286,9 @@ func TestQBIM(t *testing.T) {
 	if !restarted || !archived || !caseRun || runner.calls != 1 || j.ID != id || j.State != "succeeded" || len(j.Jobs) != 3 || len(j.Reviews) != 0 || j.Counts["verified"] != 1 {
 		t.Fatalf("%s", b)
 	}
+	if slices.Contains(j.Gaps, "restricted_history") {
+		t.Errorf("gaps = %v", j.Gaps)
+	}
 	a, z := mcp.NewInMemoryTransports()
 	ss, e := cli.MCP().Connect(ctx, a, nil)
 	check(e)
@@ -313,6 +319,9 @@ func TestQBIM(t *testing.T) {
 	for _, a := range files {
 		b, e = store.Open(ctx, researchstore.Key(id, a.Kind, a.Digest))
 		check(e)
+		if a.Kind == "input" && !strings.Contains(string(b), `"version":"session-v1"`) {
+			t.Error("input artifact is not session-v1")
+		}
 		if a.Kind == "evidence" {
 			var snapshot map[string]json.RawMessage
 			check(json.Unmarshal(b, &snapshot))
@@ -321,9 +330,18 @@ func TestQBIM(t *testing.T) {
 			if len(paths) != 1 {
 				t.Fatalf("expected one verified path, got %s", snapshot["paths"])
 			}
+			var decisions []domain.Decision
+			check(json.Unmarshal(snapshot["decisions-000"], &decisions))
+			if len(decisions) != 2 {
+				t.Fatalf("expected two decisions, got %s", snapshot["decisions-000"])
+			}
 		}
 		if a.Kind == "evidence" && (!strings.Contains(string(b), "United Spaces") || !strings.Contains(string(b), `"revenues":123`)) {
 			t.Fatal("missing fixture evidence")
+		}
+		// Through the real MCP binary: a history page states its total.
+		if a.Kind == "evidence" && !strings.Contains(string(b), `"total":1`) {
+			t.Error("history without a total")
 		}
 	}
 
@@ -334,7 +352,7 @@ func TestQBIM(t *testing.T) {
 	j2, e := s.Submit(ctx, req)
 	check(e)
 	client.Close()
-	for range 24 {
+	for range 48 {
 		check(s.Next(ctx))
 		j2, e = s.Queue.Get(ctx, j2.ID)
 		check(e)
@@ -346,7 +364,7 @@ func TestQBIM(t *testing.T) {
 		}
 	}
 	summary := rs.Describe(j2)
-	if j2.State != "succeeded" || runner.calls != 1 || summary.Counts["reused"] != 1 || len(summary.Jobs) != 3 {
+	if j2.State != "succeeded" || runner.calls != 1 || summary.Counts["reused"] != 2 || len(summary.Jobs) != 3 {
 		t.Fatal(summary)
 	}
 	for i, job := range summary.Jobs {

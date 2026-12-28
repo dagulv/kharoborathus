@@ -7,10 +7,12 @@ import (
 	"strings"
 )
 
-const Version = "issuer-v1"
+const Version = "issuer-v3"
+
+const hedges = "may|might|plans?|intends?|will|could|kan|avser|planerar|ska|skall|if|rykte|rumour"
 
 var denial = regexp.MustCompile("(?i)\\b(never|no longer|not|denies|inte|aldrig|förnekar|ingen|ej)\\b")
-var speculative = regexp.MustCompile("(?i)\\b(may|might|plans?|intends?|will|could|kan|avser|planerar|ska|skall|if|om|rykte|rumour)\\b")
+var speculative = regexp.MustCompile("(?i)\\b(" + hedges + "|om)\\b")
 
 func Role(role, issuer, other, quote, body string) string {
 	var verbs []string
@@ -28,6 +30,9 @@ func Role(role, issuer, other, quote, body string) string {
 	}
 	if quote == "" || !strings.Contains(body, quote) || !strings.Contains(quote, other) {
 		return "rejected"
+	}
+	if v := label(role, issuer, other, quote, body); v != "" {
+		return v
 	}
 	// Never approve a fragment cut out of a denial, forecast or attributed rumour.
 	i := strings.Index(body, quote)

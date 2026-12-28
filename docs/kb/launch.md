@@ -9,6 +9,10 @@
 5. Review the enabled active sources. Start with five to ten known sources and avoid bulk archive requests initially. New sources and approved proposals automatically queue their archives. **Resume ingestion** starts all eligible work, including any backlog. **Pause ingestion** blocks new paid reservations and cancels worker groups within the next three-second polling cycle. Already sent calls can still cost money. Interrupted article leases recover within ten minutes.
 6. Review the first 100 publications for relevance, language, dates, duplicates and tag quality. Check queue age, failure counts, database growth and budget use across one full UTC day and one off-peak window. Expand in batches only if enrichment catches up. The suggested first milestone is 10,000 published articles.
 
+## Research release
+
+Migrations 012 through 018 add private research. They run through the same rehearsal and downtime as above. Core keeps running when the issuer registry is missing or invalid and logs the cause. Release lists are read while Brave stays at zero. Turn the registry on in a second release, after its file is on the server. See the [research server guide](../market/research-server.md).
+
 ## Daily spending
 
 The initial application budget is **$5 per UTC day**, up to $155 over 31 days. It resets at 00:00 UTC. This excludes hosting and any other clients using the same API accounts.

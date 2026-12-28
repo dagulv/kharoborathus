@@ -65,7 +65,8 @@ func (s *Store) GetQuery(ctx context.Context, id string) (i SearchItem, err erro
 
 // Paid results waiting for the filter go first. A query whose posts are all gone cannot be searched.
 // A disabled entity is never searched. A query with no entity row still is.
-func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int) ([]string, error) {
+// lists narrows to approved release lists, which cost no search.
+func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int, lists bool) ([]string, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT q.id FROM discovery_search_queries q
 		LEFT JOIN entities e ON e.key = COALESCE((SELECT key FROM entity_aliases WHERE alias=q.normalized_entity), q.normalized_entity)
@@ -74,13 +75,14 @@ func (s *Store) ListUnfinished(ctx context.Context, windowDays, limit int) ([]st
 			AND ((q.research_key IS NOT NULL AND q.research_attempts < 3 AND (q.research_attempts=0 OR q.searched_at IS NOT NULL))
                 OR (q.research_key IS NULL AND EXISTS (SELECT 1 FROM discovery_search_query_posts qp WHERE qp.query_id = q.id)))
 			AND COALESCE(e.enabled AND (e.kind <> 'person' AND (q.research_key IS NULL OR e.kind='company')), true)
+			AND (NOT $3 OR (q.research_key IS NOT NULL AND q.query LIKE 'https://%'))
 		ORDER BY q.searched_at IS NULL,
 			q.action = 'depth',
 			COALESCE(e.focus, false) DESC,
 			(SELECT count(*) FROM post_entities pe WHERE pe.entity = q.normalized_entity AND `+relevantLink+` AND pe.created_at > now() - interval '30 days') DESC,
 			q.created_at DESC
 		LIMIT $2
-		`, windowDays, limit)
+		`, windowDays, limit, lists)
 	if err != nil {
 		return nil, fmt.Errorf("err query unfinished searches: %w", err)
 	}

@@ -36,7 +36,10 @@ func (d Discovered) next(ctx context.Context, l *slog.Logger) (bool, error) {
 			"searchQueryId":   link.QueryID,
 		}, nil)
 	}
-	return ok, err
+	if err != nil || ok {
+		return ok, err
+	}
+	return d.Service.nextKnown(ctx, l)
 }
 
 func (s *Service) checkDomain(ctx context.Context, p domain.RawPost) (domain.RawPost, error) {
@@ -82,20 +85,19 @@ func (s *Service) matchSource(ctx context.Context, p domain.RawPost, fromPostID 
 
 	stale := p.PostedAt != nil && p.PostedAt.Before(time.Now().AddDate(0, 0, -discoveredWindow))
 
+	target, err := s.RawPostStore.ResearchTarget(ctx, p.DiscoveryPostID)
+	if err != nil {
+		return p, err
+	}
+
+	// A release list only feeds the private archive, so this precedes the window and the override.
+	if target.List {
+		return s.keepPrivate(ctx, p, target, "release list; archived for research", "release list; not archived", dateIn)
+	}
+
 	if stale && !p.Override {
-		if fromPostID == "" {
-			archived, err := s.archive(ctx, p)
-			if err != nil {
-				return p, err
-			}
-			if archived {
-				s.step(ctx, p.ID, domain.StepDateWindow, domain.OutcomeStopped, "outside news window; archived for research", dateIn, map[string]bool{"archived": true})
-				p.Status = domain.StatusRejected
-				return p, pipeline.ErrSkip
-			}
-		}
 		reason := fmt.Sprintf("posted %s, older than %d days", p.PostedAt.Format(time.DateOnly), discoveredWindow)
-		return s.stop(ctx, p, domain.StatusRejected, domain.StepDateWindow, reason, dateIn, nil)
+		return s.keepPrivate(ctx, p, target, "outside news window; archived for research", reason, dateIn)
 	}
 
 	reason := ""
@@ -137,6 +139,23 @@ func (s *Service) matchSource(ctx context.Context, p domain.RawPost, fromPostID 
 	s.step(ctx, p.ID, domain.StepSourceMatch, domain.OutcomePassed, "", matchIn, map[string]any{"sourceId": source.ID, "proposed": proposed})
 
 	return p, nil
+}
+
+// Stops a post short of the news, archiving it first when it is research evidence.
+func (s *Service) keepPrivate(ctx context.Context, p domain.RawPost, target domain.ResearchTarget, archivedReason, reason string, input map[string]any) (domain.RawPost, error) {
+	archived, err := s.archive(ctx, p, target)
+	if err != nil {
+		return p, err
+	}
+
+	if !archived {
+		return s.stop(ctx, p, domain.StatusRejected, domain.StepDateWindow, reason, input, nil)
+	}
+
+	s.step(ctx, p.ID, domain.StepDateWindow, domain.OutcomeStopped, archivedReason, input, map[string]bool{"archived": true})
+	p.Status = domain.StatusRejected
+
+	return p, pipeline.ErrSkip
 }
 
 func htmlLang(page []byte) string {

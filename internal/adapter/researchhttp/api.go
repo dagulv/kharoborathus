@@ -101,7 +101,7 @@ func (a API) metrics(w http.ResponseWriter, r *http.Request) {
  'queued',count(*) FILTER(WHERE state='queued'),'blocked',count(*) FILTER(WHERE state='blocked'),
  'oldestSeconds',extract(epoch FROM now()-min(created_at) FILTER(WHERE state IN ('queued','waiting'))),
  'expiredLeases',count(*) FILTER(WHERE lease_until<now()),'launches',count(*) FILTER(WHERE launched),
- 'unknown',count(*) FILTER(WHERE reason='launch_unknown'),'bytes',(SELECT sum(size) FROM research_artifacts),
+ 'unknown',count(*) FILTER(WHERE reason='launch_unknown' OR launched AND progress->'gaps' ? 'draft_unavailable'),'bytes',(SELECT sum(size) FROM research_artifacts),
  'phaseSeconds',(SELECT jsonb_object_agg(phase,seconds) FROM (SELECT phase,avg(extract(epoch FROM completed-started)) seconds FROM research_steps GROUP BY phase)q),
  'scratchFreeBytes',$1::bigint,
  'intake',(SELECT jsonb_object_agg(state,total) FROM (SELECT j->>'state' state,count(*) total FROM research_sessions CROSS JOIN LATERAL jsonb_array_elements(progress->'jobs') j WHERE j->>'state' IS NOT NULL GROUP BY j->>'state')c),

@@ -78,14 +78,7 @@ func newExtractor(llm port.LLM, domains DomainStore, pacer *pace.Pacer, ruled ch
 }
 
 func (t *htmlExtractor) Content(ctx context.Context, l *slog.Logger, d domain.Domain, url string, page []byte) (string, error) {
-	rule, ok := ruleOf[ContentRule](d, fieldContent)
-	if !ok {
-		t.collect(ctx, l, d, fieldContent, sample{URL: url, Data: page})
-	}
-
-	title, _ := ruleOf[FieldRule](d, fieldTitle)
-
-	e, err := content(rule, title, page)
+	e, err := t.extract(ctx, l, d, url, page)
 	if err != nil {
 		return "", fmt.Errorf("err content %s: %w", url, err)
 	}
@@ -106,6 +99,22 @@ func (t *htmlExtractor) Content(ctx context.Context, l *slog.Logger, d domain.Do
 	}
 
 	return e.Content, nil
+}
+
+// A release is read without the domain's content rule and never trains one.
+func (t *htmlExtractor) extract(ctx context.Context, l *slog.Logger, d domain.Domain, url string, page []byte) (extraction, error) {
+	title, _ := ruleOf[FieldRule](d, fieldTitle)
+
+	if doc, ok := releaseDocument(page); ok {
+		return genericContent(doc, title), nil
+	}
+
+	rule, ok := ruleOf[ContentRule](d, fieldContent)
+	if !ok {
+		t.collect(ctx, l, d, fieldContent, sample{URL: url, Data: page})
+	}
+
+	return content(rule, title, page)
 }
 
 func (t *htmlExtractor) Title(ctx context.Context, l *slog.Logger, d domain.Domain, url string, page []byte) (string, error) {
